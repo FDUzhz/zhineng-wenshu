@@ -8,7 +8,13 @@
 
 * **Python 3.10+**
 * **Node.js 18+**
-* (可选) 在 `text2sql-backend` 根目录下创建 `.env` 文件，并填入大模型密钥（如：`DEFAULT_API_KEY="sk-xxx"`）。
+* (可选) 在 `text2sql-backend` 根目录下创建 `.env` 文件，并填入大模型密钥，格式如下：
+  ```
+  LLM_API_KEY="sk-..."
+  LLM_BASE_URL="https://..."
+  LLM_MODEL_NAME=""
+  ```
+  如果没有在.env中设置大模型密钥，可在系统运行后的弹出窗口中进行设置
 
 ### 2. 运行后端服务
 
