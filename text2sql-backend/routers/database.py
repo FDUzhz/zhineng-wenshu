@@ -8,6 +8,7 @@ from core.state import app_state
 from core.config import SYSTEM_SETTINGS_TABLE, DEFAULT_API_KEY, DATA_DIR, SYSTEM_USERS_TABLE
 from core.vanna_custom import CustomizedVanna
 from schemas.payloads import SystemSettingsRequest
+import re
 
 router = APIRouter()
 
@@ -95,10 +96,25 @@ async def get_database_tables():
             if t_comment.lower() in ["nan", "none", "null"]: t_comment = ""
             asset_type = "view" if "VIEW" in t_type.upper() else "table"
             tables.append({"name": t_name, "comment": t_comment, "type": asset_type})
-        return {"tables": tables}
+            
+        # 从 ChromaDB 中反向嗅探出已挂载的表
+        trained_tables = []
+        try:
+            td = app_state.vn.get_training_data()
+            if not td.empty:
+                ddl_df = td[td['training_data_type'] == 'ddl']
+                for ddl in ddl_df['content'].tolist():
+                    # 利用正则提取 CREATE TABLE 后面的表名（兼容带反引号或双引号的语法）
+                    match = re.search(r"CREATE\s+TABLE\s+[\`\"']?([a-zA-Z0-9_]+)[\`\"']?", ddl, re.IGNORECASE)
+                    if match:
+                        trained_tables.append(match.group(1))
+        except Exception as e:
+            print(f"反向提取已训练表失败: {e}")
+
+        # 将真实的已训练表数组一起返回给前端
+        return {"tables": tables, "trained_tables": trained_tables}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"拉取失败: {str(e)}")
-
 @router.post("/api/train_tables")
 async def train_selected_tables(req: TrainTablesRequest):
     import re, json

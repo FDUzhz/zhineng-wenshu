@@ -170,30 +170,60 @@ def get_dynamic_suggestions():
         {"icon": "⚠️", "title": "异常预警", "desc": "查找低于平均值或状态异常的记录"}
     ]
     try:
+        if not app_state.ACTIVE_DB_NAME:
+            return default_suggestions
+
         safe_db_name = app_state.ACTIVE_DB_NAME.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
         cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{safe_db_name}.json")
         
+        # 1. 查缓存（如果有，瞬间秒回，O(1) 召回）
         if os.path.exists(cache_file):
-            with open(cache_file, "r", encoding="utf-8") as f: cached_suggestions = json.load(f)
-            if len(cached_suggestions) >= 4: return random.sample(cached_suggestions, 4)
-            elif len(cached_suggestions) > 0: return cached_suggestions
+            with open(cache_file, "r", encoding="utf-8") as f: 
+                cached_suggestions = json.load(f)
+            if len(cached_suggestions) >= 4: 
+                return random.sample(cached_suggestions, 4)
+            elif len(cached_suggestions) > 0: 
+                return cached_suggestions
 
-        training_data = app_state.vn.get_training_data()
-        if training_data.empty: return default_suggestions
-        ddl_df = training_data[training_data['training_data_type'] == 'ddl']
-        if ddl_df.empty: return default_suggestions
-            
-        schema_info = "\n".join(ddl_df['content'].tolist())[:4000]
-        prompt = f"你是一个资深数据分析师。表结构：\n{schema_info}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
-        response = app_state.client.chat.completions.create(model=app_state.CURRENT_LLM_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.8)
+        # 2. 如果没缓存（全新的数据库），检查是否配了大模型
+        if not getattr(app_state, 'is_llm_configured', False):
+            return default_suggestions
+
+        # 3. 放弃依赖 training_data，主动嗅探当前库的真实表名
+        schema_summary = ""
+        try:
+            # 尝试 MySQL / PostgreSQL
+            df_schema = app_state.vn.run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
+            schema_summary = df_schema.to_string()
+        except Exception:
+            try:
+                # 尝试 SQLite
+                df_schema = app_state.vn.run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
+                schema_summary = df_schema.to_string()
+            except Exception:
+                schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
+
+        # 4. 请求大模型现场出题
+        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
+        
+        response = app_state.client.chat.completions.create(
+            model=app_state.CURRENT_LLM_MODEL, 
+            messages=[{"role": "user", "content": prompt}], 
+            temperature=0.8
+        )
         json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
         
+        # 5. 写入缓存并返回
         if json_str:
-            suggestions = json.loads(json_str.group())
-            with open(cache_file, "w", encoding="utf-8") as f: json.dump(suggestions, f, ensure_ascii=False, indent=2)
+            suggestions = json.loads(json_str.group(0))
+            with open(cache_file, "w", encoding="utf-8") as f: 
+                json.dump(suggestions, f, ensure_ascii=False, indent=2)
             return random.sample(suggestions, 4) if len(suggestions) >= 4 else suggestions
+            
         return default_suggestions
+        
     except Exception as e:
+        print(f"⚠️ 自动生成推荐问题失败: {e}")
         return default_suggestions
     
 
@@ -209,17 +239,31 @@ async def refresh_suggestions():
 
         print(f"🚀 正在强制请求大模型为 {current_db} 重新生成推荐问题...")
         
-        # 1. 跨数据库方言智能嗅探表名
+        # 优先读取“数据资产管家”中已挂载的表结构 (DDL)
         schema_summary = ""
         try:
-            df_schema = app_state.vn.run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
-            schema_summary = df_schema.to_string()
+            training_data = app_state.vn.get_training_data()
+            if not training_data.empty:
+                ddl_df = training_data[training_data['training_data_type'] == 'ddl']
+                if not ddl_df.empty:
+                    # 只提取管理员精准挂载的表结构发给大模型
+                    schema_summary = "\n".join(ddl_df['content'].tolist())[:4000]
+                    print("✅ 探测到管理员已挂载精准资产，将基于已挂载的表生成推荐问题！")
         except Exception:
+            pass
+
+        # 如果没有挂载任何数据资产，执行底层的全局全库嗅探 (回退机制)
+        if not schema_summary:
+            print("⚠️ 未探测到挂载资产，执行全局底层嗅探...")
             try:
-                df_schema = app_state.vn.run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
+                df_schema = app_state.vn.run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
                 schema_summary = df_schema.to_string()
             except Exception:
-                schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
+                try:
+                    df_schema = app_state.vn.run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
+                    schema_summary = df_schema.to_string()
+                except Exception:
+                    schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
 
         prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
         
