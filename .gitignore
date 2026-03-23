@@ -2,16 +2,17 @@
 # 1. 小蜂助手 核心业务与物理数据隔离
 # ==========================================
 # 包含所有的 SQLite 数据库、ChromaDB 向量数据、离线 JSON 题库缓存
-# data/
+data/
 text2sql-backend/experience/*
 
 # 防止遗留在根目录的 AI 记忆数据被误提交
 chroma.sqlite3
 Chinook.sqlite
-# chroma_db_*/
+chroma_default/
+chroma_db_*/
 suggestions_cache_*.json
 # 拦截根目录下可能遗留的 ChromaDB UUID 乱码文件夹 (如 56ba3ea8-e349-...)
-# [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*
+[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*
 
 # ==========================================
 # 2. 环境变量与安全凭证
