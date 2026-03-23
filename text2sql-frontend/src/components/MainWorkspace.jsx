@@ -1,0 +1,710 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Input, Button, Spin, Modal, Checkbox, 
+  Divider, message, Tag, Space, Tooltip, Progress } from 'antd';
+import { 
+  UserOutlined, RobotOutlined, SendOutlined, EditOutlined, 
+  ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined } from '@ant-design/icons';
+import axios from 'axios';
+import ResultPanel from './ResultPanel';
+import ReactMarkdown from 'react-markdown';
+
+
+export default function MainWorkspace({ 
+  currentDb, 
+  activeSessionId,
+  messages, 
+  setMessages, 
+  dashboards = [], 
+  setDashboards,
+  targetMsgId,
+  setTargetMsgId 
+}) {
+  const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+
+  useEffect(() => {
+    if (messages.length === 0 && currentDb && currentDb !== "未连接数据库") {
+      const fetchSuggestions = async () => {
+        setLoadingSuggestions(true);
+        try {
+          const res = await axios.get('http://localhost:8080/api/suggestions');
+          setDynamicSuggestions(res.data);
+        } catch (error) {
+          console.error("无法获取动态推荐", error);
+        } finally {
+          setLoadingSuggestions(false);
+        }
+      };
+      fetchSuggestions();
+    }
+  }, [messages.length, currentDb]);
+
+  const [inputValue, setInputValue] = useState('');
+  const [ragOffset, setRagOffset] = useState(0);
+  const [loadingMap, setLoadingMap] = useState({});
+  const currentLoading = loadingMap[activeSessionId] || false;
+  const messagesEndRef = useRef(null);
+  const abortControllerRef = useRef(null);
+
+  const [editingMsgId, setEditingMsgId] = useState(null);
+  const [editContent, setEditContent] = useState('');
+
+  const [isPushModalVisible, setIsPushModalVisible] = useState(false);
+  const [msgToPush, setMsgToPush] = useState(null);
+  const [selectedDashboards, setSelectedDashboards] = useState([]);
+  const [newDbName, setNewDbName] = useState('');
+
+  const recentMessages = messages.slice(-4);
+  let activeContextText = '';
+  recentMessages.forEach(m => {
+    if (m.role === 'user') activeContextText += `用户提问: ${m.content || m.message || ''}\n`;
+    else if (m.role === 'system' && m.sql) activeContextText += `AI上一次生成的SQL: ${m.sql}\n`;
+  });
+  activeContextText += `基于上述上下文，请回答当前最新问题: ${inputValue}`;
+
+  // 使用系统自学习的系数进行极其精准的乘法运算
+  const baseTextTokens = Math.ceil(activeContextText.length * 1.0); 
+  const estimatedTokens = baseTextTokens + ragOffset; 
+  
+  const maxTokens = 8000; 
+  const contextPercent = Math.min(100, Math.round((estimatedTokens / maxTokens) * 100));
+  const progressColor = contextPercent > 90 ? '#ff4d4f' : contextPercent > 60 ? '#faad14' : '#52c41a';
+
+  useEffect(() => {
+    if (targetMsgId) {
+      setTimeout(() => {
+        const el = document.getElementById(`msg-${targetMsgId}`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          // 加上过渡动画
+          el.style.transition = 'background-color 0.8s ease';
+          // 设置高亮蓝
+          el.style.backgroundColor = '#e6f4ff'; 
+          
+          // 1 秒后，直接清空行内样式，让它完美回退到 CSS 默认状态
+          setTimeout(() => {
+            el.style.backgroundColor = ''; 
+          }, 1000);
+        }
+        setTargetMsgId(null); 
+      }, 100);
+    }
+  }, [targetMsgId, setTargetMsgId]);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  useEffect(() => {
+    if (!targetMsgId) scrollToBottom();
+  }, [messages, targetMsgId]);
+
+  // 监听 activeSessionId，只要切换了左侧的对话，就把 RAG 预估补偿值清零
+  useEffect(() => {
+    setRagOffset(0);
+  }, [activeSessionId]);
+
+  const handleSend = async (text = null, historyOverride = null) => {
+    const query = text || inputValue;
+    if (!query.trim()) return;
+
+    const currentHistory = historyOverride !== null ? historyOverride : messages;
+    const newMessages = [...currentHistory, { id: Date.now(), role: 'user', content: query }];
+    
+    setMessages(newMessages);
+    setInputValue('');
+
+    const reqSessionId = activeSessionId;
+    setLoadingMap(prev => ({ ...prev, [reqSessionId]: true })); // 开启当前会话的 loading
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    abortControllerRef.current = new AbortController();
+
+    try {
+      const recentHistory = currentHistory.slice(-4);
+      let sentString = '';
+      recentHistory.forEach(m => {
+        if (m.role === 'user') sentString += `用户提问: ${m.content || m.message || ''}\n`;
+        else if (m.role === 'system' && m.sql) sentString += `AI上一次生成的SQL: ${m.sql}\n`;
+      });
+      sentString += `基于上述上下文，请回答当前最新问题: ${query}`;
+      
+      // 声明变量，记录本次发给后端的文本长度
+      const sentTextLength = sentString.length;
+      const response = await axios.post('http://localhost:8080/api/ask', {
+        query: query,
+        db_id: currentDb,
+        history: currentHistory 
+      }, {
+        signal: abortControllerRef.current.signal 
+      });
+
+      const { title, message: replyMsg, sql, data, chart_suggestion, suggestions, actual_model, real_usage } = response.data;
+      
+      // 自动校准 Token 估算系数
+      if (real_usage && sentTextLength > 0) {
+        // 先算出发过去的纯文本应该占多少 Token
+        const expectedTextTokens = Math.ceil(sentTextLength * 1.0);
+        // 真实消耗减去纯文本，剩下的就是 Vanna 在后端塞进 Prompt 里的 RAG 知识量
+        const hiddenRagTokens = Math.max(0, real_usage - expectedTextTokens);
+
+        // 策略 A：【真实波动模式】 (不使用高水位线缓冲)
+        // 绝对诚实。Vanna 本次检索少了，仪表盘就下降。符合大模型无状态发车的底层真相。
+        
+        setRagOffset(hiddenRagTokens); 
+        console.log(`[精准校准-真实波动] 纯文本占 ${expectedTextTokens}，Vanna 本次附加了 ${hiddenRagTokens} 个 RAG Tokens`);
+        
+        
+        // 策略 B：【高水位线缓冲模式】
+        // 缓解视觉恐慌。只记当前对话中出现过的最大 RAG，进度条稳步攀升，永远为最坏情况预留容量。
+        // setRagOffset(prevOffset => {
+        //   const newMaxOffset = Math.max(prevOffset, hiddenRagTokens);
+        //   console.log(`[精准校准-高水位缓冲] 本次附加: ${hiddenRagTokens}, 全局最高水位线保持在: ${newMaxOffset}`);
+        //   return newMaxOffset;
+        // });
+      }
+
+      setMessages([...newMessages, { 
+        id: Date.now() + 1, 
+        role: 'system', 
+        title: title, 
+        message: replyMsg, 
+        sql: sql, 
+        data: data, 
+        chart_suggestion: chart_suggestion, 
+        suggestions: suggestions,
+        actual_model: actual_model
+      }]);
+    } catch (error) {
+      if (axios.isCancel(error)) {
+        setMessages([...newMessages, { 
+          id: Date.now() + 1, 
+          role: 'system', 
+          message: `已手动停止生成。` 
+        }]);
+      } else {
+        setMessages([...newMessages, { 
+          id: Date.now() + 1, 
+          role: 'system', 
+          message: `请求失败: ${error.response?.data?.detail || error.message}` 
+        }]);
+      }
+    } finally {
+      setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
+      abortControllerRef.current = null;
+    }
+  };
+
+  const handleStop = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  };
+
+  const handleEditSubmit = (msgId) => {
+    if (!editContent.trim()) return;
+    const msgIndex = messages.findIndex(m => m.id === msgId);
+    if (msgIndex === -1) return;
+    
+    const newHistory = messages.slice(0, msgIndex);
+    setEditingMsgId(null);
+    handleSend(editContent, newHistory);
+  };
+
+  const handleRegenerate = (systemMsgId) => {
+    const msgIndex = messages.findIndex(m => m.id === systemMsgId);
+    if (msgIndex <= 0) return; 
+    const userMsg = messages[msgIndex - 1];
+    if (userMsg.role !== 'user') return;
+    const newHistory = messages.slice(0, msgIndex - 1);
+    handleSend(userMsg.content, newHistory);
+  };
+
+  const handleSaveToKB = async (systemMsgId) => {
+    const msgIndex = messages.findIndex(m => m.id === systemMsgId);
+    if (msgIndex <= 0) return;
+    const userMsg = messages[msgIndex - 1];
+    const systemMsg = messages[msgIndex];
+
+    if (!systemMsg.sql) return message.warning("当前回答没有生成 SQL，无法存入知识库！");
+
+    const hide = message.loading('正在将经验写入向量数据库...', 0);
+    try {
+      await axios.post('http://localhost:8080/api/train', {
+        question: userMsg.content,
+        sql: systemMsg.sql
+      });
+      hide();
+      message.success('成功存入业务知识库！');
+    } catch (error) {
+      hide();
+      message.error(`存入失败: ${error.response?.data?.detail || error.message}`);
+    }
+  };
+
+  const handleAnalyzeData = async (systemMsgId) => {
+    const msgIndex = messages.findIndex(m => m.id === systemMsgId);
+    if (msgIndex === -1) return;
+    const systemMsg = messages[msgIndex];
+    const userMsg = messages[msgIndex - 1];
+
+    if (!systemMsg.data || systemMsg.data.length === 0) {
+      return message.warning("当前没有可供分析的数据！");
+    }
+
+    const analysisQuery = "请结合业务背景，对上方的数据结果进行深度总结与分析。";
+    const newMessages = [...messages, { id: Date.now(), role: 'user', content: analysisQuery }];
+    setMessages(newMessages);
+    setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
+
+    try {
+      const response = await axios.post('http://localhost:8080/api/analyze', {
+        query: userMsg.content,
+        data: systemMsg.data.slice(0, 50) 
+      });
+
+      setMessages([...newMessages, { 
+        id: Date.now() + 1, 
+        role: 'system', 
+        message: response.data.insight || response.data.message
+      }]);
+    } catch (error) {
+      setMessages([...newMessages, { 
+        id: Date.now() + 1, 
+        role: 'system', 
+        message: `AI 数据洞察生成失败: ${error.message}` 
+      }]);
+    } finally {
+      setLoadingMap(prev => ({ ...prev, [activeSessionId]: false }));
+    }
+  };
+
+  const handleDataUpdate = (msgId, newSql, newData, newChartType) => {
+    const updatedMessages = messages.map(msg => 
+      msg.id === msgId ? { ...msg, sql: newSql, data: newData, chart_suggestion: newChartType } : msg
+    );
+    setMessages(updatedMessages);
+  };
+
+  const handleChartTypeChange = (msgId, newChartType) => {
+    const updatedMessages = messages.map(msg => 
+      msg.id === msgId ? { ...msg, chart_suggestion: newChartType } : msg
+    );
+    setMessages(updatedMessages);
+  };
+
+  const handleOpenPushModal = (msg) => {
+    setMsgToPush(msg);
+    setSelectedDashboards([]);
+    setNewDbName('');
+    setIsPushModalVisible(true);
+  };
+
+  const handleConfirmPush = () => {
+    if (selectedDashboards.length === 0 && !newDbName.trim()) {
+      return message.warning("请至少选择一个已有看板，或输入新看板的名称！");
+    }
+
+    const isText = msgToPush.chart_suggestion === 'text_only' || msgToPush.chart_suggestion === 'table';
+    const dataLength = msgToPush.data ? msgToPush.data.length : 0;
+    
+    let widgetW = 6;
+    let widgetH = 2;
+
+    if (isText) {
+      widgetW = 1; 
+      widgetH = 1; 
+    } else {
+      if (dataLength > 15) {
+        widgetW = 6;
+        widgetH = 3;
+      } else if (dataLength > 6) {
+        widgetW = 3;
+        widgetH = 3;
+      } else {
+        widgetW = 2;
+        widgetH = 2;
+      }
+    }
+
+    // 直接用 App 传进来的真实 ID
+    let currentSessionId = activeSessionId; 
+    let chartTitle = msgToPush.title;
+
+    if (!chartTitle) {
+      // 从当前的 messages 列表往上找最近的一条用户提问当做标题
+      const msgIndex = messages.findIndex(m => m.id === msgToPush.id);
+      for (let i = msgIndex - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+          chartTitle = messages[i].content;
+          break;
+        }
+      }
+    }
+
+
+    chartTitle = chartTitle || "数据洞察";
+
+    let updatedDashboards = [...dashboards];
+    const newWidgetIdBase = `widget_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+
+    updatedDashboards = updatedDashboards.map(db => {
+      if (selectedDashboards.includes(db.id)) {
+        const newWidget = {
+          id: `${newWidgetIdBase}_${db.id}`, 
+          title: chartTitle,
+          chartType: msgToPush.chart_suggestion,
+          data: msgToPush.data,
+          sql: msgToPush.sql,
+          isSynced: true,
+          source: { sessionId: currentSessionId, msgId: msgToPush.id },
+          layout: { i: `${newWidgetIdBase}_${db.id}`, x: (db.items.length * widgetW) % 12, y: Infinity, w: widgetW, h: widgetH }
+        };
+        return { ...db, items: [...db.items, newWidget] };
+      }
+      return db;
+    });
+
+    if (newDbName.trim()) {
+      const newDbId = `db_${Date.now()}`;
+      const newWidget = {
+        id: `${newWidgetIdBase}_new`,
+        title: chartTitle,
+        chartType: msgToPush.chart_suggestion,
+        data: msgToPush.data,
+        sql: msgToPush.sql,
+        isSynced: true,
+        source: { sessionId: currentSessionId, msgId: msgToPush.id },
+        layout: { i: `${newWidgetIdBase}_new`, x: 0, y: 0, w: widgetW, h: widgetH }
+      };
+      updatedDashboards.push({ id: newDbId, name: newDbName.trim(), items: [newWidget] });
+    }
+
+    setDashboards(updatedDashboards);
+    message.success("成功推送到目标看板！");
+    setIsPushModalVisible(false);
+  };
+
+  return (
+    <div className="workspace-container" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div className="message-list" style={{ flex: 1, overflowY: 'auto', padding: '20px', backgroundColor: '#fff', borderRadius: '12px', boxShadow: '0 2px 12px rgba(0,0,0,0.04)', marginBottom: '20px' }}>
+        {messages.length === 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#888' }}>
+            {/* <div style={{ width: '80px', height: '80px', borderRadius: '20px', background: 'linear-gradient(135deg, #ffffff 0%, #dee4eb 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '24px', boxShadow: '0 8px 24px rgba(22,119,255,0.2)' }}> */}
+              <img src="/logo.png" style={{ width: '50px', height: '50px' }} />
+            {/* </div> */}
+            <h2 style={{ color: '#333', marginBottom: '8px' }}>你好！我是 小蜂助手 数据助理</h2>
+            <p style={{ fontSize: '15px', marginBottom: '40px' }}>您可以直接用自然语言向我提问，或点击下方快捷问题开始：</p>
+            
+            {loadingSuggestions ? (
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: '#888', marginTop: '20px' }}>
+                <Spin size="large" style={{ marginBottom: '16px' }} />
+                <span>AI 正在阅读数据库表结构，为您生成专属推荐问题...</span>
+              </div>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', maxWidth: '700px', width: '100%' }}>
+                {dynamicSuggestions.map((item, idx) => (
+                  <div 
+                    key={idx}
+                    onClick={() => handleSend(item.desc)} 
+                    style={{ 
+                      padding: '16px 20px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: '12px', cursor: 'pointer', transition: 'all 0.2s'
+                    }}
+                    onMouseEnter={e => { e.currentTarget.style.borderColor = '#1677ff'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.1)'; }}
+                    onMouseLeave={e => { e.currentTarget.style.borderColor = '#e5e7eb'; e.currentTarget.style.boxShadow = 'none'; }}
+                  >
+                    <div style={{ fontWeight: 600, color: '#333', marginBottom: '6px', fontSize: '15px' }}>
+                      <span style={{ marginRight: '6px', fontSize: '16px' }}>{item.icon}</span> 
+                      {item.title}
+                    </div>
+                    <div style={{ fontSize: '13px', color: '#666', lineHeight: '1.5' }}>
+                      {item.desc}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          messages.map((item, index) => {
+            const isTextOnly = item.chart_suggestion === 'text_only' || item.chart_suggestion === 'table';
+            return (
+              <div key={item.id || index} id={`msg-${item.id}`} className={`message-wrapper ${item.role}`} style={{ display: 'flex', marginBottom: '24px', flexDirection: item.role === 'user' ? 'row-reverse' : 'row' }}>
+                <div className="avatar" style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: item.role === 'user' ? '#1677ff' : '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0' }}>
+                  {item.role === 'user' ? <UserOutlined /> : <RobotOutlined />}
+                </div>
+                
+                <div className="message-content" style={{ maxWidth: '80%', display: 'flex', flexDirection: 'column', alignItems: item.role === 'user' ? 'flex-end' : 'flex-start' }}>
+                  
+                  <div style={{ backgroundColor: item.role === 'user' ? '#1677ff' : '#f5f7fa', color: item.role === 'user' ? '#fff' : '#333', padding: '12px 16px', borderRadius: '12px', borderTopRightRadius: item.role === 'user' ? '2px' : '12px', borderTopLeftRadius: item.role === 'user' ? '12px' : '2px', fontSize: '15px', lineHeight: '1.6', boxShadow: '0 2px 6px rgba(0,0,0,0.05)' }}>
+                    {item.role === 'user' ? (
+                      editingMsgId === item.id ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '300px' }}>
+                          <Input.TextArea 
+                            value={editContent} 
+                            onChange={e => setEditContent(e.target.value)} 
+                            autoSize={{ minRows: 1, maxRows: 5 }}
+                            style={{ color: '#333', borderRadius: '6px' }}
+                          />
+                          <Space style={{ alignSelf: 'flex-end' }}>
+                            <Button size="small" onClick={() => setEditingMsgId(null)}>取消</Button>
+                            <Button size="small" type="primary" onClick={() => handleEditSubmit(item.id)}>重新发送</Button>
+                          </Space>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          {/* 核心修正：用户的提问退回使用普通文本展示，避免将其当做 Markdown 解析 */}
+                          <span>{item.message || item.content}</span>
+                          <EditOutlined 
+                            style={{ cursor: 'pointer', opacity: 0.8, fontSize: '14px' }} 
+                            onClick={() => {
+                              setEditingMsgId(item.id);
+                              setEditContent(item.message || item.content);
+                            }}
+                            title="编辑并重新提问"
+                          />
+                        </div>
+                      )
+                    ) : (
+                      /* 核心修正：仅针对 AI 回答分支使用 ReactMarkdown 解析排版 */
+                      <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
+                        <ReactMarkdown>
+                          {item.message || item.content}
+                        </ReactMarkdown>
+                      </div>
+                    )}
+                  </div>
+
+                  {item.sql && (
+                    <div style={{ marginTop: '12px', width: '100%', minWidth: '600px' }}>
+                      <ResultPanel 
+                        sql={item.sql} 
+                        data={item.data} 
+                        chartType={isTextOnly ? 'table' : item.chart_suggestion} 
+                        onDataUpdate={(newSql, newData, newChartType) => handleDataUpdate(item.id, newSql, newData, newChartType)}
+                        onChartTypeChange={(newType) => handleChartTypeChange(item.id, newType)}
+                        onPush={() => handleOpenPushModal(item)}
+                      />
+                    </div>
+                  )}
+
+                  {item.role === 'system' && (
+                    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                      {/* 将 justifyContent 改为 space-between，让左边放按钮，右边放模型标签 */}
+                      <div style={{ display: 'flex', gap: '16px', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px dashed #e5e7eb', paddingTop: '10px' }}>
+                        
+                        {/* 左侧：原有的操作按钮组 */}
+                        <div style={{ display: 'flex', gap: '16px' }}>
+                          <Tooltip title="对图表或数据不满意？换个姿势重新生成">
+                            <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => handleRegenerate(item.id)} style={{ color: '#888', fontSize: '13px' }}>
+                              重新回答
+                            </Button>
+                          </Tooltip>
+                          
+                          {item.sql && (
+                            <Tooltip title="将此问答对加入 Vanna 向量库，提升未来查询准确率">
+                              <Button type="text" size="small" icon={<SaveOutlined />} onClick={() => handleSaveToKB(item.id)} style={{ color: '#52c41a', fontSize: '13px' }}>
+                                存入知识库
+                              </Button>
+                            </Tooltip>
+                          )}
+
+                          {item.data && item.data.length > 0 && (
+                            <Tooltip title="让 AI 深度分析这份数据，提取业务洞察">
+                              <Button type="text" size="small" icon={<BulbOutlined />} onClick={() => handleAnalyzeData(item.id)} disabled={currentLoading} style={{ color: '#fa8c16', fontSize: '13px' }}>
+                                AI 深度分析
+                              </Button>
+                            </Tooltip>
+                          )}
+                        </div>
+
+                        {/* 右侧新增的 AI 防伪标签 */}
+                        {item.actual_model && (
+                          <Tooltip title="此名称由 AI 提供商服务器真实返回，不可篡改">
+                            <Tag 
+                              color="cyan" 
+                              style={{ border: 'none', background: '#e6fffc', color: '#08979c', fontSize: '12px', borderRadius: '4px', margin: 0 }}
+                            >
+                              <VerifiedOutlined style={{ marginRight: '4px' }} />
+                              {item.actual_model}
+                            </Tag>
+                          </Tooltip>
+                        )}
+                        
+                      </div>
+                    </div>
+                  )}
+
+                  {item.suggestions && item.suggestions.length > 0 && (
+                    <div style={{ marginTop: '12px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <span style={{ color: '#888', fontSize: '13px', lineHeight: '24px' }}>猜你想问：</span>
+                      {item.suggestions.map((sug, i) => (
+                        <Tag 
+                          key={i} 
+                          color="blue" 
+                          style={{ cursor: 'pointer', padding: '4px 10px', borderRadius: '12px' }}
+                          onClick={() => handleSend(sug)}
+                        >
+                          {sug}
+                        </Tag>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+        {currentLoading && (
+          <div style={{ display: 'flex', marginBottom: '24px' }}>
+             <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, marginRight: '16px' }}>
+                <RobotOutlined />
+             </div>
+             <div style={{ padding: '12px 16px', borderRadius: '12px', backgroundColor: '#f5f7fa', display: 'flex', alignItems: 'center' }}>
+               <Spin size="small" style={{ marginRight: 8 }} />
+               <span style={{ color: '#666' }}>AI 正在查询数据并生成图表...</span>
+             </div>
+          </div>
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+
+      <div className="input-area" style={{ backgroundColor: '#fff', padding: '16px 20px', borderRadius: '16px', boxShadow: '0 -4px 20px rgba(0,0,0,0.06)', margin: '0 20px 20px 20px', border: '1px solid #e5e7eb' }}>
+        
+        {/* 整体改为垂直堆叠布局 */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}> 
+          
+          {/* 置顶的无边框输入框，随内容自然向上撑开 */}
+          <Input.TextArea 
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            onPressEnter={(e) => {
+              if (!e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            placeholder={`在 [${currentDb}] 数据库中提问，例如：分析上个月的各省份销售额趋势（按 Shift+Enter 换行）`}
+            autoSize={{ minRows: 1, maxRows: 5 }} // 最小1行，最大5行
+            style={{ 
+              borderRadius: 0, 
+              padding: 0, 
+              fontSize: '15px', 
+              border: 'none',       // 去掉原本的边框
+              boxShadow: 'none',    // 去掉发光阴影
+              resize: 'none',       // 禁止手动拉伸
+              backgroundColor: 'transparent'
+            }}
+            disabled={currentLoading}
+          />
+          
+          {/* 底部工具栏 */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            
+            {/* 左侧：仪表盘和未来可能拓展的工具（如清空记忆、上传文件等） */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <Tooltip 
+                title={
+                  <div>
+                    <div><strong>活跃上下文占用:</strong> 约 {estimatedTokens} / {maxTokens} Tokens</div>
+                    <div style={{ fontSize: '12px', color: '#ccc', marginTop: '4px' }}>* 为防超载，系统仅携带最近 4 条对话记忆</div>
+                  </div>
+                }
+                placement="topLeft"
+              >
+                {/* 胶囊样式仪表盘 */}
+                <div style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 10px', background: '#f5f7fa', borderRadius: '20px', border: '1px solid #f0f0f0' }}>
+                  <Progress 
+                    type="dashboard" 
+                    percent={contextPercent} 
+                    size={20} // 缩小仪表盘本身
+                    strokeColor={progressColor}
+                    strokeWidth={16}
+                    format={() => ''} // 隐藏中间的数字
+                    style={{ margin: 0 }} 
+                  />
+                  <span style={{ fontSize: '13px', color: '#666', fontWeight: 500, fontFamily: 'monospace' }}>
+                    {contextPercent}%
+                  </span>
+                </div>
+              </Tooltip>
+
+              {/* 未来可以在这里继续添加：<Button type="text" icon={<PaperClipOutlined />} /> */}
+            </div>
+
+            {/* 右侧：发送/停止按钮 */}
+            <div style={{ display: 'flex', gap: '12px' }}>
+              {currentLoading ? (
+                <Button 
+                  danger 
+                  type="primary"
+                  icon={<StopOutlined />} 
+                  onClick={handleStop} 
+                  style={{ borderRadius: '20px', padding: '0 20px', fontSize: '14px', background: '#ff4d4f' }}
+                >
+                  停止生成
+                </Button>
+              ) : (
+                <Button 
+                  type="primary" 
+                  icon={<SendOutlined />} 
+                  onClick={() => handleSend()} 
+                  // 如果输入框全是空格或为空，发送按钮变灰不可点
+                  disabled={!inputValue.trim()} 
+                  style={{ borderRadius: '20px', padding: '0 20px', fontSize: '14px', background: inputValue.trim() ? '#1677ff' : '#d9d9d9', border: 'none' }}
+                >
+                  发送
+                </Button>
+              )}
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <Modal
+        title="📌 将图表推送到数据看板"
+        open={isPushModalVisible}
+        onOk={handleConfirmPush}
+        onCancel={() => setIsPushModalVisible(false)}
+        okText="确认推送"
+        cancelText="取消"
+        width={480}
+        destroyOnClose
+      >
+        <div style={{ padding: '10px 0' }}>
+          <h4>1. 选择要追加的现有看板 (可多选)</h4>
+          {dashboards.length > 0 ? (
+            <Checkbox.Group 
+              style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '8px' }}
+              value={selectedDashboards}
+              onChange={setSelectedDashboards}
+            >
+              {dashboards.map(db => (
+                <Checkbox key={db.id} value={db.id}>
+                  {db.name} <span style={{ color: '#888', fontSize: '12px' }}>({db.items.length} 个图表)</span>
+                </Checkbox>
+              ))}
+            </Checkbox.Group>
+          ) : (
+            <span style={{ color: '#888' }}>暂无已有看板</span>
+          )}
+
+          <Divider style={{ margin: '20px 0' }}>或者</Divider>
+
+          <h4>2. 创建一个新看板并存入</h4>
+          <Input 
+            placeholder="输入新看板的名称 (如：Q3 华东区销售大盘)" 
+            value={newDbName}
+            onChange={e => setNewDbName(e.target.value)}
+            onPressEnter={handleConfirmPush}
+          />
+        </div>
+      </Modal>
+
+    </div>
+  );
+}

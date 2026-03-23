@@ -1,0 +1,197 @@
+import re, json, random, os
+from fastapi import APIRouter, HTTPException
+from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest
+from core.state import app_state
+from core.config import DATA_DIR
+
+router = APIRouter()
+
+# SQL 安全与限流拦截器
+def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
+    """
+    如果用户没有带 LIMIT，且不是纯聚合查询，则强行加上 LIMIT
+    """
+    clean_sql = sql.strip().strip(";")
+    upper_sql = clean_sql.upper()
+    
+    # 如果不是 SELECT 语句，或者已经包含了 LIMIT，则直接放行
+    if not upper_sql.startswith("SELECT") or "LIMIT" in upper_sql:
+        return clean_sql
+
+    # 如果是纯聚合查询 (COUNT, SUM, AVG)，通常只会返回 1 行，安全，直接放行
+    # 用简单的正则做一个粗略判断，也可用 sqlglot 库做 AST 解析
+    if re.match(r'^SELECT\s+(COUNT|SUM|AVG|MAX|MIN)\s*\(', upper_sql) and "GROUP BY" not in upper_sql:
+        return clean_sql
+
+    # 强行加上 LIMIT 熔断
+    print(f"[安全防御] 拦截到无限制查询，已自动追加 LIMIT {max_limit}")
+    return f"{clean_sql} LIMIT {max_limit}"
+
+@router.post("/api/ask")
+def ask_database(request: AskRequest):
+    try:
+        context_lines = []
+        for m in request.history[-app_state.settings["context_len"]:]:
+            if m.get('role') == 'user':
+                context_lines.append(f"用户提问: {m.get('content', '')}")
+            elif m.get('role') == 'system' and m.get('sql'):
+                context_lines.append(f"AI上一次生成的SQL: {m.get('sql')}")
+
+        context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
+        final_query = f"{context_str}基于上述上下文，请回答当前最新问题: {request.query}"
+        
+        raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
+        if raw_sql.strip().startswith("CLARIFY:"):
+            return {"message": raw_sql.replace("CLARIFY:", "").strip(), "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
+            
+        clean_sql = re.sub(r'```sql\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
+        # 如果大模型报错（没有 SELECT/WITH，或者包含中文说明），直接作为文本返回
+        if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
+            return {
+                "title": "AI 缺少判断依据", 
+                "message": clean_sql, # 把大模型的输出直接显示给用户看
+                "sql": None, 
+                "data": [], 
+                "chart_suggestion": None, 
+                "suggestions": []
+            }
+        if not app_state.vn.is_sql_safe(clean_sql): 
+            return {"message": clean_sql, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
+            
+        try:
+            safe_sql = enforce_sql_limit(clean_sql, max_limit=app_state.settings["max_limit"])
+            df = app_state.vn.run_sql(safe_sql)
+        except Exception as e:
+            return {
+                "title": "语法解析失败", "message": f"错误信息：{str(e)}", 
+                "sql": clean_sql, "data": [], "chart_suggestion": None, "suggestions": []
+            }
+        df = df.replace({float('nan'): None})
+            
+        json_data = df.to_dict(orient='records')
+
+        # 设置默认值，防止 LLM 解析失败时兜底
+        message = f"为您找到 {len(json_data)} 条数据分析结果："
+        suggestions = []
+        title = "数据洞察"
+        chart_suggestion = 'table' # 默认改为不画图的表格模式
+        actual_model = app_state.CURRENT_LLM_MODEL
+
+        try:
+            # 强制告知总数 + 赋予图表判断权
+            llm_prompt = f"""
+            用户问题：{request.query} 
+            SQL执行结果：数据库真实返回了【共 {len(json_data)} 条】数据！
+            前3条数据样本：{json_data[:3]}
+            
+            请严格按JSON格式输出以下字段：
+            {{
+                "title": "概括性标题(限10字内)", 
+                "message": "一句话回答用户(必须准确包含数据总量 {len(json_data)} 条，绝不能捏造数量)", 
+                "chart": "建议的渲染模式",
+                "suggestions": ["追问1", "追问2"]
+            }}
+            
+            【chart字段严格赋值规则】：
+            1. 仅限以下可选值：table, bar, line, pie
+            2. 如果用户明确要求画图（如：走势、分布、对比、图表），请选择最合适的图形(bar/line/pie)。
+            3. 如果用户只是查询明细、名单、ID列表，或者数据没有进行 Group By 统计聚合，毫无绘图意义，【强制】输出 table。
+            4. 如果数据总量只有 1 条，【强制】输出 table。
+            """
+            
+            response = app_state.client.chat.completions.create(
+                model=app_state.CURRENT_LLM_MODEL, 
+                messages=[{"role": "user", "content": llm_prompt}], 
+                temperature=app_state.settings["temperature"]
+            )
+
+            real_prompt_tokens = response.usage.prompt_tokens
+            print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
+
+            actual_model = response.model
+            
+            # 使用正则安全提取 JSON
+            json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
+            if json_str:
+                res_dict = json.loads(json_str.group())
+                message = res_dict.get("message", message)
+                suggestions = res_dict.get("suggestions", [])
+                title = res_dict.get("title", title)
+                
+                # 获取大模型判定的图表类型，如果它乱回答就兜底为 table
+                parsed_chart = res_dict.get("chart", "table").lower()
+                chart_suggestion = parsed_chart if parsed_chart in ['bar', 'line', 'pie', 'table'] else 'table'
+
+        except Exception as e: 
+            real_prompt_tokens = 0
+            print("AI生成总结和图表建议失败:", str(e)) # 失败不阻断，走默认兜底
+
+        return {
+            "title": title, 
+            "message": message, 
+            "sql": safe_sql, 
+            "data": json_data, 
+            "chart_suggestion": chart_suggestion, 
+            "suggestions": suggestions,
+            "actual_model": actual_model, 
+            "real_usage": real_prompt_tokens
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
+
+@router.post("/api/run_sql")
+def run_sql_direct(request: RunSQLRequest):
+    try:
+        if not app_state.vn.is_sql_safe(request.sql):
+            raise HTTPException(status_code=400, detail="禁止执行包含修改或删除指令的 SQL。")
+        df = app_state.vn.run_sql(request.sql)
+        df = df.replace({float('nan'): None})
+        json_data = df.to_dict(orient='records')
+        chart_suggestion = 'text_only' if len(df) == 1 and len(df.columns) == 1 else 'bar'
+        return {"data": json_data, "chart_suggestion": chart_suggestion}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"SQL 执行报错: {str(e)}")
+
+@router.post("/api/analyze")
+def analyze_data(req: AnalyzeRequest):
+    try:
+        prompt = f"""你是一个资深的数据商业分析师。\n提问："{req.query}"\n数据：{json.dumps(req.data, ensure_ascii=False)}\n请写一段专业、深度的业务洞察报告。"""
+        response = app_state.client.chat.completions.create(model=app_state.CURRENT_LLM_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.2)
+        return {"insight": response.choices[0].message.content}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"洞察失败: {str(e)}")
+
+@router.get("/api/suggestions")
+def get_dynamic_suggestions():
+    default_suggestions = [
+        {"icon": "📊", "title": "数据概览", "desc": "查询全表总数或核心指标的总和"},
+        {"icon": "📈", "title": "趋势分析", "desc": "按时间维度展示核心业务的数据走势"},
+        {"icon": "🏆", "title": "排行榜单", "desc": "列出表现最好的 Top 10 数据"},
+        {"icon": "⚠️", "title": "异常预警", "desc": "查找低于平均值或状态异常的记录"}
+    ]
+    try:
+        safe_db_name = app_state.ACTIVE_DB_NAME.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
+        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{safe_db_name}.json")
+        
+        if os.path.exists(cache_file):
+            with open(cache_file, "r", encoding="utf-8") as f: cached_suggestions = json.load(f)
+            if len(cached_suggestions) >= 4: return random.sample(cached_suggestions, 4)
+            elif len(cached_suggestions) > 0: return cached_suggestions
+
+        training_data = app_state.vn.get_training_data()
+        if training_data.empty: return default_suggestions
+        ddl_df = training_data[training_data['training_data_type'] == 'ddl']
+        if ddl_df.empty: return default_suggestions
+            
+        schema_info = "\n".join(ddl_df['content'].tolist())[:4000]
+        prompt = f"你是一个资深数据分析师。表结构：\n{schema_info}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
+        response = app_state.client.chat.completions.create(model=app_state.CURRENT_LLM_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.8)
+        json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
+        
+        if json_str:
+            suggestions = json.loads(json_str.group())
+            with open(cache_file, "w", encoding="utf-8") as f: json.dump(suggestions, f, ensure_ascii=False, indent=2)
+            return random.sample(suggestions, 4) if len(suggestions) >= 4 else suggestions
+        return default_suggestions
+    except Exception as e:
+        return default_suggestions

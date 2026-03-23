@@ -1,0 +1,26 @@
+# ==========================================
+# 小蜂助手 - Backend Requirements
+# Python Version: 3.10
+# ==========================================
+
+# --- 核心 Web 框架 ---
+fastapi>=0.100.0
+uvicorn>=0.23.0
+pydantic>=2.3.0
+
+# --- AI 与大模型生态 ---
+# 注意：代码中使用了 client.chat.completions.create，必须依赖 openai v1.x 版本
+openai>=1.10.0
+vanna>=0.5.0
+chromadb>=0.4.22
+
+# --- 数据处理与分析 ---
+pandas>=2.1.0
+
+# --- 数据库驱动 ---
+# 用于直连企业真实数据库 (SQLite 为 Python 内置，无需安装)
+PyMySQL>=1.1.0          # MySQL 驱动
+psycopg2-binary>=2.9.9  # PostgreSQL 驱动
+
+# --- 工程化工具 ---
+python-dotenv>=1.0.0
