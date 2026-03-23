@@ -3,7 +3,6 @@
 # ==========================================
 # 包含所有的 SQLite 数据库、ChromaDB 向量数据、离线 JSON 题库缓存
 data/
-text2sql-backend/experience/*
 
 # 防止遗留在根目录的 AI 记忆数据被误提交
 chroma.sqlite3

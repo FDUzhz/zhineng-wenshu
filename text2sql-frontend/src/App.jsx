@@ -407,13 +407,10 @@ export default function App() {
     }
     setAssetSearchText(''); 
 
-    // 从本地沙箱读取该数据库上次勾选的表
-    const savedTables = localStorage.getItem(`synced_tables_${currentUser.username}_${dbToCheck}`);
-    setSelectedTables(savedTables ? JSON.parse(savedTables) : []);
-
     setIsAssetModalVisible(true);
-    setIsAssetLoading(true); // 开始转圈加载动画
-    setAvailableTables([]);  // 瞬间清空上一个库的残影
+    setIsAssetLoading(true); 
+    setAvailableTables([]);  
+    setSelectedTables([]); // 将勾选状态清空
 
     const currentRequestId = `${dbToCheck}_${Date.now()}`;
     assetRequestRef.current = currentRequestId;
@@ -421,19 +418,23 @@ export default function App() {
     try {
       const res = await axios.get('http://localhost:8080/api/tables');
 
-      // 拦截器：如果接口返回时，发现最新的请求标识已经变了，直接丢弃
       if (assetRequestRef.current !== currentRequestId) {
         console.warn(`[拦截] 已丢弃过期的表结构请求: ${currentRequestId}`);
         return; 
       }
       setAvailableTables(res.data.tables);
+      
+      // 以 AI 真实的记忆为准，回显勾选状态
+      if (res.data.trained_tables) {
+        setSelectedTables(res.data.trained_tables);
+      }
     } catch (error) {
       if (assetRequestRef.current === currentRequestId) {
         message.error("拉取数据库表结构失败");
       }
     } finally {
       if (assetRequestRef.current === currentRequestId) {
-        setIsAssetLoading(false); // 结束转圈动画
+        setIsAssetLoading(false); 
       }
     }
   };
@@ -450,9 +451,14 @@ export default function App() {
       setIsConfigModalVisible(false);
       
       setTimeout(() => {
-        // 如果以前同步过，就不再自动弹窗
-        const savedTables = localStorage.getItem(`synced_tables_${currentUser?.username}_${newDbNameStr}`);
-        if (!savedTables || JSON.parse(savedTables).length === 0) {
+        // 通过独占锁判断，实现仅第一次挂载库时自动弹出资产管家
+        const connectFlagKey = `has_connected_before_${currentUser?.username}_${newDbNameStr}`;
+        const hasConnectedBefore = localStorage.getItem(connectFlagKey);
+
+        if (!hasConnectedBefore) {
+          // 只要触发过一次，就打上死锁标记！
+          // 以后不管用户是点了保存还是取消跳过，再连这个库都不会自动弹窗了！
+          localStorage.setItem(connectFlagKey, 'true');
           openAssetManager(newDbNameStr);
         }
       }, 500);
@@ -466,18 +472,35 @@ export default function App() {
 
   const handleTrainTables = async () => {
     // 允许提交空数组，这意味着用户清空了所有表
-    // if (selectedTables.length === 0) return message.warning("请至少勾选一张表");
     setIsTrainingAssets(true);
     try {
+      // 1. 发送同步表结构的请求
       const res = await axios.post('http://localhost:8080/api/train_tables', { tables: selectedTables });
-      // 将最新的勾选状态持久化存入专属沙箱
+      
+      // 2. 将最新的勾选状态持久化存入专属沙箱
       localStorage.setItem(`synced_tables_${currentUser.username}_${currentDb}`, JSON.stringify(selectedTables));
-      message.success(`${res.data.message}`);
+      
+      setIsTrainingAssets(false); 
       setIsAssetModalVisible(false);
+      
+      // 3. 开启全局背景任务提示
+      message.loading({ content: '资产挂载成功！AI 正在后台为您重新生成专属推荐问题...', key: 'refreshSugg', duration: 0 });
+      
+      try {
+        // 这个耗时请求不再阻塞 UI 弹窗，而在后台悄悄运行
+        await axios.post('http://localhost:8080/api/refresh_suggestions');
+        message.success({ content: '✨ 专属推荐问题已更新！刷新工作区即可查看。', key: 'refreshSugg', duration: 3 });
+        
+        // 可选：触发全局刷新 state
+        // setGlobalRefresh(prev => !prev); 
+      } catch (e) {
+        message.error({ content: '资产同步成功，但推荐问题自动更新失败，请稍后手动刷新', key: 'refreshSugg', duration: 4 });
+      }
+      
     } catch (error) {
-      message.error(`同步失败: ${error.response?.data?.detail || error.message}`);
-    } finally {
+      // 只有彻底失败了，才解除 loading 并把弹窗留着让用户看报错
       setIsTrainingAssets(false);
+      message.error(`同步失败: ${error.response?.data?.detail || error.message}`);
     }
   };
 
