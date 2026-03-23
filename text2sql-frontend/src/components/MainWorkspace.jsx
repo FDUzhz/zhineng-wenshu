@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Input, Button, Spin, Modal, Checkbox, 
   Divider, message, Tag, Space, Tooltip, Progress } from 'antd';
 import { 
-  UserOutlined, RobotOutlined, SendOutlined, EditOutlined, 
+  UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, 
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
@@ -17,7 +17,8 @@ export default function MainWorkspace({
   dashboards = [], 
   setDashboards,
   targetMsgId,
-  setTargetMsgId 
+  setTargetMsgId,
+  contextLen
 }) {
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
@@ -53,8 +54,9 @@ export default function MainWorkspace({
   const [msgToPush, setMsgToPush] = useState(null);
   const [selectedDashboards, setSelectedDashboards] = useState([]);
   const [newDbName, setNewDbName] = useState('');
+  const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
 
-  const recentMessages = messages.slice(-4);
+  const recentMessages = messages.slice(-contextLen);
   let activeContextText = '';
   recentMessages.forEach(m => {
     if (m.role === 'user') activeContextText += `用户提问: ${m.content || m.message || ''}\n`;
@@ -123,7 +125,7 @@ export default function MainWorkspace({
     abortControllerRef.current = new AbortController();
 
     try {
-      const recentHistory = currentHistory.slice(-4);
+      const recentHistory = currentHistory.slice(-contextLen);
       let sentString = '';
       recentHistory.forEach(m => {
         if (m.role === 'user') sentString += `用户提问: ${m.content || m.message || ''}\n`;
@@ -388,46 +390,83 @@ export default function MainWorkspace({
     setIsPushModalVisible(false);
   };
 
+  const handleForceRefreshSuggestions = async () => {
+    setIsRefreshingSugg(true);
+    try {
+      const res = await axios.post('http://localhost:8080/api/refresh_suggestions');
+      setDynamicSuggestions(res.data.data); // 更新前端的推荐问题列表
+      message.success("✨ AI 已成功为您重新生成专属探索问题！");
+    } catch (error) {
+      message.error(`生成失败: ${error.response?.data?.detail || error.message}`);
+    } finally {
+      setIsRefreshingSugg(false);
+    }
+  };
+
   return (
     <div className="workspace-container" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <div className="message-list" style={{ flex: 1, overflowY: 'auto', padding: '20px', backgroundColor: '#fff', borderRadius: '12px', boxShadow: '0 2px 12px rgba(0,0,0,0.04)', marginBottom: '20px' }}>
         {messages.length === 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#888' }}>
-            {/* <div style={{ width: '80px', height: '80px', borderRadius: '20px', background: 'linear-gradient(135deg, #ffffff 0%, #dee4eb 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '24px', boxShadow: '0 8px 24px rgba(22,119,255,0.2)' }}> */}
-              <img src="/logo.png" style={{ width: '50px', height: '50px' }} />
-            {/* </div> */}
-            <h2 style={{ color: '#333', marginBottom: '8px' }}>你好！我是 小蜂助手 数据助理</h2>
-            <p style={{ fontSize: '15px', marginBottom: '40px' }}>您可以直接用自然语言向我提问，或点击下方快捷问题开始：</p>
-            
-            {loadingSuggestions ? (
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: '#888', marginTop: '20px' }}>
-                <Spin size="large" style={{ marginBottom: '16px' }} />
-                <span>AI 正在阅读数据库表结构，为您生成专属推荐问题...</span>
+          <div style={{ width: '100%', maxWidth: '700px' }}>
+              
+              {/* 头部标题与操作区 */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', padding: '0 8px' }}>
+                <div style={{ fontSize: '15px', fontWeight: 600, color: '#333' }}>
+                  <BulbOutlined style={{ color: '#faad14', marginRight: 6 }} />
+                  探索建议 (Suggestions)
+                </div>
+                
+                <Button 
+                  type="link" 
+                  size="small" 
+                  loading={isRefreshingSugg || loadingSuggestions}
+                  onClick={handleForceRefreshSuggestions}
+                  icon={<SyncOutlined spin={isRefreshingSugg || loadingSuggestions} />}
+                >
+                  {dynamicSuggestions && dynamicSuggestions.length > 0 ? "换一批" : "✨ AI 重新生成"}
+                </Button>
               </div>
-            ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', maxWidth: '700px', width: '100%' }}>
-                {dynamicSuggestions.map((item, idx) => (
-                  <div 
-                    key={idx}
-                    onClick={() => handleSend(item.desc)} 
-                    style={{ 
-                      padding: '16px 20px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: '12px', cursor: 'pointer', transition: 'all 0.2s'
-                    }}
-                    onMouseEnter={e => { e.currentTarget.style.borderColor = '#1677ff'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.1)'; }}
-                    onMouseLeave={e => { e.currentTarget.style.borderColor = '#e5e7eb'; e.currentTarget.style.boxShadow = 'none'; }}
-                  >
-                    <div style={{ fontWeight: 600, color: '#333', marginBottom: '6px', fontSize: '15px' }}>
-                      <span style={{ marginRight: '6px', fontSize: '16px' }}>{item.icon}</span> 
-                      {item.title}
-                    </div>
-                    <div style={{ fontSize: '13px', color: '#666', lineHeight: '1.5' }}>
-                      {item.desc}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+
+              {/* 内容渲染区：包含加载中、空状态、数据展示三种情况 */}
+              {loadingSuggestions ? (
+                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: '#888', marginTop: '20px' }}>
+                    <Spin size="large" style={{ marginBottom: '16px' }} />
+                    <span>AI 正在阅读数据库表结构，为您生成专属推荐问题...</span>
+                 </div>
+              ) : (!dynamicSuggestions || dynamicSuggestions.length === 0) && !isRefreshingSugg ? (
+                 <div style={{ padding: '30px', textAlign: 'center', background: '#fafafa', borderRadius: '12px', border: '1px dashed #d9d9d9' }}>
+                   <div style={{ color: '#888', marginBottom: 16 }}>暂无推荐问题，可能是底层 AI 尚未准备好</div>
+                   <Button type="primary" onClick={handleForceRefreshSuggestions} loading={isRefreshingSugg}>
+                     立即让 AI 生成推荐
+                   </Button>
+                 </div>
+              ) : (
+                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+                   {dynamicSuggestions.map((item, idx) => (
+                     <div 
+                       key={idx}
+                       // 兼容新旧数据结构 (有可能大模型直接返回字符串，也有可能返回带有 title/desc 的对象)
+                       onClick={() => handleSend(item.desc || item)} 
+                       style={{ 
+                         padding: '16px 20px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: '12px', cursor: 'pointer', transition: 'all 0.2s'
+                       }}
+                       onMouseEnter={e => { e.currentTarget.style.borderColor = '#1677ff'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.1)'; }}
+                       onMouseLeave={e => { e.currentTarget.style.borderColor = '#e5e7eb'; e.currentTarget.style.boxShadow = 'none'; }}
+                     >
+                       <div style={{ fontWeight: 600, color: '#333', marginBottom: '6px', fontSize: '15px' }}>
+                         <span style={{ marginRight: '6px', fontSize: '16px' }}>{item.icon || '💡'}</span> 
+                         {item.title || item}
+                       </div>
+                       {item.desc && (
+                         <div style={{ fontSize: '13px', color: '#666', lineHeight: '1.5' }}>
+                           {item.desc}
+                         </div>
+                       )}
+                     </div>
+                   ))}
+                 </div>
+              )}
+            </div>
         ) : (
           messages.map((item, index) => {
             const isTextOnly = item.chart_suggestion === 'text_only' || item.chart_suggestion === 'table';
@@ -610,7 +649,7 @@ export default function MainWorkspace({
                 title={
                   <div>
                     <div><strong>活跃上下文占用:</strong> 约 {estimatedTokens} / {maxTokens} Tokens</div>
-                    <div style={{ fontSize: '12px', color: '#ccc', marginTop: '4px' }}>* 为防超载，系统仅携带最近 4 条对话记忆</div>
+                    <div style={{ fontSize: '12px', color: '#ccc', marginTop: '4px' }}>* 为防超载，系统仅携带最近 {contextLen} 条对话记忆</div>
                   </div>
                 }
                 placement="topLeft"

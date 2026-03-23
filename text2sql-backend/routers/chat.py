@@ -195,3 +195,59 @@ def get_dynamic_suggestions():
         return default_suggestions
     except Exception as e:
         return default_suggestions
+    
+
+@router.post("/api/refresh_suggestions")
+async def refresh_suggestions():
+    try:
+        if not app_state.is_llm_configured:
+            raise HTTPException(status_code=400, detail="请先在右上角【中央控制台】配置 AI 基座！")
+            
+        current_db = app_state.ACTIVE_DB_NAME
+        if not current_db:
+            raise HTTPException(status_code=400, detail="未连接任何数据库")
+
+        print(f"🚀 正在强制请求大模型为 {current_db} 重新生成推荐问题...")
+        
+        # 1. 跨数据库方言智能嗅探表名
+        schema_summary = ""
+        try:
+            df_schema = app_state.vn.run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
+            schema_summary = df_schema.to_string()
+        except Exception:
+            try:
+                df_schema = app_state.vn.run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
+                schema_summary = df_schema.to_string()
+            except Exception:
+                schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
+
+        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
+        
+        response = app_state.client.chat.completions.create(
+            model=app_state.CURRENT_LLM_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.8
+        )
+        
+        import re, json
+        json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
+        if not json_str:
+            raise Exception("大模型返回的格式不是有效 JSON 数组")
+            
+        questions_list = json.loads(json_str.group(0))
+        
+        safe_db_name = current_db.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
+        from core.config import DATA_DIR
+        import os
+        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{safe_db_name}.json")
+        
+        # 写入物理硬盘，确保新窗口能读到！
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(questions_list, f, ensure_ascii=False, indent=2)
+            
+        # 洗牌并返回给当前页面 4 个
+        import random
+        return {"status": "success", "data": random.sample(questions_list, min(4, len(questions_list)))}
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"重新生成推荐问题失败: {str(e)}")

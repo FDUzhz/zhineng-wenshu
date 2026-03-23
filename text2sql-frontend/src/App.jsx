@@ -113,7 +113,7 @@ export default function App() {
   const [llmForm] = Form.useForm();
   const [isConfiguringLLM, setIsConfiguringLLM] = useState(false);
   const [currentLlm, setCurrentLlm] = useState(''); // 保存当前模型名称
-  
+  const [contextLen, setContextLen] = useState(4);
   
 
   // 安全防线表单实例
@@ -152,6 +152,7 @@ export default function App() {
        const res = await axios.post('http://localhost:8080/api/system_settings', payload);
        message.success("系统全局设置已保存生效！");
        if (res.data.current_llm) setCurrentLlm(res.data.current_llm);
+       if (payload.context_len) setContextLen(payload.context_len);
      } catch (error) {
        message.error(`保存失败: ${error.response?.data?.detail || error.message}`);
      }
@@ -247,6 +248,9 @@ export default function App() {
       const resSettings = await axios.get('http://localhost:8080/api/system_settings');
       if (resSettings.data.rbac_policies) {
         setRbacData(resSettings.data.rbac_policies);
+      }
+      if (resSettings.data.context_len) {
+        setContextLen(resSettings.data.context_len);
       }
 
       // 前端拦截大模型配置状态
@@ -783,6 +787,7 @@ export default function App() {
               messages={activeSession.messages} setMessages={updateActiveSession} 
               dashboards={dashboards} setDashboards={setDashboards}
               targetMsgId={targetMsgId} setTargetMsgId={setTargetMsgId}
+              contextLen={contextLen}
             />
           ) : (
             <Dashboard dashboards={dashboards} setDashboards={setDashboards} sessions={sessions} onJumpToChat={handleJumpToChat} />
@@ -1206,12 +1211,22 @@ export default function App() {
                 </Tag>
               </div>
 
-              <Form layout="vertical" initialValues={{ temperature: 0.1, context_len: 4 }}>
+              <Form form={llmForm} layout="vertical" onFinish={handleSaveSettings} initialValues={{ temperature: 0.1, context_len: 4 }}>
                 <Row gutter={16}>
-                  <Col span={12}><Form.Item label="Base URL"><Input placeholder="https://api.deepseek.com" /></Form.Item></Col>
-                  <Col span={12}><Form.Item label="Model Name"><Input placeholder="deepseek-coder" /></Form.Item></Col>
+                  <Col span={12}>
+                    <Form.Item label="Base URL" name="base_url">
+                      <Input placeholder="留空则保持当前配置" />
+                    </Form.Item>
+                  </Col>
+                  <Col span={12}>
+                    <Form.Item label="Model Name" name="model">
+                      <Input placeholder="留空则保持当前配置" />
+                    </Form.Item>
+                  </Col>
                 </Row>
-                <Form.Item label="API Key"><Input.Password placeholder="sk-..." /></Form.Item>
+                <Form.Item label="API Key" name="api_key">
+                  <Input.Password placeholder="若不修改密钥，请保持此处为空" />
+                </Form.Item>
                 <Divider />
                 <Row gutter={16}>
                   <Col span={12}>
