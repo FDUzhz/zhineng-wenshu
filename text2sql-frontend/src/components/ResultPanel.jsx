@@ -8,7 +8,16 @@ import {
 import ReactECharts from 'echarts-for-react';
 import axios from 'axios';
 
-export default function ResultPanel({ sql: initialSql, data: initialData, chartType: initialChartType, onDataUpdate, onChartTypeChange, onPush }) {
+export default function ResultPanel({
+  sql: initialSql,
+  data: initialData,
+  chartType: initialChartType,
+  onDataUpdate,
+  onChartTypeChange,
+  onPush,
+  canViewSqlSource = true,
+  currentUsername
+}) {
   const [localSql, setLocalSql] = useState(initialSql);
   const [localData, setLocalData] = useState(initialData);
   const [localChartType, setLocalChartType] = useState(initialChartType || 'bar');
@@ -26,6 +35,12 @@ export default function ResultPanel({ sql: initialSql, data: initialData, chartT
     setLocalChartType(initialChartType || 'bar');
     setActiveTab((initialChartType === 'table' || initialChartType === 'text_only') ? 'data' : 'chart');
   }, [initialSql, initialData, initialChartType]);
+
+  useEffect(() => {
+    if (!canViewSqlSource && activeTab === 'sql') {
+      setActiveTab('data');
+    }
+  }, [canViewSqlSource, activeTab]);
 
   const columns = localData && localData.length > 0 
     ? Object.keys(localData[0]).map(key => ({ title: key, dataIndex: key, key: key }))
@@ -154,7 +169,10 @@ export default function ResultPanel({ sql: initialSql, data: initialData, chartT
     if (!localSql.trim()) return message.warning("SQL 不能为空");
     setIsRunning(true);
     try {
-      const res = await axios.post('http://localhost:8080/api/run_sql', { sql: localSql });
+      const res = await axios.post('http://localhost:8080/api/run_sql', {
+        sql: localSql,
+        username: currentUsername
+      });
       message.success("执行成功！图表与数据已刷新。");
       if (onDataUpdate) {
         onDataUpdate(localSql, res.data.data, res.data.chart_suggestion);
@@ -213,18 +231,22 @@ export default function ResultPanel({ sql: initialSql, data: initialData, chartT
          <Table dataSource={localData} columns={columns} size="small" pagination={{ pageSize: 5 }} rowKey={(record, index) => index} />
       </div>
     ),
-  }, {
-    key: 'sql',
-    label: <span><CodeOutlined /> SQL 源码</span>,
-    children: (
-      <div style={{ background: '#282c34', padding: '16px', borderRadius: '8px' }}>
-        <Input.TextArea value={localSql} onChange={(e) => setLocalSql(e.target.value)} autoSize={{ minRows: 3, maxRows: 15 }} style={{ fontFamily: 'monospace', background: 'transparent', color: '#abb2bf', border: 'none', boxShadow: 'none', padding: 0, fontSize: '14px' }} />
-        <div style={{ textAlign: 'right', marginTop: '12px' }}>
-          <Button type="primary" icon={<PlayCircleOutlined />} onClick={handleRunSQL} loading={isRunning}>运行修改后的 SQL</Button>
-        </div>
-      </div>
-    ),
   });
+
+  if (canViewSqlSource) {
+    items.push({
+      key: 'sql',
+      label: <span><CodeOutlined /> SQL 源码</span>,
+      children: (
+        <div style={{ background: '#282c34', padding: '16px', borderRadius: '8px' }}>
+          <Input.TextArea value={localSql} onChange={(e) => setLocalSql(e.target.value)} autoSize={{ minRows: 3, maxRows: 15 }} style={{ fontFamily: 'monospace', background: 'transparent', color: '#abb2bf', border: 'none', boxShadow: 'none', padding: 0, fontSize: '14px' }} />
+          <div style={{ textAlign: 'right', marginTop: '12px' }}>
+            <Button type="primary" icon={<PlayCircleOutlined />} onClick={handleRunSQL} loading={isRunning}>运行修改后的 SQL</Button>
+          </div>
+        </div>
+      ),
+    });
+  }
 
   return (
     <>

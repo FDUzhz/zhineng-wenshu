@@ -18,7 +18,9 @@ export default function MainWorkspace({
   setDashboards,
   targetMsgId,
   setTargetMsgId,
-  contextLen
+  contextLen,
+  currentUsername,
+  hideSqlSource = false
 }) {
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
@@ -138,7 +140,8 @@ export default function MainWorkspace({
       const response = await axios.post('http://localhost:8080/api/ask', {
         query: query,
         db_id: currentDb,
-        history: currentHistory 
+        history: currentHistory,
+        username: currentUsername
       }, {
         signal: abortControllerRef.current.signal 
       });
@@ -536,15 +539,17 @@ export default function MainWorkspace({
                     )}
                   </div>
 
-                  {item.sql && (
+                  {(item.sql || (item.data && item.data.length > 0)) && (
                     <div style={{ marginTop: '12px', width: '100%', minWidth: '600px' }}>
                       <ResultPanel 
-                        sql={item.sql} 
+                        sql={item.sql || ''}
                         data={item.data} 
                         chartType={isTextOnly ? 'table' : item.chart_suggestion} 
                         onDataUpdate={(newSql, newData, newChartType) => handleDataUpdate(item.id, newSql, newData, newChartType)}
                         onChartTypeChange={(newType) => handleChartTypeChange(item.id, newType)}
                         onPush={() => handleOpenPushModal(item)}
+                        canViewSqlSource={!hideSqlSource}
+                        currentUsername={currentUsername}
                       />
                     </div>
                   )}

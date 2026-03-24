@@ -15,9 +15,9 @@ os.makedirs(DATA_DIR, exist_ok=True) # 启动时如果不存在会自动创建 d
 
 # 系统模拟用户库
 SYSTEM_USERS_TABLE = {
-    "admin": {"password": "admin123", "role": "admin"},
-    "workspace": {"password": "work123", "role": "workspace_admin"},
-    "user": {"password": "user123", "role": "user"}
+    "admin": {"password": "admin123", "role": "admin", "hide_sql_source": False},
+    "workspace": {"password": "work123", "role": "workspace_admin", "hide_sql_source": False},
+    "user": {"password": "user123", "role": "user", "hide_sql_source": False}
 }
 
 # 系统模拟配置库

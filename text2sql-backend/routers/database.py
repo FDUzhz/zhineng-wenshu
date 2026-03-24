@@ -253,7 +253,8 @@ async def add_user(req: AddUserRequest):
     # 写入系统的内存字典（如果未来换成了真实的 MySQL，这里就改成 INSERT 语句）
     SYSTEM_USERS_TABLE[req.username] = {
         "password": req.password,
-        "role": req.role
+        "role": req.role,
+        "hide_sql_source": bool(req.hide_sql_source)
     }
     
     return {"status": "success", "message": f"欢迎新成员！用户 {req.username} 已成功入库"}

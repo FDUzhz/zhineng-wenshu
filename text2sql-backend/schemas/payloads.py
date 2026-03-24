@@ -20,11 +20,13 @@ class LLMConfigRequest(BaseModel):
 class AskRequest(BaseModel):
     query: str
     db: str = "mysql_sales_db"
-    history: list = [] 
+    history: list = []
+    username: str = None
 
 class RunSQLRequest(BaseModel):
     sql: str
     db: str = "mysql_sales_db"
+    username: str = None
 
 class AnalyzeRequest(BaseModel):
     query: str
@@ -47,6 +49,11 @@ class AddUserRequest(BaseModel):
     username: str
     password: str
     role: str
+    hide_sql_source: bool = False
+
+class HideSQLSettingRequest(BaseModel):
+    hide_sql_source: bool
+    operator_username: str = None
 
 # 新增：全局系统配置请求体
 class SystemSettingsRequest(BaseModel):

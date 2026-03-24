@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Layout, Menu, Button, Typography, Space, Popover,
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
-  Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd'; 
+  Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs, Switch } from 'antd'; 
 import { 
   MessageOutlined, DashboardOutlined, PlusOutlined, 
   SettingOutlined, UserOutlined, DatabaseOutlined, BookOutlined,
@@ -313,7 +313,11 @@ export default function App() {
   const handleLogin = async (values) => {
     try {
       const response = await axios.post('http://localhost:8080/api/login', values);
-      const userObj = { username: response.data.username, role: response.data.role };
+      const userObj = {
+        username: response.data.username,
+        role: response.data.role,
+        hide_sql_source: !!response.data.hide_sql_source
+      };
       
       setCurrentUser(userObj);
       localStorage.setItem('currentUser', JSON.stringify(userObj));
@@ -361,6 +365,25 @@ export default function App() {
       fetchSystemUsers(); 
     } catch (error) {
       message.error(error.response?.data?.detail || "更新权限失败");
+    }
+  };
+
+  const handleHideSqlChange = async (username, hideSqlSource) => {
+    try {
+      await axios.put(`http://localhost:8080/api/users/${username}/hide_sql`, {
+        hide_sql_source: hideSqlSource,
+        operator_username: currentUser?.username
+      });
+      message.success(`已更新 ${username} 的 SQL 源码权限`);
+      fetchSystemUsers();
+
+      if (currentUser?.username === username) {
+        const updatedCurrentUser = { ...currentUser, hide_sql_source: hideSqlSource };
+        setCurrentUser(updatedCurrentUser);
+        localStorage.setItem('currentUser', JSON.stringify(updatedCurrentUser));
+      }
+    } catch (error) {
+      message.error(error.response?.data?.detail || '更新 SQL 源码权限失败');
     }
   };
 
@@ -814,6 +837,8 @@ export default function App() {
               dashboards={dashboards} setDashboards={setDashboards}
               targetMsgId={targetMsgId} setTargetMsgId={setTargetMsgId}
               contextLen={contextLen}
+              currentUsername={currentUser?.username}
+              hideSqlSource={!!currentUser?.hide_sql_source}
             />
           ) : (
             <Dashboard dashboards={dashboards} setDashboards={setDashboards} sessions={sessions} onJumpToChat={handleJumpToChat} />
@@ -1176,11 +1201,24 @@ export default function App() {
                           <Select.Option value="user"><span style={{ color: '#096dd9' }}>普通业务员</span></Select.Option>
                         </Select>
                       )},
+                      {
+                        title: 'SQL 源码',
+                        dataIndex: 'hide_sql_source',
+                        width: '20%',
+                        render: (hideSqlSource, record) => (
+                          <Switch
+                            checked={!hideSqlSource}
+                            checkedChildren="可见"
+                            unCheckedChildren="隐藏"
+                            onChange={(checked) => handleHideSqlChange(record.username, !checked)}
+                          />
+                        )
+                      },
                       // 带有二次确认和 admin 保护机制的删除列
                       { 
                         title: '移除账号', 
                         key: 'action', 
-                        width: '25%',
+                        width: '20%',
                         render: (_, record) => (
                           <Popconfirm
                             title={`确定要物理删除账号 [${record.username}] 吗？`}
@@ -1218,6 +1256,9 @@ export default function App() {
                           <Select.Option value="workspace_admin">空间管理员</Select.Option>
                           <Select.Option value="user">普通业务员</Select.Option>
                         </Select>
+                      </Form.Item>
+                      <Form.Item name="hide_sql_source" label="SQL 源码权限" valuePropName="checked" initialValue={false} style={{marginBottom: 16}}>
+                        <Switch checkedChildren="隐藏源码" unCheckedChildren="可看源码" />
                       </Form.Item>
                       <Button type="primary" htmlType="submit" size="small" block>创建并入库</Button>
                     </Form>
