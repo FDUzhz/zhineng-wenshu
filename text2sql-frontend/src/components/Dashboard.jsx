@@ -3,7 +3,7 @@ import { Table, Card, Button, Statistic, Empty, Tabs, Modal, List, message, Tag,
 import { 
   DeleteOutlined, PrinterOutlined, AppstoreAddOutlined, 
   MessageOutlined, PlusOutlined, PushpinOutlined, LinkOutlined,
-  FullscreenOutlined // 新增：全屏放大图标
+  FullscreenOutlined, ApiOutlined, DisconnectOutlined// 新增：全屏放大图标
 } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import ReactGridLayout from 'react-grid-layout';
@@ -37,7 +37,7 @@ const AutoResizeChart = ({ option }) => {
   );
 };
 
-export default function Dashboard({ dashboards, setDashboards, sessions, onJumpToChat }) {
+export default function Dashboard({ dashboards, setDashboards, sessions, onJumpToChat, onResurrectWidget }) {
   const containerRef = useRef(null);
   // 用于 PDF 导出的专属 Ref
   const exportRef = useRef(null); 
@@ -149,6 +149,18 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
   };
 
   const handleAddFromHistory = (msg, title) => {
+    let originalQuestion = title;
+    const session = sessions.find(s => s.id === selectedSessionId);
+    if (session) {
+      const msgIndex = session.messages.findIndex(m => m.id === msg.id);
+      for (let i = msgIndex - 1; i >= 0; i--) {
+        if (session.messages[i].role === 'user') {
+          originalQuestion = session.messages[i].content;
+          break;
+        }
+      }
+    }
+    
     const isText = msg.chart_suggestion === 'text_only' || msg.chart_suggestion === 'table';
     const dataLength = msg.data ? msg.data.length : 0;
     
@@ -166,6 +178,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     const newWidget = {
       id: `widget_${Date.now()}`,
       title: title,
+      originalQuestion: originalQuestion,
       chartType: msg.chart_suggestion,
       data: msg.data,                 
       sql: msg.sql,
@@ -377,24 +390,38 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
                       size="small" 
                       onDoubleClick={(e) => {
                         e.stopPropagation(); 
-                        if(onJumpToChat && item.source) onJumpToChat(item.source.sessionId, item.source.msgId);
+                        if (item.isOrphaned && onResurrectWidget) {
+                          onResurrectWidget(item);
+                        } else if (onJumpToChat && item.source) {
+                          onJumpToChat(item.source.sessionId, item.source.msgId);
+                        }
                       }}
                       title={
-                        <Tooltip title="双击可跳转到关联的对话记录">
+                        <Tooltip title={item.isOrphaned ? "双击唤醒此图表" : "双击可跳转到关联的对话记录"}>
                           <div className="drag-handle" style={{ cursor: 'move', width: '100%', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.title}</span>
-                            {item.isSynced ? <Tag color="green">实时联动</Tag> : <Tag color="default">固定快照</Tag>}
+                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: item.isOrphaned ? '#888' : 'inherit' }}>
+                              {item.title}
+                            </span>
+                            {item.isOrphaned ? <Tag color="error">源对话已删</Tag> : (item.isSynced ? <Tag color="green">实时联动</Tag> : <Tag color="default">固定快照</Tag>)}
                           </div>
                         </Tooltip>
-                      } 
+                      }
                       extra={
                         <Space size="middle">
                           {/* 联动开关 */}
-                          <Tooltip title={item.isSynced ? "当前与源对话实时联动。点击可固定数据。" : "当前为固定快照。点击可与源对话实时联动。"}>
-                            <Button type="text" size="small" onClick={() => toggleSyncStatus(item.id)}>
-                              {item.isSynced ? <LinkOutlined style={{ color: '#52c41a' }} /> : <PushpinOutlined />}
-                            </Button>
-                          </Tooltip>
+                          {item.isOrphaned ? (
+                            <Tooltip title="源对话已删除。点击可「复活」此图表，进入新对话继续向 AI 追问。">
+                              <Button type="text" size="small" onClick={() => onResurrectWidget(item)} className="resurrect-btn">
+                                <DisconnectOutlined style={{ color: '#ff4d4f' }} />
+                              </Button>
+                            </Tooltip>
+                          ) : (
+                            <Tooltip title={item.isSynced ? "当前与源对话实时联动。点击可固定数据。" : "当前为固定快照。点击可与源对话实时联动。"}>
+                              <Button type="text" size="small" onClick={() => toggleSyncStatus(item.id)}>
+                                {item.isSynced ? <LinkOutlined style={{ color: '#52c41a' }} /> : <PushpinOutlined />}
+                              </Button>
+                            </Tooltip>
+                          )}
                           
                           {/* 放大按钮（居中） */}
                           <Tooltip title="全屏查看图表">

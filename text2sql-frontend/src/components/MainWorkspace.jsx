@@ -24,6 +24,7 @@ export default function MainWorkspace({
 }) {
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  const [loadingTextMap, setLoadingTextMap] = useState({});
 
   useEffect(() => {
     if (messages.length === 0 && currentDb && currentDb !== "未连接数据库") {
@@ -96,12 +97,66 @@ export default function MainWorkspace({
   }, [targetMsgId, setTargetMsgId]);
 
   const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    setTimeout(() => {
+      // 获取包裹聊天气泡的那个滚动容器
+      const container = document.querySelector('.message-list');
+      
+      if (container) {
+        const targetScroll = container.scrollHeight - container.clientHeight;
+        const startScroll = container.scrollTop;
+        const distance = targetScroll - startScroll;
+        
+        // 💡 滚动总时长：这里设置为 800 毫秒 (0.8秒)。你想越慢，就把数字改得越大（比如 1200）
+        const duration = 800; 
+        let startTime = null;
+
+        const animation = (currentTime) => {
+          if (startTime === null) startTime = currentTime;
+          const timeElapsed = currentTime - startTime;
+          const progress = Math.min(timeElapsed / duration, 1);
+          
+          // 缓动曲线算法 (Ease-Out)：起步略快，快到终点时极其缓慢、柔和地停下
+          const easeProgress = 1 - Math.pow(1 - progress, 4);
+          
+          container.scrollTop = startScroll + distance * easeProgress;
+          
+          // 如果还没到达设定时间，继续下一帧动画
+          if (timeElapsed < duration) {
+            requestAnimationFrame(animation);
+          }
+        };
+        
+        requestAnimationFrame(animation);
+      } else {
+        // 兜底方案
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }
+    }, 100);
   };
 
   useEffect(() => {
-    if (!targetMsgId) scrollToBottom();
-  }, [messages, targetMsgId]);
+    // 在明确没有执行跳转任务时，才允许滚到底部
+    if (!targetMsgId) {
+      scrollToBottom();
+    }
+  }, [messages.length]);
+
+  useEffect(() => {
+    if (targetMsgId) {
+      setTimeout(() => {
+        const el = document.getElementById(`msg-${targetMsgId}`);
+        if (el) {
+          // block: 'center' 会让图表居中在屏幕上
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.style.transition = 'background-color 0.8s ease';
+          el.style.backgroundColor = '#e6f4ff'; 
+          setTimeout(() => { el.style.backgroundColor = ''; }, 1000);
+        }
+        // 高亮完成后，把 ID 清空，不触发任何其他滚动
+        setTargetMsgId(null); 
+      }, 200);
+    }
+  }, [targetMsgId]); // 依赖项仅为 targetMsgId
 
   // 监听 activeSessionId，只要切换了左侧的对话，就把 RAG 预估补偿值清零
   useEffect(() => {
@@ -120,6 +175,28 @@ export default function MainWorkspace({
 
     const reqSessionId = activeSessionId;
     setLoadingMap(prev => ({ ...prev, [reqSessionId]: true })); // 开启当前会话的 loading
+
+    // ==========================================
+    // 动态思考阶段模拟 
+    // ==========================================
+    const loadingStages = [
+      "正在深度解析业务语义与历史上下文...",
+      "AI 正在编写并校验执行 SQL...",
+      "正在穿透底层数据库进行安全检索...",
+      "正在对海量返回数据进行智能清洗...",
+      "正在提炼最终的数据洞察与可视化方案..."
+    ];
+    let currentStageIndex = 0;
+    setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: loadingStages[0] }));
+
+    const stageInterval = setInterval(() => {
+      currentStageIndex++;
+      // 推进到最后一个阶段后保持显示，直到请求真正结束
+      if (currentStageIndex < loadingStages.length) {
+        setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: loadingStages[currentStageIndex] }));
+      }
+    }, 2500); // 每 2.5 秒自动推进一个阶段
+    // ==========================================
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -161,7 +238,6 @@ export default function MainWorkspace({
         setRagOffset(hiddenRagTokens); 
         console.log(`[精准校准-真实波动] 纯文本占 ${expectedTextTokens}，Vanna 本次附加了 ${hiddenRagTokens} 个 RAG Tokens`);
         
-        
         // 策略 B：【高水位线缓冲模式】
         // 缓解视觉恐慌。只记当前对话中出现过的最大 RAG，进度条稳步攀升，永远为最坏情况预留容量。
         // setRagOffset(prevOffset => {
@@ -197,7 +273,10 @@ export default function MainWorkspace({
         }]);
       }
     } finally {
+      // 无论成功失败，销毁定时器并清空文案
+      clearInterval(stageInterval);
       setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
+      setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: '' }));
       abortControllerRef.current = null;
     }
   };
@@ -357,18 +436,21 @@ export default function MainWorkspace({
     // 直接用 App 传进来的真实 ID
     let currentSessionId = activeSessionId; 
     let chartTitle = msgToPush.title;
+    let originalQuestion = "分析看盘图表";
 
-    if (!chartTitle) {
-      // 从当前的 messages 列表往上找最近的一条用户提问当做标题
-      const msgIndex = messages.findIndex(m => m.id === msgToPush.id);
+    const msgIndex = messages.findIndex(m => m.id === msgToPush.id);
+    if (msgIndex !== -1) {
       for (let i = msgIndex - 1; i >= 0; i--) {
         if (messages[i].role === 'user') {
-          chartTitle = messages[i].content;
-          break;
+          originalQuestion = messages[i].content; // 1. 强制记录原话
+          
+          if (!chartTitle) {
+            chartTitle = messages[i].content; // 2. 如果碰巧大模型没给标题，就用原话兜底做标题
+          }
+          break; // 找到最近的一句提问就停止寻找
         }
       }
     }
-
 
     chartTitle = chartTitle || "数据洞察";
 
@@ -380,6 +462,7 @@ export default function MainWorkspace({
         const newWidget = {
           id: `${newWidgetIdBase}_${db.id}`, 
           title: chartTitle,
+          originalQuestion: originalQuestion,
           chartType: msgToPush.chart_suggestion,
           data: msgToPush.data,
           sql: msgToPush.sql,
@@ -397,6 +480,7 @@ export default function MainWorkspace({
       const newWidget = {
         id: `${newWidgetIdBase}_new`,
         title: chartTitle,
+        originalQuestion: originalQuestion,
         chartType: msgToPush.chart_suggestion,
         data: msgToPush.data,
         sql: msgToPush.sql,
@@ -634,7 +718,7 @@ export default function MainWorkspace({
              </div>
              <div style={{ padding: '12px 16px', borderRadius: '12px', backgroundColor: '#f5f7fa', display: 'flex', alignItems: 'center' }}>
                <Spin size="small" style={{ marginRight: 8 }} />
-               <span style={{ color: '#666' }}>AI 正在查询数据并生成图表...</span>
+               <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
              </div>
           </div>
         )}

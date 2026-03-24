@@ -560,38 +560,47 @@ export default function App() {
     }
   };
 
-  // === 实时联动与级联删除同步引擎 ===
+  // === 实时联动与孤儿图表拦截引擎 ===
   useEffect(() => {
     setDashboards(prevDashboards => {
       let hasChanges = false;
       const nextDashboards = prevDashboards.map(db => {
         let dbChanged = false;
         
-        const validItems = db.items.filter(item => {
-          if (!item.source) return true; 
+        const updatedItems = db.items.map(item => {
+          if (!item.source) return item; 
           
           const session = sessions.find(s => s.id === item.source.sessionId);
-          if (!session) return false; 
+          // 💡 核心变动：如果源对话被删，不删除图表！而是把它标记为“孤儿快照”
+          if (!session) {
+            if (!item.isOrphaned) {
+              dbChanged = true;
+              return { ...item, isSynced: false, isOrphaned: true };
+            }
+            return item;
+          }
 
-          if (item.isSynced === false) return true; 
-
-          return session.messages.some(m => m.id === item.source.msgId);
-        }).map(item => {
-          if (!item.source) return item;
+          // 如果没有开启实时联动，保持原样
           if (item.isSynced === false) return item; 
 
-          const session = sessions.find(s => s.id === item.source.sessionId);
+          // 正常实时联动同步数据
           const msg = session.messages.find(m => m.id === item.source.msgId);
-          
           if (msg && (item.chartType !== msg.chart_suggestion || item.sql !== msg.sql || JSON.stringify(item.data) !== JSON.stringify(msg.data))) {
             dbChanged = true;
-            return { ...item, chartType: msg.chart_suggestion, sql: msg.sql, data: msg.data };
+            return { ...item, chartType: msg.chart_suggestion, sql: msg.sql, data: msg.data, isOrphaned: false };
+          }
+          
+          // 如果它之前是孤儿，但源对话奇迹般地回来了（比如刚刚被复活），去掉孤儿标记
+          if (item.isOrphaned) {
+             dbChanged = true;
+             return { ...item, isOrphaned: false };
           }
           return item;
         });
 
-        if (validItems.length !== db.items.length || dbChanged) hasChanges = true;
-        return { ...db, items: validItems };
+        // 深度比对是否有变化
+        if (JSON.stringify(db.items) !== JSON.stringify(updatedItems)) hasChanges = true;
+        return { ...db, items: updatedItems };
       });
       return hasChanges ? nextDashboards : prevDashboards;
     });
@@ -645,6 +654,50 @@ export default function App() {
   const handleDeleteSession = (sessionId) => { Modal.confirm({ title: '确认删除？', onOk: () => { const newSessions = sessions.filter(s => s.id !== sessionId); if (newSessions.length === 0) newSessions.push({ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }); setSessions(newSessions); if (activeSessionId === sessionId) setActiveSessionId(newSessions[0].id); }}); };
   const handleRenameSession = (session) => { let newName = session.title; Modal.confirm({ title: '重命名', content: <Input defaultValue={session.title} onChange={e => newName = e.target.value} />, onOk: () => { if (newName.trim()) setSessions(prev => prev.map(s => s.id === session.id ? { ...s, title: newName.trim() } : s)); }}); };
   const handleTogglePinSession = (sessionId) => { setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, isPinned: !s.isPinned } : s)); };
+
+  const handleResurrectWidget = (widget) => {
+    const newSessionId = `session_${Date.now()}`;
+    const newMsgId = Date.now() + 1;
+
+    const questionText = widget.originalQuestion || widget.title || "请分析这个图表的数据";
+
+    // 1. 凭空捏造一个包含图表上下文的“前世对话”
+    const newSession = {
+      id: newSessionId,
+      title: `[恢复] ${widget.title}`,
+      timestamp: Date.now(),
+      messages: [
+        { id: Date.now(), role: 'user', content: questionText },
+        { 
+          id: newMsgId, 
+          role: 'system', 
+          title: "数据图表复活成功", 
+          message: "我已经为您恢复了该图表的数据和底层 SQL。您可以基于此上下文继续向我追问，或直接对图表进行修改。", 
+          sql: widget.sql, 
+          data: widget.data, 
+          chart_suggestion: widget.chartType,
+          actual_model: currentLlm 
+        }
+      ]
+    };
+
+    // 2. 将新对话插入系统
+    setSessions([newSession, ...sessions]);
+
+    // 3. 将看板里的这个孤儿图表“重新认亲”，指向这个新对话，并开启实时联动
+    setDashboards(prev => prev.map(db => ({
+      ...db,
+      items: db.items.map(item => item.id === widget.id 
+        ? { ...item, isOrphaned: false, isSynced: true, source: { sessionId: newSessionId, msgId: newMsgId } } 
+        : item)
+    })));
+
+    // 4. 瞬间切回工作区，由于带有上下文，AI 下次生成的 SQL 将完美继承！
+    setActiveSessionId(newSessionId);
+    setTargetMsgId(newMsgId); // 让页面自动滚到刚复活的图表
+    setCurrentView('chat');
+    message.success("图表已成功复活！并为您重建了底层 SQL 上下文。");
+  };
 
   const getGroupedMenuItems = () => {
     const now = Date.now(); const pinned = []; const today = []; const recent = []; const older = [];
@@ -841,7 +894,13 @@ export default function App() {
               hideSqlSource={!!currentUser?.hide_sql_source}
             />
           ) : (
-            <Dashboard dashboards={dashboards} setDashboards={setDashboards} sessions={sessions} onJumpToChat={handleJumpToChat} />
+            <Dashboard 
+              dashboards={dashboards} 
+              setDashboards={setDashboards} 
+              sessions={sessions} 
+              onJumpToChat={handleJumpToChat} 
+              onResurrectWidget={handleResurrectWidget}
+            />
           )}
         </Content>
       </Layout>
