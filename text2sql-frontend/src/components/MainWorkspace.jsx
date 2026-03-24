@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Input, Button, Spin, Modal, Checkbox, 
   Divider, message, Tag, Space, Tooltip, Progress } from 'antd';
 import { 
-  UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, 
+  UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined, 
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
@@ -235,7 +235,7 @@ export default function MainWorkspace({
 
     const hide = message.loading('正在将经验写入向量数据库...', 0);
     try {
-      await axios.post('http://localhost:8080/api/train', {
+      await axios.post('http://localhost:8080/api/training', {
         question: userMsg.content,
         sql: systemMsg.sql
       });
@@ -281,6 +281,25 @@ export default function MainWorkspace({
       }]);
     } finally {
       setLoadingMap(prev => ({ ...prev, [activeSessionId]: false }));
+    }
+  };
+
+  const handleExtractRule = async (systemMsgId) => {
+    const msgIndex = messages.findIndex(m => m.id === systemMsgId);
+    if (msgIndex === -1) return;
+    
+    // 截取到当前消息为止的历史上下文，发给后端分析
+    const historyToAnalyze = messages.slice(0, msgIndex + 1);
+
+    const hide = message.loading('AI 正在深度阅读上下文，提炼业务规则...', 0);
+    try {
+      const res = await axios.post('http://localhost:8080/api/extract_rule', { history: historyToAnalyze });
+      hide();
+      // 弹出包含规则具体内容的绿框，停留 5 秒
+      message.success(`提炼成功！AI 已永久记住规则：${res.data.rule}`, 5);
+    } catch (error) {
+      hide();
+      message.warning(error.response?.data?.detail || "提炼失败，请重试");
     }
   };
 
@@ -550,6 +569,12 @@ export default function MainWorkspace({
                               </Button>
                             </Tooltip>
                           )}
+
+                          <Tooltip title="AI 将自动总结这段对话中的业务规则（如活跃/高价值定义）并永久存入系统字典">
+                            <Button type="text" size="small" icon={<BookOutlined />} onClick={() => handleExtractRule(item.id)} style={{ color: '#722ed1', fontSize: '13px' }}>
+                              提炼业务规则
+                            </Button>
+                          </Tooltip>
 
                           {item.data && item.data.length > 0 && (
                             <Tooltip title="让 AI 深度分析这份数据，提取业务洞察">

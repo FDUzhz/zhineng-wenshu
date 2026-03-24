@@ -5,6 +5,10 @@ from core.state import app_state
 from core.config import DATA_DIR
 import concurrent.futures
 import time
+from pydantic import BaseModel
+
+class ExtractRuleRequest(BaseModel):
+    history: list
 
 router = APIRouter()
 
@@ -40,7 +44,15 @@ def ask_database(request: AskRequest):
                 context_lines.append(f"AI上一次生成的SQL: {m.get('sql')}")
 
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
-        final_query = f"{context_str}基于上述上下文，请回答当前最新问题: {request.query}"
+        clarify_instruction = """
+        【严格业务术语拦截指令】：
+        请仔细检查用户的提问中是否包含尚未明确定义的业务术语（例如：“活跃用户”、“高客单价”、“流失客户”、“复购”等）。
+        如果表结构注释或历史上下文中【没有】明确该术语的计算逻辑，严禁凭空猜测并生成 SQL！
+        你必须停止生成 SQL，并直接回复一段纯文本，严格以 "CLARIFY:" 开头，向用户反问该术语的定义。
+        例如："CLARIFY: 请问您对【活跃用户】的定义是什么？是指近30天有登录记录，还是有交易记录？"
+        """
+        
+        final_query = f"{context_str}\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
         
         raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
         if raw_sql.strip().startswith("CLARIFY:"):
@@ -329,3 +341,47 @@ async def refresh_suggestions():
         
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"重新生成推荐问题失败: {str(e)}")
+    
+    
+@router.post("/api/extract_rule")
+def extract_business_rule(req: ExtractRuleRequest):
+    try:
+        if not app_state.is_llm_configured:
+            raise HTTPException(status_code=400, detail="未配置 AI 基座")
+
+        # 将最近的对话记录拼接成文本供 AI 阅读 (最多回溯 8 条防超载)
+        chat_text = "\n".join([
+            f"{m.get('role', 'unknown')}: {m.get('content') or m.get('message') or ''}" 
+            for m in req.history[-8:]
+        ])
+        
+        prompt = f"""
+        你是一个严谨的数据资产管理员。请阅读以下用户与AI的最近对话记录：
+        {chat_text}
+        
+        任务：
+        请判断用户是否在对话中明确了某个“业务规则”、“指标口径”或“术语定义”（例如用户解释了什么是活跃用户）。
+        如果找到了，请将其提炼成一句【极其严谨的业务陈述句】（例如：“活跃用户的定义是：近30天内有登录记录的 user”）。
+        如果没有找到明确的定义，或者信息太模糊，请严格仅回复四个字："无业务规则"。
+        """
+        
+        response = app_state.client.chat.completions.create(
+            model=app_state.CURRENT_LLM_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1 # 极低温度保证严谨
+        )
+        
+        rule_text = response.choices[0].message.content.strip()
+        
+        # 拦截：如果 AI 觉得没有规则，或者超出了记忆范围
+        if "无业务规则" in rule_text or not rule_text:
+            raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或对话已超出记忆范围。")
+            
+        # 成功提炼！直接调用 Vanna 存入 doc 知识库
+        app_state.vn.train(documentation=rule_text)
+        
+        return {"status": "success", "message": "提炼成功", "rule": rule_text}
+    except HTTPException as he:
+        raise he
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"提炼失败: {str(e)}")
