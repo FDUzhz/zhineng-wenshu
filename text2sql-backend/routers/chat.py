@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest
 from core.state import app_state
 from core.config import DATA_DIR
+import concurrent.futures
 
 router = APIRouter()
 
@@ -60,10 +61,25 @@ def ask_database(request: AskRequest):
             
         try:
             safe_sql = enforce_sql_limit(clean_sql, max_limit=app_state.settings["max_limit"])
-            df = app_state.vn.run_sql(safe_sql)
+            timeout_sec = app_state.settings.get("timeout", 30) # 获取前端配置的超时秒数
+            # 使用单线程池将数据库查询包装起来，赋予它“可超时”的属性
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(app_state.vn.run_sql, safe_sql)
+                try:
+                    # 如果在 timeout_sec 时间内没出结果，会立刻抛出 TimeoutError
+                    df = future.result(timeout=timeout_sec)
+                except concurrent.futures.TimeoutError:
+                    return {
+                        "title": "⚠️ 安全系统强行熔断", 
+                        "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。", 
+                        "sql": safe_sql, 
+                        "data": [], 
+                        "chart_suggestion": "text_only", 
+                        "suggestions": []
+                    }
         except Exception as e:
             return {
-                "title": "语法解析失败", "message": f"错误信息：{str(e)}", 
+                "title": "SQL执行失败", "message": f"错误信息：{str(e)}", 
                 "sql": clean_sql, "data": [], "chart_suggestion": None, "suggestions": []
             }
         df = df.replace({float('nan'): None})

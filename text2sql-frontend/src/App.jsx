@@ -130,7 +130,10 @@ export default function App() {
         temperature: res.data.temperature,
         context_len: res.data.context_len
       });
-      securityForm.setFieldsValue({ max_limit: res.data.max_limit });
+      securityForm.setFieldsValue({ 
+        max_limit: res.data.max_limit,
+        timeout: res.data.timeout
+      });
       if (res.data.rbac_policies) {
         setRbacData(res.data.rbac_policies);
       }
@@ -489,7 +492,7 @@ export default function App() {
       try {
         // 这个耗时请求不再阻塞 UI 弹窗，而在后台悄悄运行
         await axios.post('http://localhost:8080/api/refresh_suggestions');
-        message.success({ content: '✨ 专属推荐问题已更新！刷新工作区即可查看。', key: 'refreshSugg', duration: 3 });
+        message.success({ content: '专属推荐问题已更新！刷新工作区即可查看。', key: 'refreshSugg', duration: 3 });
         
         // 可选：触发全局刷新 state
         // setGlobalRefresh(prev => !prev); 
@@ -1275,13 +1278,20 @@ export default function App() {
                 为防止恶意查询或大模型生成的 SQL 导致底层业务库瘫痪，请设置系统级的物理熔断阈值。
                </div>
                {/* 给这里的表单加上 form 实例和 onFinish 事件 */}
-               <Form form={securityForm} layout="vertical" onFinish={handleSaveSettings}>
+               <Form 
+                 form={securityForm} 
+                 layout="vertical" 
+                 onFinish={handleSaveSettings}
+                 initialValues={{ max_limit: 500, timeout: 30 }} 
+               >
                  <Form.Item label="单次查询最大返回行数 (Global LIMIT)" name="max_limit" tooltip="系统将在所有大模型生成的 SELECT 语句末尾强制追加此 LIMIT">
                    <Input type="number" suffix="行" />
                  </Form.Item>
-                 <Form.Item label="全局查询超时时间 (Timeout)">
-                   <Input type="number" suffix="秒" defaultValue={30} />
+                 
+                 <Form.Item label="全局查询超时时间 (Timeout)" name="timeout">
+                   <Input type="number" suffix="秒" />
                  </Form.Item>
+                 
                  <Button type="primary" htmlType="submit">应用安全规则</Button>
                </Form>
             </div>

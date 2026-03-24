@@ -9,7 +9,9 @@ class AppState:
         self.settings = {
             "temperature": SYSTEM_SETTINGS_TABLE.get("temperature", 0.1),
             "context_len": SYSTEM_SETTINGS_TABLE.get("context_len", 4),
-            "max_limit": SYSTEM_SETTINGS_TABLE.get("max_limit", 500)
+            "max_limit": SYSTEM_SETTINGS_TABLE.get("max_limit", 500), 
+            "timeout": SYSTEM_SETTINGS_TABLE.get("timeout", 30),
+            "rbac_policies": SYSTEM_SETTINGS_TABLE.get("rbac_policies", {})
         }
         db_api_key = SYSTEM_SETTINGS_TABLE.get("llm_api_key") or DEFAULT_API_KEY
         db_base_url = SYSTEM_SETTINGS_TABLE.get("llm_base_url") or DEFAULT_BASE_URL

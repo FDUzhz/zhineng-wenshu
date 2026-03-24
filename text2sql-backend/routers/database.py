@@ -189,6 +189,7 @@ async def get_system_settings():
         "temperature": SYSTEM_SETTINGS_TABLE.get("temperature", 0.1),
         "context_len": SYSTEM_SETTINGS_TABLE.get("context_len", 4),
         "max_limit": SYSTEM_SETTINGS_TABLE.get("max_limit", 500),
+        "timeout": SYSTEM_SETTINGS_TABLE.get("timeout", 30),
         "rbac_policies": SYSTEM_SETTINGS_TABLE.get("rbac_policies", {})
     }
 
@@ -211,6 +212,9 @@ async def update_system_settings(req: SystemSettingsRequest):
         if req.max_limit is not None:
             SYSTEM_SETTINGS_TABLE["max_limit"] = int(req.max_limit)
             app_state.settings["max_limit"] = int(req.max_limit)
+        if req.timeout is not None:
+            SYSTEM_SETTINGS_TABLE["timeout"] = int(req.timeout)
+            app_state.settings["timeout"] = int(req.timeout)
         if req.rbac_policies is not None:
             SYSTEM_SETTINGS_TABLE["rbac_policies"] = req.rbac_policies
             app_state.settings["rbac_policies"] = req.rbac_policies

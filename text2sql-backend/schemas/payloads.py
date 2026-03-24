@@ -57,3 +57,4 @@ class SystemSettingsRequest(BaseModel):
     context_len: int = None
     max_limit: int = None
     rbac_policies: dict = None
+    timeout: int = None

@@ -29,6 +29,7 @@ SYSTEM_SETTINGS_TABLE = {
     "temperature": 0.1,
     "context_len": 4,
     "max_limit": 500,
+    "timeout": 30,
     "rbac_policies": {
         "admin": ["manage_db", "manage_asset", "train_kb", "config_llm", "ai_analysis"],
         "workspace_admin": ["manage_db", "manage_asset", "train_kb", "ai_analysis"],
