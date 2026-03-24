@@ -64,7 +64,7 @@ export default function MainWorkspace({
   });
   activeContextText += `基于上述上下文，请回答当前最新问题: ${inputValue}`;
 
-  // 使用系统自学习的系数进行极其精准的乘法运算
+  // 使用系统自学习的系数进行乘法运算
   const baseTextTokens = Math.ceil(activeContextText.length * 1.0); 
   const estimatedTokens = baseTextTokens + ragOffset; 
   
