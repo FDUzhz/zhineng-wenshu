@@ -4,6 +4,7 @@ from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest
 from core.state import app_state
 from core.config import DATA_DIR
 import concurrent.futures
+import time
 
 router = APIRouter()
 
@@ -61,22 +62,39 @@ def ask_database(request: AskRequest):
             
         try:
             safe_sql = enforce_sql_limit(clean_sql, max_limit=app_state.settings["max_limit"])
-            timeout_sec = app_state.settings.get("timeout", 30) # 获取前端配置的超时秒数
+            timeout_sec = float(app_state.settings.get("timeout", 30)) # 获取前端配置的超时秒数
             # 使用单线程池将数据库查询包装起来，赋予它“可超时”的属性
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(app_state.vn.run_sql, safe_sql)
-                try:
-                    # 如果在 timeout_sec 时间内没出结果，会立刻抛出 TimeoutError
-                    df = future.result(timeout=timeout_sec)
-                except concurrent.futures.TimeoutError:
-                    return {
-                        "title": "⚠️ 安全系统强行熔断", 
-                        "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。", 
-                        "sql": safe_sql, 
-                        "data": [], 
-                        "chart_suggestion": "text_only", 
-                        "suggestions": []
-                    }
+            
+            print(f"[安全引擎] 准备连接数据库，当前设定的物理熔断阈值: {timeout_sec} 秒")
+            print(f"[执行 SQL] {safe_sql}")
+
+            start_time = time.time()
+
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            future = executor.submit(app_state.vn.run_sql, safe_sql)
+            
+            try:
+                # 设定闹钟，如果规定时间内没出结果，立刻引发 TimeoutError
+                df = future.result(timeout=timeout_sec)
+                # 正常跑完，和平关闭线程池
+                executor.shutdown(wait=False) 
+
+                elapsed_time = time.time() - start_time
+                print(f"[性能探针] SQL 执行完毕，实际底层耗时: {elapsed_time:.4f} 秒")
+                
+            except concurrent.futures.TimeoutError:
+                # 发生超时
+                executor.shutdown(wait=False, cancel_futures=True) 
+                elapsed_time = time.time() - start_time
+                print(f"[安全引擎] 触发物理熔断，耗时到达 {elapsed_time:.4f} 秒，已被主线程强行拔网线")
+                return {
+                    "title": "安全系统强行熔断", 
+                    "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。", 
+                    "sql": safe_sql, 
+                    "data": [], 
+                    "chart_suggestion": "text_only", 
+                    "suggestions": []
+                }
         except Exception as e:
             return {
                 "title": "SQL执行失败", "message": f"错误信息：{str(e)}", 
