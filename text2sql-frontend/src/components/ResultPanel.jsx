@@ -3,20 +3,20 @@ import { Tabs, Table, Button, Space, Select, Input, message, Modal } from 'antd'
 import { 
   CodeOutlined, TableOutlined, BarChartOutlined, 
   DownloadOutlined, PlayCircleOutlined, FileExcelOutlined,
-  PushpinOutlined, FullscreenOutlined
+  PushpinOutlined, FullscreenOutlined 
 } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import axios from 'axios';
 
-export default function ResultPanel({
-  sql: initialSql,
-  data: initialData,
-  chartType: initialChartType,
-  onDataUpdate,
-  onChartTypeChange,
-  onPush,
-  canViewSqlSource = true,
-  currentUsername
+export default function ResultPanel({ 
+  sql: initialSql, 
+  data: initialData, 
+  chartType: initialChartType, 
+  canViewSql,
+  canEditSql,
+  onDataUpdate, 
+  onChartTypeChange, 
+  onPush 
 }) {
   const [localSql, setLocalSql] = useState(initialSql);
   const [localData, setLocalData] = useState(initialData);
@@ -36,12 +36,6 @@ export default function ResultPanel({
     setActiveTab((initialChartType === 'table' || initialChartType === 'text_only') ? 'data' : 'chart');
   }, [initialSql, initialData, initialChartType]);
 
-  useEffect(() => {
-    if (!canViewSqlSource && activeTab === 'sql') {
-      setActiveTab('data');
-    }
-  }, [canViewSqlSource, activeTab]);
-
   const columns = localData && localData.length > 0 
     ? Object.keys(localData[0]).map(key => ({ title: key, dataIndex: key, key: key }))
     : [];
@@ -51,25 +45,20 @@ export default function ResultPanel({
     if (!localData || localData.length === 0) return {};
 
     const keys = Object.keys(localData[0]);
-    
-    // 提取 X 轴 (优先找文本列，如果没有文本列就默认第一列)
     const xAxisKey = keys.find(k => typeof localData[0][k] === 'string' && isNaN(Number(localData[0][k]))) || keys[0];
 
-    // 提取 Y 轴 (排除 X 轴，只取数值列，防止把 "类别" 这种纯文本拿去画高度导致白屏)
     let yAxisKeys = keys.filter(key => {
       if (key === xAxisKey) return false;
       const testVal = localData[0][key];
       return typeof testVal === 'number' || (typeof testVal === 'string' && !isNaN(parseFloat(testVal)));
     });
 
-    // 如果没找到数值列，强行拿除了 xAxisKey 之外的列
     if (yAxisKeys.length === 0 && keys.length > 1) {
       yAxisKeys = [keys.find(k => k !== xAxisKey) || keys[1]];
     } else if (yAxisKeys.length === 0) {
       yAxisKeys = [keys[0]];
     }
 
-    // 强制数据清洗，确保所有 Y 轴的数据都是 Number 类型
     const cleanData = localData.map(row => {
       const newRow = { ...row };
       yAxisKeys.forEach(k => {
@@ -78,15 +67,12 @@ export default function ResultPanel({
       return newRow;
     });
 
-    // 准备 X 轴坐标数据
     const xData = cleanData.map(item => item[xAxisKey]);
 
-    // 渲染饼图
     if (localChartType === 'pie') {
       return {
           tooltip: { trigger: 'item' },
           legend: { top: '5%', left: 'center', type: 'scroll' },
-          // 显式隐藏 X 轴和 Y 轴，彻底消除幽灵坐标线
           xAxis: { show: false },
           yAxis: { show: false },
           series: [{ type: 'pie', radius: '50%', data: cleanData.map(item => ({ name: item[xAxisKey], value: item[yAxisKeys[0]] })) }]
@@ -94,47 +80,31 @@ export default function ResultPanel({
     }
 
     const isHorizontal = localChartType === 'horizontal_bar';
-    const actualChartType = isHorizontal ? 'bar' : localChartType; // 条形图底层也是 bar
+    const actualChartType = isHorizontal ? 'bar' : localChartType;
 
-    // 构建所有数值列的 Series 数据
     const seriesData = yAxisKeys.map(key => ({
       name: key,
       type: actualChartType,
       data: cleanData.map(item => item[key]),
-      label: { show: isHorizontal, position: 'right' } // 条形图默认在右侧显示数字，更直观
+      label: { show: isHorizontal, position: 'right' }
     }));
 
-    // === 渲染条形图 ===
     if (isHorizontal) {
       return {
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
         legend: { data: yAxisKeys },
         grid: { left: '3%', right: '8%', bottom: '3%', top: '15%', containLabel: true },
         xAxis: { type: 'value' },
-        yAxis: { 
-          type: 'category', 
-          data: xData,
-          axisLabel: { interval: 0, width: 100, overflow: 'truncate' } // 纵向刻度标签不需要旋转
-        },
+        yAxis: { type: 'category', data: xData, axisLabel: { interval: 0, width: 100, overflow: 'truncate' } },
         series: seriesData
       };
     }
 
-    // 渲染常规柱状图 / 折线图
     return {
       tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
       legend: { data: yAxisKeys },
       grid: { bottom: '15%', containLabel: true },
-      xAxis: { 
-        type: 'category', 
-        data: xData, 
-        axisLabel: { 
-          interval: 'auto',      
-          rotate: 45,            
-          overflow: 'truncate',  
-          width: 80 
-        } 
-      },
+      xAxis: { type: 'category', data: xData, axisLabel: { interval: 'auto', rotate: 45, overflow: 'truncate', width: 80 } },
       yAxis: { type: 'value' },
       series: seriesData
     };
@@ -169,10 +139,7 @@ export default function ResultPanel({
     if (!localSql.trim()) return message.warning("SQL 不能为空");
     setIsRunning(true);
     try {
-      const res = await axios.post('http://localhost:8080/api/run_sql', {
-        sql: localSql,
-        username: currentUsername
-      });
+      const res = await axios.post('http://localhost:8080/api/run_sql', {sql: localSql});
       message.success("执行成功！图表与数据已刷新。");
       if (onDataUpdate) {
         onDataUpdate(localSql, res.data.data, res.data.chart_suggestion);
@@ -233,16 +200,34 @@ export default function ResultPanel({
     ),
   });
 
-  if (canViewSqlSource) {
+  // 对于有查看SQL权限的用户显示 Tab 页
+  if (canViewSql) {
     items.push({
       key: 'sql',
       label: <span><CodeOutlined /> SQL 源码</span>,
       children: (
         <div style={{ background: '#282c34', padding: '16px', borderRadius: '8px' }}>
-          <Input.TextArea value={localSql} onChange={(e) => setLocalSql(e.target.value)} autoSize={{ minRows: 3, maxRows: 15 }} style={{ fontFamily: 'monospace', background: 'transparent', color: '#abb2bf', border: 'none', boxShadow: 'none', padding: 0, fontSize: '14px' }} />
-          <div style={{ textAlign: 'right', marginTop: '12px' }}>
-            <Button type="primary" icon={<PlayCircleOutlined />} onClick={handleRunSQL} loading={isRunning}>运行修改后的 SQL</Button>
-          </div>
+          {canEditSql ? (
+            <Input.TextArea 
+              value={localSql} 
+              onChange={(e) => setLocalSql(e.target.value)} 
+              autoSize={{ minRows: 3, maxRows: 15 }} 
+              style={{ fontFamily: 'monospace', background: 'transparent', color: '#abb2bf', border: 'none', boxShadow: 'none', padding: 0, fontSize: '14px' }} 
+            />
+          ) : (
+            <div style={{ fontFamily: 'monospace', color: '#abb2bf', fontSize: '14px', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+              {localSql}
+            </div>
+          )}
+          
+          {/* 如果没有修改权限，直接隐藏运行按钮 */}
+          {canEditSql && (
+            <div style={{ textAlign: 'right', marginTop: '12px' }}>
+              <Button type="primary" icon={<PlayCircleOutlined />} onClick={handleRunSQL} loading={isRunning}>
+                运行修改后的 SQL
+              </Button>
+            </div>
+          )}
         </div>
       ),
     });

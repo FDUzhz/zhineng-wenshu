@@ -3,7 +3,6 @@ from fastapi import APIRouter, HTTPException
 from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest
 from core.state import app_state
 from core.config import DATA_DIR
-from core.config import SYSTEM_USERS_TABLE
 import concurrent.futures
 import time
 from pydantic import BaseModel
@@ -12,14 +11,6 @@ class ExtractRuleRequest(BaseModel):
     history: list
 
 router = APIRouter()
-
-def should_hide_sql_source(username: str = None) -> bool:
-    if not username:
-        return False
-    user = SYSTEM_USERS_TABLE.get(username)
-    if not user:
-        return False
-    return bool(user.get("hide_sql_source", False))
 
 # SQL 安全与限流拦截器
 def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
@@ -45,7 +36,6 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
 @router.post("/api/ask")
 def ask_database(request: AskRequest):
     try:
-        hide_sql_source = should_hide_sql_source(request.username)
         context_lines = []
         for m in request.history[-app_state.settings["context_len"]:]:
             if m.get('role') == 'user':
@@ -112,7 +102,7 @@ def ask_database(request: AskRequest):
                 return {
                     "title": "安全系统强行熔断", 
                     "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。", 
-                    "sql": None if hide_sql_source else safe_sql,
+                    "sql": safe_sql,
                     "data": [], 
                     "chart_suggestion": "text_only", 
                     "suggestions": []
@@ -120,8 +110,7 @@ def ask_database(request: AskRequest):
         except Exception as e:
             return {
                 "title": "SQL执行失败", "message": f"错误信息：{str(e)}", 
-                "sql": None if hide_sql_source else clean_sql,
-                "data": [], "chart_suggestion": None, "suggestions": []
+                "sql": clean_sql, "data": [], "chart_suggestion": None, "suggestions": []
             }
         df = df.replace({float('nan'): None})
             
@@ -186,7 +175,7 @@ def ask_database(request: AskRequest):
         return {
             "title": title, 
             "message": message, 
-            "sql": None if hide_sql_source else safe_sql,
+            "sql": safe_sql, 
             "data": json_data, 
             "chart_suggestion": chart_suggestion, 
             "suggestions": suggestions,
@@ -199,8 +188,6 @@ def ask_database(request: AskRequest):
 @router.post("/api/run_sql")
 def run_sql_direct(request: RunSQLRequest):
     try:
-        if should_hide_sql_source(request.username):
-            raise HTTPException(status_code=403, detail="当前账号已禁用 SQL 源码查看与手动执行权限。")
         if not app_state.vn.is_sql_safe(request.sql):
             raise HTTPException(status_code=400, detail="禁止执行包含修改或删除指令的 SQL。")
         df = app_state.vn.run_sql(request.sql)
@@ -340,7 +327,6 @@ async def refresh_suggestions():
         questions_list = json.loads(json_str.group(0))
         
         safe_db_name = current_db.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
-        from core.config import DATA_DIR
         import os
         cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{safe_db_name}.json")
         
@@ -355,7 +341,7 @@ async def refresh_suggestions():
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"重新生成推荐问题失败: {str(e)}")
     
-    
+
 @router.post("/api/extract_rule")
 def extract_business_rule(req: ExtractRuleRequest):
     try:

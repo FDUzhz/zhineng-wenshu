@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Layout, Menu, Button, Typography, Space, Popover,
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
-  Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs, Switch } from 'antd'; 
+  Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd'; 
 import { 
   MessageOutlined, DashboardOutlined, PlusOutlined, 
   SettingOutlined, UserOutlined, DatabaseOutlined, BookOutlined,
@@ -315,8 +315,7 @@ export default function App() {
       const response = await axios.post('http://localhost:8080/api/login', values);
       const userObj = {
         username: response.data.username,
-        role: response.data.role,
-        hide_sql_source: !!response.data.hide_sql_source
+        role: response.data.role
       };
       
       setCurrentUser(userObj);
@@ -365,25 +364,6 @@ export default function App() {
       fetchSystemUsers(); 
     } catch (error) {
       message.error(error.response?.data?.detail || "更新权限失败");
-    }
-  };
-
-  const handleHideSqlChange = async (username, hideSqlSource) => {
-    try {
-      await axios.put(`http://localhost:8080/api/users/${username}/hide_sql`, {
-        hide_sql_source: hideSqlSource,
-        operator_username: currentUser?.username
-      });
-      message.success(`已更新 ${username} 的 SQL 源码权限`);
-      fetchSystemUsers();
-
-      if (currentUser?.username === username) {
-        const updatedCurrentUser = { ...currentUser, hide_sql_source: hideSqlSource };
-        setCurrentUser(updatedCurrentUser);
-        localStorage.setItem('currentUser', JSON.stringify(updatedCurrentUser));
-      }
-    } catch (error) {
-      message.error(error.response?.data?.detail || '更新 SQL 源码权限失败');
     }
   };
 
@@ -730,16 +710,39 @@ export default function App() {
   };
 
 
-    // 勾选框变更处理器
+  // 勾选框变更处理器
   const handleRbacChange = (role, featureKey, isChecked) => {
     setRbacData(prev => {
-      const roleKeys = prev[role] || [];
+      let roleKeys = prev[role] ? [...prev[role]] : [];
+
+      if (isChecked) {
+        // 勾选操作
+        if (!roleKeys.includes(featureKey)) roleKeys.push(featureKey);
+        
+        // 如果赋予了【修改 SQL】权限，强制自动赋予【查看 SQL】权限
+        if (featureKey === 'edit_sql' && !roleKeys.includes('view_sql')) {
+          roleKeys.push('view_sql');
+          message.info(`已自动为 ${role} 开启关联权限：允许查看 SQL`);
+        }
+      } else {
+        // 取消勾选操作
+        roleKeys = roleKeys.filter(k => k !== featureKey);
+        
+        // 如果剥夺了【查看 SQL】权限，强制自动剥夺【修改 SQL】权限
+        if (featureKey === 'view_sql' && roleKeys.includes('edit_sql')) {
+          roleKeys = roleKeys.filter(k => k !== 'edit_sql');
+          message.warning(`已自动为 ${role} 关闭关联权限：允许修改 SQL`);
+        }
+      }
+
       return {
         ...prev,
-        [role]: isChecked ? [...roleKeys, featureKey] : roleKeys.filter(k => k !== featureKey)
+        [role]: roleKeys
       };
     });
   };
+
+
   // 智能分离业务知识库数据 (提取 SQL 经验和纯文本业务规则)
   const sqlKnowledge = kbData.filter(item => item.training_data_type === 'sql' || item.question);
   
@@ -890,8 +893,8 @@ export default function App() {
               dashboards={dashboards} setDashboards={setDashboards}
               targetMsgId={targetMsgId} setTargetMsgId={setTargetMsgId}
               contextLen={contextLen}
-              currentUsername={currentUser?.username}
-              hideSqlSource={!!currentUser?.hide_sql_source}
+              canViewSql={checkPermission('view_sql')} 
+              canEditSql={checkPermission('edit_sql')}
             />
           ) : (
             <Dashboard 
@@ -1005,7 +1008,7 @@ export default function App() {
                     width: '85%', 
                     render: text => <ExpandableContent text={text} />
                   },
-                  { title: '操作', width: '20%', render: (_, r) => (
+                  { title: '操作', width: '25%', render: (_, r) => (
                     // Vanna 删文档和删 SQL 调用的是同一个 ID 接口，底层完美通用！
                     <Space>
                       {/* 增加编辑按钮 */}
@@ -1247,7 +1250,7 @@ export default function App() {
                       },
                       { title: '角色分配', 
                         dataIndex: 'role', 
-                        width: '40%', 
+                        width: '35%', 
                         render: (role, record) => (
                         <Select 
                           value={role} 
@@ -1260,24 +1263,11 @@ export default function App() {
                           <Select.Option value="user"><span style={{ color: '#096dd9' }}>普通业务员</span></Select.Option>
                         </Select>
                       )},
-                      {
-                        title: 'SQL 源码',
-                        dataIndex: 'hide_sql_source',
-                        width: '20%',
-                        render: (hideSqlSource, record) => (
-                          <Switch
-                            checked={!hideSqlSource}
-                            checkedChildren="可见"
-                            unCheckedChildren="隐藏"
-                            onChange={(checked) => handleHideSqlChange(record.username, !checked)}
-                          />
-                        )
-                      },
                       // 带有二次确认和 admin 保护机制的删除列
                       { 
                         title: '移除账号', 
                         key: 'action', 
-                        width: '20%',
+                        width: '25%',
                         render: (_, record) => (
                           <Popconfirm
                             title={`确定要物理删除账号 [${record.username}] 吗？`}
@@ -1315,9 +1305,6 @@ export default function App() {
                           <Select.Option value="workspace_admin">空间管理员</Select.Option>
                           <Select.Option value="user">普通业务员</Select.Option>
                         </Select>
-                      </Form.Item>
-                      <Form.Item name="hide_sql_source" label="SQL 源码权限" valuePropName="checked" initialValue={false} style={{marginBottom: 16}}>
-                        <Switch checkedChildren="隐藏源码" unCheckedChildren="可看源码" />
                       </Form.Item>
                       <Button type="primary" htmlType="submit" size="small" block>创建并入库</Button>
                     </Form>
@@ -1409,6 +1396,8 @@ export default function App() {
                    { key: 'train_kb', action: '训练业务规则与知识库' },
                    { key: 'config_llm', action: '修改底层大模型节点' },
                    { key: 'ai_analysis', action: '调用消耗巨大的 AI 深度分析' },
+                   { key: 'view_sql', action: '查看底层 SQL 源码' },
+                   { key: 'edit_sql', action: '手动修改并执行 SQL' },
                  ]}
                  columns={[
                    { title: '系统功能操作', dataIndex: 'action', width: '40%' },
