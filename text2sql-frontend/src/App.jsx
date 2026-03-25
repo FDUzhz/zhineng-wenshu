@@ -207,7 +207,11 @@ export default function App() {
       
       if (fetchedLlms.length === 0) {
         if (userObj?.role === 'admin') {
-          message.warning("检测到系统未配置大模型密钥，请先完成初始化！", 5);
+          message.warning({
+            content: "检测到系统未配置大模型密钥，请先完成初始化！", 
+            key: "init_llm_warning", 
+            duration: 5});
+          fetchSystemUsers();
           setIsLlmModalVisible(true);
         } else {
           message.error("系统维护中：管理员尚未配置底层 AI 节点。", 5);
@@ -1107,7 +1111,12 @@ export default function App() {
                 <Form form={addLlmForm} layout="vertical" onFinish={handleAddLlm}>
                   <Form.Item label="展示别名" name="name" rules={[{ required: true }]}><Input placeholder="如: 通义千问 Max" /></Form.Item>
                   <Form.Item label="模型调用名" name="model" rules={[{ required: true }]}><Input placeholder="如: qwen-max" /></Form.Item>
-                  <Form.Item label="Base URL" name="base_url" rules={[{ required: true }]}><Input placeholder="模型请求地址" /></Form.Item>
+                  <Form.Item 
+                    label="Base URL" 
+                    name="base_url" 
+                    rules={[{ required: true }]}
+                    tooltip="为保证 OpenAI 官方 SDK 路由兼容，非特殊情况请务必以 /v1 结尾"
+                  ><Input placeholder="如: https://api.deepseek.com/v1" /></Form.Item>
                   <Form.Item label="API Key" name="api_key" rules={[{ required: true }]}><Input.Password placeholder="安全密钥" /></Form.Item>
                 </Form>
               </Modal>

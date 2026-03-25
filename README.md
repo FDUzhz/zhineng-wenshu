@@ -10,9 +10,21 @@
 * **Node.js 18+**
 * (可选) 在 `text2sql-backend` 根目录下创建 `.env` 文件，并填入大模型密钥，格式如下：
   ```
-  LLM_API_KEY="sk-..."
-  LLM_BASE_URL="https://..."
-  LLM_MODEL_NAME=""
+  LLM='[
+    {
+        "别名":"...",         # 给用户看的名字，如 ChatGPT
+        "model_name":"...",   # 调用的模型名，如 gpt-5
+        "url":"https://...",  # base_url，需要兼容 OpenAI 的格式
+        "api_key":"sk-..."    # API key
+    },
+    {
+        "别名":"...", 
+        "model_name":"...", 
+        "url":"...",
+        "api_key":"..."
+    },
+    ...
+  ]'
   ```
   如果没有在.env中设置大模型密钥，可在系统运行后的弹出窗口中进行设置
 
