@@ -382,8 +382,37 @@ export default function MainWorkspace({
         llm_id: myLlmId 
       });
       hide();
-      // 弹出包含规则具体内容的绿框，停留 5 秒
-      message.success(`提炼成功！AI 已永久记住规则：${res.data.rule}`, 5);
+
+      const extractedRules = res.data.rules || [];
+      
+      if (extractedRules.length === 0) {
+        message.info("上下文中没有检测到明确的业务规则定义。");
+      } else {
+        // 构建优雅的多行弹窗提示
+        Modal.success({
+          title: `提炼成功！AI 已独立保存了 ${extractedRules.length} 条业务规则`,
+          content: (
+            <div style={{ marginTop: '16px', maxHeight: '300px', overflowY: 'auto' }}>
+              {extractedRules.map((rule, idx) => (
+                <div key={idx} style={{ 
+                  padding: '10px 14px', 
+                  backgroundColor: '#f6ffed', 
+                  border: '1px solid #b7eb8f', 
+                  borderRadius: '6px', 
+                  marginBottom: '10px',
+                  color: '#389e0d'
+                }}>
+                  <div style={{ fontSize: '13px', display: 'flex', alignItems: 'flex-start' }}>
+                    <span>{rule}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ),
+          okText: '知道了',
+          width: 500
+        });
+      }
     } catch (error) {
       hide();
       message.warning(error.response?.data?.detail || "提炼失败，请重试");

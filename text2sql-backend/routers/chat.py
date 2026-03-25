@@ -68,18 +68,22 @@ def ask_database(request: AskRequest):
 
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
         clarify_instruction = """
-        【严格业务术语拦截指令】：
-        请仔细检查用户的提问中是否包含尚未明确定义的业务术语（例如：“活跃用户”、“高客单价”、“流失客户”、“复购”等）。
-        如果表结构注释或历史上下文中【没有】明确该术语的计算逻辑，严禁凭空猜测并生成 SQL！
-        你必须停止生成 SQL，并直接回复一段纯文本，严格以 "CLARIFY:" 开头，向用户反问该术语的定义。
-        例如："CLARIFY: 请问您对【活跃用户】的定义是什么？是指近30天有登录记录，还是有交易记录？"
+        【致命红线指令：反脑补与伪SQL劫持】
+        请仔细检查用户的提问中是否包含特定的“业务口径”、“黑话”或“指标定义”（例如：活跃、高消费、流失等）。
+        1. 检查上述上下文和业务规则中，是否已经提供了该词汇的明确计算逻辑。
+        2. 如果【没有】提供，你【绝对禁止】使用通用常识去猜测它的含义并生成真实的查询 SQL！
+        3. 由于系统格式限制，当你遇到未定义的术语时，请你强制输出以下这段合法的伪 SQL 语句作为警报（不要输出其他任何内容）：
+           SELECT 'CLARIFY: 请问您对【该未知术语】的准确定义是什么？'
         """
         
         final_query = f"{context_str}\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
         
         raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
-        if raw_sql.strip().startswith("CLARIFY:"):
-            return {"message": raw_sql.replace("CLARIFY:", "").strip(), "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
+        if "CLARIFY:" in raw_sql:
+            # 提取单引号里的提示语（如：请问您对高消费用户的定义是什么？）
+            match = re.search(r"CLARIFY:\s*(.*?)('|\"|$)", raw_sql)
+            clarify_msg = match.group(1).strip() if match else "请问您对提问中的业务术语具体是怎么定义的？"
+            return {"message": clarify_msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
             
         clean_sql = re.sub(r'```sql\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
         # 如果大模型报错（没有 SELECT/WITH，或者包含中文说明），直接作为文本返回
@@ -148,10 +152,25 @@ def ask_database(request: AskRequest):
         real_prompt_tokens = 0
 
         try:
+            sample_keys = list(json_data[0].keys()) if json_data else []
+            has_numeric = False
+            if json_data:
+                # 遍历第一行数据，只要有一个值是纯数字，就认为具有绘图潜力
+                for k, v in json_data[0].items():
+                    if isinstance(v, (int, float)):
+                        has_numeric = True
+                        break
+                    # 兼容把数字存成字符串的情况 (如 "123.45")
+                    if isinstance(v, str) and v.replace('.', '', 1).isdigit():
+                        has_numeric = True
+                        break
             # 强制告知总数 + 赋予图表判断权
+            # 强制告知大模型“物理侦测”的结果，一票否决它的幻觉
             llm_prompt = f"""
             用户问题：{request.query} 
-            SQL执行结果：数据库真实返回了【共 {len(json_data)} 条】数据！
+            SQL执行结果：共 {len(json_data)} 条。
+            数据包含的列名：{sample_keys}
+            【系统物理判定：该数据是否包含数值型指标？】：{'是' if has_numeric else '否'}
             前3条数据样本：{json_data[:3]}
             
             请严格按JSON格式输出以下字段：
@@ -162,11 +181,11 @@ def ask_database(request: AskRequest):
                 "suggestions": ["追问1", "追问2"]
             }}
             
-            【chart字段严格赋值规则】：
-            1. 仅限以下可选值：table, bar, line, pie
-            2. 如果用户明确要求画图（如：走势、分布、对比、图表），请选择最合适的图形(bar/line/pie)。
-            3. 如果用户只是查询明细、名单、ID列表，或者数据没有进行 Group By 统计聚合，毫无绘图意义，【强制】输出 table。
-            4. 如果数据总量只有 1 条，【强制】输出 table。
+            【chart字段极度严苛的红线规则】：
+            1. 仅限可选值：table, bar, line, pie
+            2. 【一票否决】：如果【系统物理判定】为“否”（即查出来全是邮箱、姓名、电话、时间等纯文本），【强制】输出 table，绝对禁止画图！
+            3. 【一票否决】：如果用户明确是在查“明细”、“名单”、“列表”或者数据总量只有 1 条，【强制】输出 table！
+            4. 【强烈建议画图】：如果【系统物理判定】为“是”，且含有分类维度（如按月、按国家、按类型的多行汇总数据），请务必选择 bar, line 或 pie 展现你的专业性！
             """
             
             response = app_state.client.chat.completions.create(
@@ -397,6 +416,8 @@ async def refresh_suggestions(req: RefreshSuggestionsRequest):
 def extract_business_rule(req: ExtractRuleRequest):
     try:
         from core.config import SYSTEM_SETTINGS_TABLE
+        from core.state import app_state  # 确保引入了 app_state
+        
         saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
         default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
         target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
@@ -404,20 +425,33 @@ def extract_business_rule(req: ExtractRuleRequest):
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
 
         # 将最近的对话记录拼接成文本供 AI 阅读 (最多回溯 8 条防超载)
+        # 加上角色中括号，强化对话边界感，利于跨气泡解析
         chat_text = "\n".join([
-            f"{m.get('role', 'unknown')}: {m.get('content') or m.get('message') or ''}" 
+            f"[{m.get('role', 'unknown')}]: {m.get('content') or m.get('message') or ''}" 
             for m in req.history[-8:]
         ])
         
+        # 强制跨轮次解析与 JSON 数组分离输出的 Prompt
         prompt = f"""
         你是一个严谨的数据资产管理员。请阅读以下用户与AI的最近对话记录：
         {chat_text}
         
-        任务：
-        请判断用户是否在对话中明确了某个“业务规则”、“指标口径”或“术语定义”（例如用户解释了什么是活跃用户）。
-        如果找到了，请将其提炼成一句【极其严谨的业务陈述句】（例如：“活跃用户的定义是：近30天内有登录记录的 user”）。
-        如果没有找到明确的定义，或者信息太模糊，请严格仅回复四个字："无业务规则"。
+        【提取任务与原则，请严格遵守】：
+        1. 跨轮次指代解析：如果对话中 AI 提问了“什么是 X”，用户在下一轮回答“是指 Y”或纯粹的解释，你必须结合上下文，完整提取出“X 的定义是 Y”。绝不能忽略跨气泡的解释！
+        2. 独立分离：如果对话中出现了多个不相关的概念（例如分别解释了“高销月”和“低销月”），【必须】将它们拆分为独立的规则实体，绝不能合并成一句话！
+        3. 忽略闲聊：只提取明确的业务规则、指标口径或术语定义。
+
+        【输出格式】：
+        你必须且只能输出一个合法的 JSON 数组，每个对象代表一条独立的规则，包含 `rule_name` 和 `rule_content` 两个字段。
+        例如：
+        [
+            {{"rule_name": "高销月定义", "rule_content": "平均销量超过6的月份"}},
+            {{"rule_name": "低销月定义", "rule_content": "平均销量小于等于3的月份"}}
+        ]
+        如果没有找到明确的定义，或者信息太模糊，请严格输出空数组：[]。
+        不要包含任何 markdown 代码块标记 (如 ```json)，不要输出其他废话。
         """
+        
         from openai import OpenAI
         local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         response = local_client.chat.completions.create(
@@ -426,17 +460,39 @@ def extract_business_rule(req: ExtractRuleRequest):
             temperature=0.1 # 极低温度保证严谨
         )
         
-        rule_text = response.choices[0].message.content.strip()
+        result_text = response.choices[0].message.content.strip()
+        
+        # 使用正则安全提取 JSON 数组，防止大模型在前后加废话
+        json_match = re.search(r'\[.*\]', result_text, re.DOTALL)
+        if not json_match:
+            raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或 AI 输出格式异常。")
+            
+        rules_list = json.loads(json_match.group())
         
         # 拦截：如果 AI 觉得没有规则，或者超出了记忆范围
-        if "无业务规则" in rule_text or not rule_text:
+        if not rules_list:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或对话已超出记忆范围。")
             
-        # 成功提炼！直接调用 Vanna 存入 doc 知识库
-        app_state.vn.train(documentation=rule_text)
+        # 成功提炼！遍历所有规则，独立调用 Vanna 存入 doc 知识库
+        added_rules = []
+        for rule in rules_list:
+            rule_name = rule.get("rule_name", "业务规则")
+            rule_content = rule.get("rule_content", "")
+            rule_text = f"{rule_name}: {rule_content}"
+            
+            app_state.vn.train(documentation=rule_text)
+            added_rules.append(rule_text)
         
-        return {"status": "success", "message": "提炼成功", "rule": rule_text}
+        # 返回 "rules" 数组，与前端修改后的代码完全对应
+        return {
+            "status": "success", 
+            "message": "提炼成功", 
+            "rules": added_rules 
+        }
+        
     except HTTPException as he:
         raise he
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=500, detail="AI 生成的规则格式解析失败，请重试。")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"提炼失败: {str(e)}")
