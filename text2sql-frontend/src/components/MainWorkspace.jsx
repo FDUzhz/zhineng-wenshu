@@ -378,7 +378,7 @@ export default function MainWorkspace({
 
     const hide = message.loading('AI 正在深度阅读上下文，提炼业务规则...', 0);
     try {
-      const res = await axios.post('http://localhost:8080/api/extract_rule', {
+      const res = await axios.post(`${API_BASE}/api/extract_rule`, {
         history: historyToAnalyze,
         llm_id: myLlmId
       });

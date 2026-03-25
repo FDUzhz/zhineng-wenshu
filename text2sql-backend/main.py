@@ -12,7 +12,7 @@ app = FastAPI(title="小蜂助手 API")
 origins = [
     "http://1.117.204.112:8000",  # your frontend origin
     "http://localhost:8000",  # your frontend origin
-    "http://localhost:5173/",  # your frontend origin
+    "http://localhost:5173",  # your frontend origin
     # add other origins if needed
 ]
 

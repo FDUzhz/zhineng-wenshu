@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Layout, Menu, Button, Typography, Space, Popover,
+import { Layout, Menu, Button, Typography, Space, Popover, Radio, 
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
   Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd'; 
 import { 
@@ -144,6 +144,11 @@ export default function App() {
   const [isEditingKB, setIsEditingKB] = useState(false);
   const [isTrainingRule, setIsTrainingRule] = useState(false);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
+
+  const [loginForm] = Form.useForm();
+  const [configForm] = Form.useForm();
+  const [llmForm] = Form.useForm();
+  const [addLlmForm] = Form.useForm();
 
   // 安全防线表单实例
   const [securityForm] = Form.useForm();
@@ -375,7 +380,7 @@ export default function App() {
       if (!payload.model) delete payload.model;
       payload.rbac_policies = rbacData;
 
-      const res = await axios.post('http://localhost:8080/api/system_settings', payload);
+      const res = await axios.post(`${API_BASE}/api/system_settings`, payload);
       message.success("系统全局设置已保存生效！");
       if (res.data.current_llm) setCurrentLlm(res.data.current_llm);
       if (payload.context_len) setContextLen(payload.context_len);
@@ -393,7 +398,7 @@ export default function App() {
 
   const handleSetDefaultLlm = async (targetId) => {
     try {
-      await axios.post('http://localhost:8080/api/system_settings', { default_llm_id: targetId });
+      await axios.post(`${API_BASE}/api/system_settings`, { default_llm_id: targetId });
       setDefaultLlmId(targetId);
       message.success("已更新全局默认模型");
     } catch(e) { message.error("设置失败"); }
@@ -405,7 +410,7 @@ export default function App() {
       const updatedLlms = [...savedLlms, newLlm];
       const newDefId = updatedLlms.length === 1 ? newLlm.id : defaultLlmId;
 
-      await axios.post('http://localhost:8080/api/system_settings', {
+      await axios.post(`${API_BASE}/api/system_settings`, {
         saved_llms: updatedLlms,
         default_llm_id: newDefId
       });
@@ -421,7 +426,7 @@ export default function App() {
   const handleDeleteLlm = async (targetId) => {
     try {
       const updatedLlms = savedLlms.filter(llm => llm.id !== targetId);
-      await axios.post('http://localhost:8080/api/system_settings', { saved_llms: updatedLlms });
+      await axios.post(`${API_BASE}/api/system_settings`, { saved_llms: updatedLlms });
       setSavedLlms(updatedLlms);
       message.success("模型已安全移除");
     } catch (e) { message.error("删除失败"); }
@@ -478,12 +483,15 @@ export default function App() {
   const handleSwitchToSampleDB = async () => {
     setIsConnectingDB(true);
     try {
-      await axios.post('http://localhost:8080/api/connect_sample_db');
+      await axios.post(`${API_BASE}/api/connect_sample_db`);
       setCurrentDb("示例音乐库 (Chinook)");
       message.success("已切回示例数据库");
       setIsConfigModalVisible(false);
       setIsWelcomeModalVisible(false);
-    } catch (error) { message.error("切换失败"); }
+    } catch (error) {
+      console.error("切换示例库完整报错:", error);
+      message.error(`切换失败: ${error.response?.data?.detail || error.message}`);
+    }
     finally { setIsConnectingDB(false); }
   };
 
@@ -501,7 +509,7 @@ export default function App() {
     assetRequestRef.current = currentRequestId;
 
     try {
-      const res = await axios.get('http://localhost:8080/api/tables');
+      const res = await axios.get(`${API_BASE}/api/tables`);
       if (assetRequestRef.current !== currentRequestId) return;
 
       setAvailableTables(res.data.tables);
@@ -559,7 +567,7 @@ export default function App() {
     if (!value.trim()) { setSearchSqlResults(null); return; }
     setIsLoadingKB(true);
     try {
-      const res = await axios.get(`http://localhost:8080/api/search_kb?q=${encodeURIComponent(value)}`);
+      const res = await axios.get(`${API_BASE}/api/search_kb?q=${encodeURIComponent(value)}`);
       setSearchSqlResults(res.data.data);
       if (res.data.data.length === 0) message.info("暂无相似经验");
     } catch (e) { message.error("检索失败"); }
