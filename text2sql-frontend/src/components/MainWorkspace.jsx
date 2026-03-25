@@ -7,7 +7,7 @@ import {
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
 import ReactMarkdown from 'react-markdown';
-
+import API_BASE from '../config';
 
 export default function MainWorkspace({ 
   currentDb, 
@@ -28,7 +28,7 @@ export default function MainWorkspace({
       const fetchSuggestions = async () => {
         setLoadingSuggestions(true);
         try {
-          const res = await axios.get('http://localhost:8080/api/suggestions');
+          const res = await axios.get(`${API_BASE}/api/suggestions`);
           setDynamicSuggestions(res.data);
         } catch (error) {
           console.error("无法获取动态推荐", error);
@@ -135,7 +135,7 @@ export default function MainWorkspace({
       
       // 声明变量，记录本次发给后端的文本长度
       const sentTextLength = sentString.length;
-      const response = await axios.post('http://localhost:8080/api/ask', {
+      const response = await axios.post(`${API_BASE}/api/ask`, {
         query: query,
         db_id: currentDb,
         history: currentHistory 
@@ -235,7 +235,7 @@ export default function MainWorkspace({
 
     const hide = message.loading('正在将经验写入向量数据库...', 0);
     try {
-      await axios.post('http://localhost:8080/api/train', {
+      await axios.post(`${API_BASE}/api/train`, {
         question: userMsg.content,
         sql: systemMsg.sql
       });
@@ -263,7 +263,7 @@ export default function MainWorkspace({
     setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
 
     try {
-      const response = await axios.post('http://localhost:8080/api/analyze', {
+      const response = await axios.post(`${API_BASE}/api/analyze`, {
         query: userMsg.content,
         data: systemMsg.data.slice(0, 50) 
       });
@@ -393,7 +393,7 @@ export default function MainWorkspace({
   const handleForceRefreshSuggestions = async () => {
     setIsRefreshingSugg(true);
     try {
-      const res = await axios.post('http://localhost:8080/api/refresh_suggestions');
+      const res = await axios.post(`${API_BASE}/api/refresh_suggestions`);
       setDynamicSuggestions(res.data.data); // 更新前端的推荐问题列表
       message.success("✨ AI 已成功为您重新生成专属探索问题！");
     } catch (error) {

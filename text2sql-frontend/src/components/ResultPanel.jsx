@@ -7,6 +7,7 @@ import {
 } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import axios from 'axios';
+import API_BASE from '../config';
 
 export default function ResultPanel({ sql: initialSql, data: initialData, chartType: initialChartType, onDataUpdate, onChartTypeChange, onPush }) {
   const [localSql, setLocalSql] = useState(initialSql);
@@ -154,7 +155,7 @@ export default function ResultPanel({ sql: initialSql, data: initialData, chartT
     if (!localSql.trim()) return message.warning("SQL 不能为空");
     setIsRunning(true);
     try {
-      const res = await axios.post('http://localhost:8080/api/run_sql', { sql: localSql });
+      const res = await axios.post(`${API_BASE}/api/run_sql`, { sql: localSql });
       message.success("执行成功！图表与数据已刷新。");
       if (onDataUpdate) {
         onDataUpdate(localSql, res.data.data, res.data.chart_suggestion);

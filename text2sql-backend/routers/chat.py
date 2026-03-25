@@ -40,25 +40,29 @@ def ask_database(request: AskRequest):
 
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
         final_query = f"{context_str}基于上述上下文，请回答当前最新问题: {request.query}"
-        
+
+        print(f"[LLM调用参数] model={app_state.CURRENT_LLM_MODEL}")
+        print(
+            f"[LLM客户端配置] base_url={app_state.client.base_url if hasattr(app_state.client, 'base_url') else '未配置'}")
+
         raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
         if raw_sql.strip().startswith("CLARIFY:"):
             return {"message": raw_sql.replace("CLARIFY:", "").strip(), "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
-            
+
         clean_sql = re.sub(r'```sql\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
         # 如果大模型报错（没有 SELECT/WITH，或者包含中文说明），直接作为文本返回
         if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
             return {
-                "title": "AI 缺少判断依据", 
+                "title": "AI 缺少判断依据",
                 "message": clean_sql, # 把大模型的输出直接显示给用户看
-                "sql": None, 
-                "data": [], 
-                "chart_suggestion": None, 
+                "sql": None,
+                "data": [],
+                "chart_suggestion": None,
                 "suggestions": []
             }
-        if not app_state.vn.is_sql_safe(clean_sql): 
+        if not app_state.vn.is_sql_safe(clean_sql):
             return {"message": clean_sql, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
-            
+
         try:
             safe_sql = enforce_sql_limit(clean_sql, max_limit=app_state.settings["max_limit"])
             timeout_sec = app_state.settings.get("timeout", 30) # 获取前端配置的超时秒数
@@ -70,20 +74,20 @@ def ask_database(request: AskRequest):
                     df = future.result(timeout=timeout_sec)
                 except concurrent.futures.TimeoutError:
                     return {
-                        "title": "⚠️ 安全系统强行熔断", 
-                        "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。", 
-                        "sql": safe_sql, 
-                        "data": [], 
-                        "chart_suggestion": "text_only", 
+                        "title": "⚠️ 安全系统强行熔断",
+                        "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。",
+                        "sql": safe_sql,
+                        "data": [],
+                        "chart_suggestion": "text_only",
                         "suggestions": []
                     }
         except Exception as e:
             return {
-                "title": "SQL执行失败", "message": f"错误信息：{str(e)}", 
+                "title": "SQL执行失败", "message": f"错误信息：{str(e)}",
                 "sql": clean_sql, "data": [], "chart_suggestion": None, "suggestions": []
             }
         df = df.replace({float('nan'): None})
-            
+
         json_data = df.to_dict(orient='records')
 
         # 设置默认值，防止 LLM 解析失败时兜底
@@ -114,10 +118,10 @@ def ask_database(request: AskRequest):
             3. 如果用户只是查询明细、名单、ID列表，或者数据没有进行 Group By 统计聚合，毫无绘图意义，【强制】输出 table。
             4. 如果数据总量只有 1 条，【强制】输出 table。
             """
-            
+
             response = app_state.client.chat.completions.create(
-                model=app_state.CURRENT_LLM_MODEL, 
-                messages=[{"role": "user", "content": llm_prompt}], 
+                model=app_state.CURRENT_LLM_MODEL,
+                messages=[{"role": "user", "content": llm_prompt}],
                 temperature=app_state.settings["temperature"]
             )
 
@@ -125,7 +129,7 @@ def ask_database(request: AskRequest):
             print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
 
             actual_model = response.model
-            
+
             # 使用正则安全提取 JSON
             json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
             if json_str:
@@ -133,26 +137,27 @@ def ask_database(request: AskRequest):
                 message = res_dict.get("message", message)
                 suggestions = res_dict.get("suggestions", [])
                 title = res_dict.get("title", title)
-                
+
                 # 获取大模型判定的图表类型，如果它乱回答就兜底为 table
                 parsed_chart = res_dict.get("chart", "table").lower()
                 chart_suggestion = parsed_chart if parsed_chart in ['bar', 'line', 'pie', 'table'] else 'table'
 
-        except Exception as e: 
+        except Exception as e:
             real_prompt_tokens = 0
             print("AI生成总结和图表建议失败:", str(e)) # 失败不阻断，走默认兜底
 
         return {
-            "title": title, 
-            "message": message, 
-            "sql": safe_sql, 
-            "data": json_data, 
-            "chart_suggestion": chart_suggestion, 
+            "title": title,
+            "message": message,
+            "sql": safe_sql,
+            "data": json_data,
+            "chart_suggestion": chart_suggestion,
             "suggestions": suggestions,
-            "actual_model": actual_model, 
+            "actual_model": actual_model,
             "real_usage": real_prompt_tokens
         }
     except Exception as e:
+        print(f"查询失败: {str(e)}")
         raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
 
 @router.post("/api/run_sql")

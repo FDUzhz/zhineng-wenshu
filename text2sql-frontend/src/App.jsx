@@ -16,6 +16,8 @@ import Dashboard from './components/Dashboard';
 const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
 
+import API_BASE from './config';
+
 // 智能折叠与内部滚动组件
 const ExpandableContent = ({ text }) => {
   const [expanded, setExpanded] = useState(false);
@@ -122,7 +124,7 @@ export default function App() {
   // 拉取系统全局配置
   const fetchSystemSettings = async () => {
     try {
-      const res = await axios.get('http://localhost:8080/api/system_settings');
+      const res = await axios.get(`${API_BASE}/api/system_settings`);
       // 将后端的数据回显到两个 Tab 的表单中
       llmForm.setFieldsValue({
         base_url: res.data.base_url,
@@ -152,7 +154,7 @@ export default function App() {
        // 把 React 状态里的权限树强行塞进请求体
        payload.rbac_policies = rbacData; 
 
-       const res = await axios.post('http://localhost:8080/api/system_settings', payload);
+       const res = await axios.post(`${API_BASE}/api/system_settings`, payload);
        message.success("系统全局设置已保存生效！");
        if (res.data.current_llm) setCurrentLlm(res.data.current_llm);
        if (payload.context_len) setContextLen(payload.context_len);
@@ -221,13 +223,13 @@ export default function App() {
       setIsEditingKB(true);
 
       // 先删除旧的向量数据
-      await axios.delete(`http://localhost:8080/api/training/${editingItem.id}`);
+      await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
 
       // 再根据类型把修改后的内容重新打入向量库
       if (editingItem.type === 'doc') {
-        await axios.post('http://localhost:8080/api/train_doc', { content: values.content });
+        await axios.post(`${API_BASE}/api/train_doc`, { content: values.content });
       } else {
-        await axios.post('http://localhost:8080/api/training', { question: values.question, sql: values.sql });
+        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
       }
 
       message.success("修改成功！AI 已经记住了新的规则。");
@@ -243,12 +245,12 @@ export default function App() {
   // === 初始化只获取全局状态 ===
   const loadUserData = async (username) => {
     try {
-      const res = await axios.get('http://localhost:8080/api/status');
+      const res = await axios.get(`${API_BASE}/api/status`);
       setCurrentDb(res.data.active_db); 
       setCurrentLlm(res.data.current_llm);
       
       // 拉取系统的RBAC权限
-      const resSettings = await axios.get('http://localhost:8080/api/system_settings');
+      const resSettings = await axios.get(`${API_BASE}/api/system_settings`);
       if (resSettings.data.rbac_policies) {
         setRbacData(resSettings.data.rbac_policies);
       }
@@ -312,7 +314,7 @@ export default function App() {
 
   const handleLogin = async (values) => {
     try {
-      const response = await axios.post('http://localhost:8080/api/login', values);
+      const response = await axios.post(`${API_BASE}/api/login`, values);
       const userObj = { username: response.data.username, role: response.data.role };
       
       setCurrentUser(userObj);
@@ -328,7 +330,7 @@ export default function App() {
   const fetchSystemUsers = async () => {
     setIsLoadingUsers(true);
     try {
-      const res = await axios.get('http://localhost:8080/api/users');
+      const res = await axios.get(`${API_BASE}/api/users`);
       setSystemUsers(res.data);
     } catch (error) { message.error("拉取系统用户失败"); }
     finally { setIsLoadingUsers(false); }
@@ -343,7 +345,7 @@ export default function App() {
   const handleConfigLLMSubmit = async (values) => {
     setIsConfiguringLLM(true);
     try {
-      const res = await axios.post('http://localhost:8080/api/config_llm', values);
+      const res = await axios.post(`${API_BASE}/api/config_llm`, values);
       message.success("大模型底层节点已全局切换成功！");
       setCurrentLlm(res.data.current_llm); //
       setIsLlmModalVisible(false);
@@ -356,7 +358,7 @@ export default function App() {
 
   const handleRoleChange = async (username, newRole) => {
     try {
-      await axios.put(`http://localhost:8080/api/users/${username}/role`, { role: newRole });
+      await axios.put(`${API_BASE}/api/users/${username}/role`, { role: newRole });
       message.success(`已成功更新 ${username} 的权限角色`);
       fetchSystemUsers(); 
     } catch (error) {
@@ -366,7 +368,7 @@ export default function App() {
 
   const handleAddUser = async (values) => {
     try {
-      await axios.post('http://localhost:8080/api/users', values);
+      await axios.post(`${API_BASE}/api/users`, values);
       message.success(`成功创建新用户 ${values.username}`);
       addUserForm.resetFields();
       fetchSystemUsers();
@@ -377,7 +379,7 @@ export default function App() {
 
   const handleDeleteUser = async (targetUsername) => {
     try {
-      await axios.delete(`http://localhost:8080/api/users/${targetUsername}`);
+      await axios.delete(`${API_BASE}/api/users/${targetUsername}`);
       message.success(`用户 [${targetUsername}] 已被彻底删除`);
       fetchSystemUsers(); // 瞬间刷新表格，让该用户从页面消失
     } catch (error) {
@@ -419,7 +421,7 @@ export default function App() {
     assetRequestRef.current = currentRequestId;
 
     try {
-      const res = await axios.get('http://localhost:8080/api/tables');
+      const res = await axios.get(`${API_BASE}/api/tables`);
 
       if (assetRequestRef.current !== currentRequestId) {
         console.warn(`[拦截] 已丢弃过期的表结构请求: ${currentRequestId}`);
@@ -445,7 +447,9 @@ export default function App() {
   const handleConnectRealDB = async (values) => {
     setIsConnectingDB(true);
     try {
-      await axios.post('http://localhost:8080/api/connect_db', values);
+        const url = `${API_BASE}/api/connect_db`;
+        console.log(url);
+      await axios.post(url, values);
       
       const newDbNameStr = `${values.db_type}: ${values.database}`;
       setCurrentDb(newDbNameStr);
@@ -478,7 +482,7 @@ export default function App() {
     setIsTrainingAssets(true);
     try {
       // 1. 发送同步表结构的请求
-      const res = await axios.post('http://localhost:8080/api/train_tables', { tables: selectedTables });
+      const res = await axios.post(`${API_BASE}/api/train_tables`, { tables: selectedTables });
       
       // 2. 将最新的勾选状态持久化存入专属沙箱
       localStorage.setItem(`synced_tables_${currentUser.username}_${currentDb}`, JSON.stringify(selectedTables));
@@ -491,7 +495,7 @@ export default function App() {
       
       try {
         // 这个耗时请求不再阻塞 UI 弹窗，而在后台悄悄运行
-        await axios.post('http://localhost:8080/api/refresh_suggestions');
+        await axios.post(`${API_BASE}/api/refresh_suggestions`);
         message.success({ content: '专属推荐问题已更新！刷新工作区即可查看。', key: 'refreshSugg', duration: 3 });
         
         // 可选：触发全局刷新 state
@@ -510,7 +514,7 @@ export default function App() {
   const handleSwitchToSampleDB = async () => {
     setIsConnectingDB(true);
     try {
-      await axios.post('http://localhost:8080/api/connect_sample_db');
+      await axios.post(`${API_BASE}/api/connect_sample_db`);
       setCurrentDb("示例音乐库 (Chinook)"); 
       message.success("已成功切回内置示例音乐库！");
       setIsConfigModalVisible(false);
@@ -526,7 +530,7 @@ export default function App() {
     if (!ruleText.trim()) return message.warning("请输入业务规则说明哦！");
     setIsTrainingRule(true);
     try {
-      const res = await axios.post('http://localhost:8080/api/train_doc', { content: ruleText });
+      const res = await axios.post(`${API_BASE}/api/train_doc`, { content: ruleText });
       message.success(res.data.message);
       setRuleText(''); 
       fetchKBData(); // 录入成功后瞬间刷新底部的列表！
@@ -578,7 +582,7 @@ export default function App() {
     try {
       const values = await addKBForm.validateFields();
       setIsAddingKB(true);
-      await axios.post('http://localhost:8080/api/training', { question: values.question, sql: values.sql });
+      await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
       message.success("手动注入业务知识成功！");
       setIsAddKBModalVisible(false); addKBForm.resetFields(); fetchKBData(); 
     } catch (error) { message.error(`添加失败`); } finally { setIsAddingKB(false); }
@@ -587,7 +591,7 @@ export default function App() {
   const fetchKBData = async () => {
     setIsLoadingKB(true);
     try {
-      const response = await axios.get(`http://localhost:8080/api/training?t=${Date.now()}`);
+      const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}`);
       setKbData(response.data);
     } catch (error) { message.error(`获取失败: ${error.message}`); } finally { setIsLoadingKB(false); }
   };
@@ -600,7 +604,7 @@ export default function App() {
     }
     setIsLoadingKB(true);
     try {
-      const res = await axios.get(`http://localhost:8080/api/search_kb?q=${encodeURIComponent(value)}`);
+      const res = await axios.get(`${API_BASE}/api/search_kb?q=${encodeURIComponent(value)}`);
       setSearchSqlResults(res.data.data);
       if (res.data.data.length === 0) message.info("向量库中暂无语义相似的经验");
     } catch (e) {
@@ -611,7 +615,7 @@ export default function App() {
   };
 
   const handleDeleteKBItem = async (id) => {
-    try { await axios.delete(`http://localhost:8080/api/training/${id}`); fetchKBData(); } catch (error) { message.error(`移除失败`); }
+    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); } catch (error) { message.error(`移除失败`); }
   };
 
   const handleOpenKBModal = () => { setIsKBModalVisible(true); fetchKBData(); };

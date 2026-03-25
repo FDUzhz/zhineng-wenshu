@@ -8,12 +8,20 @@ import core.state
 
 app = FastAPI(title="小蜂助手 API")
 
+# Allowed origins (adjust to your frontend URL)
+origins = [
+    "http://1.117.204.112:8000",  # your frontend origin
+    "http://localhost:8000",  # your frontend origin
+    "http://localhost:5173/",  # your frontend origin
+    # add other origins if needed
+]
+
 # 配置中间件
 app.add_middleware(
-    CORSMiddleware, 
-    allow_origins=["*"], 
-    allow_credentials=True, 
-    allow_methods=["*"], 
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
     allow_headers=["*"]
 )
 
