@@ -10,10 +10,17 @@ class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
 
     def generate_prompt(self, question, ddl, documentation=None, examples=None):
         prompt = f"You are a {self.dialect} expert. Translate natural language into executable {self.dialect} SQL queries.\n\nSchema:\n{ddl}\n"
-        if examples: prompt += f"\nExamples:\n{examples}\n"
+        
+        if documentation:
+            prompt += f"\nBusiness Rules & Documentation (VERY IMPORTANT):\n{documentation}\n"
+            
+        if examples: 
+            prompt += f"\nExamples:\n{examples}\n"
+            
         prompt += "\n=== RESPONSE GUIDELINES ===\n"
         prompt += "- When calculating SUM, COUNT, etc. for a specific entity, ALWAYS include the entity's name in the SELECT clause.\n"
         prompt += "- AMBIGUITY CHECK: If a search term could refer to multiple different tables or columns, output EXACTLY: `CLARIFY: 您是指名为...的艺人，还是专辑/曲目？`\n"
+        prompt += "- DO NOT ask for definitions of UI terms like '图表' (chart), '柱状图' (bar chart), '折线图' (line chart).\n"
         prompt += "- ONLY generate a valid SELECT statement or a CLARIFY statement.\n"
         prompt += f"\nQuestion:\n{question}\n\nSQL:"
         return prompt
