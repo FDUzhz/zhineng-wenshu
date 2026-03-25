@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+import json
 
 load_dotenv()
 
@@ -34,5 +35,28 @@ SYSTEM_SETTINGS_TABLE = {
         "admin": ["manage_db", "manage_asset", "train_kb", "config_llm", "ai_analysis"],
         "workspace_admin": ["manage_db", "manage_asset", "train_kb", "ai_analysis"],
         "user": ["ai_analysis"]
-    }
+    },
+    "saved_llms": [], 
+    "default_llm_id": ""
 }
+
+env_llms_str = os.getenv("LLM")
+if env_llms_str:
+    try:
+        # 支持解析格式: '[{"别名": "...", "model_name": "...", "url": "...", "api_key": "..."}]'
+        env_llms = json.loads(env_llms_str)
+        for idx, llm in enumerate(env_llms):
+            llm_id = f"env_llm_{idx}"
+            SYSTEM_SETTINGS_TABLE["saved_llms"].append({
+                "id": llm_id,
+                "name": llm.get("别名", f"预设模型 {idx+1}"),
+                "model": llm.get("model_name", ""),
+                "base_url": llm.get("url", ""),
+                "api_key": llm.get("api_key", "")
+            })
+        if SYSTEM_SETTINGS_TABLE["saved_llms"]:
+            # 默认将环境变量里的第一个模型设为系统默认
+            SYSTEM_SETTINGS_TABLE["default_llm_id"] = SYSTEM_SETTINGS_TABLE["saved_llms"][0]["id"]
+        print(f"✅ 成功从 .env 自动装载了 {len(env_llms)} 个大模型节点！")
+    except Exception as e:
+        print(f"⚠️ 解析 .env 中的 LLM 配置失败: {e}")

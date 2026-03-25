@@ -115,6 +115,7 @@ async def get_database_tables():
         return {"tables": tables, "trained_tables": trained_tables}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"拉取失败: {str(e)}")
+
 @router.post("/api/train_tables")
 async def train_selected_tables(req: TrainTablesRequest):
     import re, json
@@ -182,30 +183,42 @@ async def train_selected_tables(req: TrainTablesRequest):
 
 @router.get("/api/system_settings")
 async def get_system_settings():
+    has_llms = len(SYSTEM_SETTINGS_TABLE.get("saved_llms", [])) > 0
+    app_state.is_llm_configured = has_llms
+    
+    # 防止因各种意外导致默认 ID 丢失，自动补位第一个模型
+    if has_llms and not SYSTEM_SETTINGS_TABLE.get("default_llm_id"):
+        SYSTEM_SETTINGS_TABLE["default_llm_id"] = SYSTEM_SETTINGS_TABLE["saved_llms"][0]["id"]
+
     """获取系统当前配置回显到前端"""
     return {
         "base_url": SYSTEM_SETTINGS_TABLE.get("llm_base_url"),
         "model": SYSTEM_SETTINGS_TABLE.get("llm_model"),
         "temperature": SYSTEM_SETTINGS_TABLE.get("temperature", 0.1),
+        "temperature_analyze": SYSTEM_SETTINGS_TABLE.get("temperature_analyze", 0.2),
+        "temperature_suggest": SYSTEM_SETTINGS_TABLE.get("temperature_suggest", 0.8),
         "context_len": SYSTEM_SETTINGS_TABLE.get("context_len", 4),
         "max_limit": SYSTEM_SETTINGS_TABLE.get("max_limit", 500),
         "timeout": SYSTEM_SETTINGS_TABLE.get("timeout", 30),
-        "rbac_policies": SYSTEM_SETTINGS_TABLE.get("rbac_policies", {})
+        "rbac_policies": SYSTEM_SETTINGS_TABLE.get("rbac_policies", {}),
+        "saved_llms": SYSTEM_SETTINGS_TABLE.get("saved_llms", []),
+        "default_llm_id": SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
     }
 
 @router.post("/api/system_settings")
 async def update_system_settings(req: SystemSettingsRequest):
     """保存并实时生效系统配置"""
     try:
-        # 1. 基础大模型配置
-        if req.api_key is not None: SYSTEM_SETTINGS_TABLE["llm_api_key"] = req.api_key
-        if req.base_url is not None: SYSTEM_SETTINGS_TABLE["llm_base_url"] = req.base_url
-        if req.model is not None: SYSTEM_SETTINGS_TABLE["llm_model"] = req.model
-        
-        # 2. 核心运转参数更新
+        # 1. 核心运转参数更新
         if req.temperature is not None:
             SYSTEM_SETTINGS_TABLE["temperature"] = float(req.temperature)
             app_state.settings["temperature"] = float(req.temperature)
+        if req.temperature_analyze is not None:
+            SYSTEM_SETTINGS_TABLE["temperature_analyze"] = float(req.temperature_analyze)
+            app_state.settings["temperature_analyze"] = float(req.temperature_analyze)
+        if req.temperature_suggest is not None:
+            SYSTEM_SETTINGS_TABLE["temperature_suggest"] = float(req.temperature_suggest)
+            app_state.settings["temperature_suggest"] = float(req.temperature_suggest)
         if req.context_len is not None:
             SYSTEM_SETTINGS_TABLE["context_len"] = int(req.context_len)
             app_state.settings["context_len"] = int(req.context_len)
@@ -218,25 +231,19 @@ async def update_system_settings(req: SystemSettingsRequest):
         if req.rbac_policies is not None:
             SYSTEM_SETTINGS_TABLE["rbac_policies"] = req.rbac_policies
             app_state.settings["rbac_policies"] = req.rbac_policies
+            
+        # 2. 模型池与默认路由更新
+        if req.saved_llms is not None:
+            SYSTEM_SETTINGS_TABLE["saved_llms"] = req.saved_llms
+        if req.default_llm_id is not None:
+            SYSTEM_SETTINGS_TABLE["default_llm_id"] = req.default_llm_id
 
-        # 3. 如果底层大模型节点发生变动，重新初始化连接池
-        if req.api_key or req.base_url or req.model:
-            app_state.is_llm_configured = True
-            app_state.client = OpenAI(
-                api_key=SYSTEM_SETTINGS_TABLE["llm_api_key"] or DEFAULT_API_KEY, 
-                base_url=SYSTEM_SETTINGS_TABLE["llm_base_url"] or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-            )
-            app_state.vn.client = app_state.client 
-            if req.model:
-                new_model = req.model
-                app_state.vn.config['model'] = new_model
-                app_state.vn.model = new_model
-                app_state.CURRENT_LLM_MODEL = new_model
+        # 只要池子里有模型，系统就算配置完成
+        app_state.is_llm_configured = len(SYSTEM_SETTINGS_TABLE.get("saved_llms", [])) > 0
             
         return {
             "status": "success", 
-            "message": "系统配置已生效！",
-            "current_llm": app_state.CURRENT_LLM_MODEL
+            "message": "系统全局配置已生效！"
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"配置保存失败: {str(e)}")

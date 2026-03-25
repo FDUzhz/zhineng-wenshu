@@ -1,14 +1,12 @@
 import re, json, random, os
 from fastapi import APIRouter, HTTPException
-from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest
+from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshSuggestionsRequest, ExtractRuleRequest
 from core.state import app_state
 from core.config import DATA_DIR
 import concurrent.futures
 import time
 from pydantic import BaseModel
-
-class ExtractRuleRequest(BaseModel):
-    history: list
+from openai import OpenAI
 
 router = APIRouter()
 
@@ -36,6 +34,31 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
 @router.post("/api/ask")
 def ask_database(request: AskRequest):
     try:
+        # ===================================================================
+        # 物理隔离，为当前请求动态挂载专属大模型节点
+        from core.config import SYSTEM_SETTINGS_TABLE
+        saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
+        
+        # 优先用用户前端传过来的专属 llm_id，如果没有，用系统默认的
+        target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
+        if not target_llm:
+            default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+            target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
+            
+        if not target_llm:
+            raise HTTPException(status_code=400, detail="系统未配置可用大模型，请联系管理员。")
+
+        from openai import OpenAI
+        new_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+
+        # 动态重置当前 Vanna 实例的 AI 大脑
+        app_state.vn.client = new_client  
+        app_state.client = new_client     
+        
+        app_state.vn.model = target_llm["model"]
+        app_state.vn.config['model'] = target_llm["model"]
+        # ===================================================================
+
         context_lines = []
         for m in request.history[-app_state.settings["context_len"]:]:
             if m.get('role') == 'user':
@@ -121,7 +144,8 @@ def ask_database(request: AskRequest):
         suggestions = []
         title = "数据洞察"
         chart_suggestion = 'table' # 默认改为不画图的表格模式
-        actual_model = app_state.CURRENT_LLM_MODEL
+        actual_model = target_llm["model"]
+        real_prompt_tokens = 0
 
         try:
             # 强制告知总数 + 赋予图表判断权
@@ -146,7 +170,7 @@ def ask_database(request: AskRequest):
             """
             
             response = app_state.client.chat.completions.create(
-                model=app_state.CURRENT_LLM_MODEL, 
+                model=target_llm["model"], 
                 messages=[{"role": "user", "content": llm_prompt}], 
                 temperature=app_state.settings["temperature"]
             )
@@ -200,15 +224,34 @@ def run_sql_direct(request: RunSQLRequest):
 
 @router.post("/api/analyze")
 def analyze_data(req: AnalyzeRequest):
+    from core.config import SYSTEM_SETTINGS_TABLE
+    saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
+    default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+    target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
+    if not target_llm:
+        target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
     try:
         prompt = f"""你是一个资深的数据商业分析师。\n提问："{req.query}"\n数据：{json.dumps(req.data, ensure_ascii=False)}\n请写一段专业、深度的业务洞察报告。"""
-        response = app_state.client.chat.completions.create(model=app_state.CURRENT_LLM_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.2)
+        from openai import OpenAI
+        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        analyze_temp = app_state.settings.get("temperature_analyze", 0.2)
+        response = local_client.chat.completions.create(
+            model=target_llm["model"], 
+            messages=[{"role": "user", "content": prompt}], 
+            temperature=analyze_temp)
         return {"insight": response.choices[0].message.content}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"洞察失败: {str(e)}")
 
 @router.get("/api/suggestions")
-def get_dynamic_suggestions():
+def get_dynamic_suggestions(llm_id: str = None):
+    from core.config import SYSTEM_SETTINGS_TABLE
+    saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
+    default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+    target_llm = next((llm for llm in saved_llms if llm["id"] == llm_id), None)
+    if not target_llm:
+        target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
+
     default_suggestions = [
         {"icon": "📊", "title": "数据概览", "desc": "查询全表总数或核心指标的总和"},
         {"icon": "📈", "title": "趋势分析", "desc": "按时间维度展示核心业务的数据走势"},
@@ -250,12 +293,14 @@ def get_dynamic_suggestions():
                 schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
 
         # 4. 请求大模型现场出题
-        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
-        
-        response = app_state.client.chat.completions.create(
-            model=app_state.CURRENT_LLM_MODEL, 
+        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数，可以问一些能够被绘制成图表的多值统计量。"
+        from openai import OpenAI
+        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        suggest_temp = app_state.settings.get("temperature_suggest", 0.8)
+        response = local_client.chat.completions.create(
+            model=target_llm["model"], 
             messages=[{"role": "user", "content": prompt}], 
-            temperature=0.8
+            temperature=suggest_temp
         )
         json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
         
@@ -274,10 +319,14 @@ def get_dynamic_suggestions():
     
 
 @router.post("/api/refresh_suggestions")
-async def refresh_suggestions():
+async def refresh_suggestions(req: RefreshSuggestionsRequest):
     try:
-        if not app_state.is_llm_configured:
-            raise HTTPException(status_code=400, detail="请先在右上角【中央控制台】配置 AI 基座！")
+        from core.config import SYSTEM_SETTINGS_TABLE
+        saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
+        default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+        target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
+        if not target_llm:
+            target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
             
         current_db = app_state.ACTIVE_DB_NAME
         if not current_db:
@@ -311,12 +360,14 @@ async def refresh_suggestions():
                 except Exception:
                     schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
 
-        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数。"
-        
-        response = app_state.client.chat.completions.create(
-            model=app_state.CURRENT_LLM_MODEL,
+        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数，可以问一些能够被绘制成图表的多值统计量。"
+        from openai import OpenAI
+        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        suggest_temp = app_state.settings.get("temperature_suggest", 0.8)
+        response = local_client.chat.completions.create(
+            model=target_llm["model"],
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.8
+            temperature=suggest_temp
         )
         
         import re, json
@@ -345,8 +396,12 @@ async def refresh_suggestions():
 @router.post("/api/extract_rule")
 def extract_business_rule(req: ExtractRuleRequest):
     try:
-        if not app_state.is_llm_configured:
-            raise HTTPException(status_code=400, detail="未配置 AI 基座")
+        from core.config import SYSTEM_SETTINGS_TABLE
+        saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
+        default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+        target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
+        if not target_llm:
+            target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
 
         # 将最近的对话记录拼接成文本供 AI 阅读 (最多回溯 8 条防超载)
         chat_text = "\n".join([
@@ -363,9 +418,10 @@ def extract_business_rule(req: ExtractRuleRequest):
         如果找到了，请将其提炼成一句【极其严谨的业务陈述句】（例如：“活跃用户的定义是：近30天内有登录记录的 user”）。
         如果没有找到明确的定义，或者信息太模糊，请严格仅回复四个字："无业务规则"。
         """
-        
-        response = app_state.client.chat.completions.create(
-            model=app_state.CURRENT_LLM_MODEL,
+        from openai import OpenAI
+        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        response = local_client.chat.completions.create(
+            model=target_llm["model"],
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1 # 极低温度保证严谨
         )
