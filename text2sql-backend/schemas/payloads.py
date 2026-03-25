@@ -19,8 +19,9 @@ class LLMConfigRequest(BaseModel):
 
 class AskRequest(BaseModel):
     query: str
-    db: str = "mysql_sales_db"
-    history: list = [] 
+    db_id: str = None
+    history: list = []
+    llm_id: str = None
 
 class RunSQLRequest(BaseModel):
     sql: str
@@ -29,6 +30,7 @@ class RunSQLRequest(BaseModel):
 class AnalyzeRequest(BaseModel):
     query: str
     data: list
+    llm_id: str = None # 已支持多租户令牌
 
 class TrainTablesRequest(BaseModel):
     tables: list[str]
@@ -48,13 +50,23 @@ class AddUserRequest(BaseModel):
     password: str
     role: str
 
-# 新增：全局系统配置请求体
 class SystemSettingsRequest(BaseModel):
     api_key: str = None
     base_url: str = None
     model: str = None
-    temperature: float = None
+    temperature: float = None           # 基础SQL与总结 (默认 0.1)
+    temperature_analyze: float = None   # 深度洞察 (默认 0.2)
+    temperature_suggest: float = None   # 推荐问题 (默认 0.8)
     context_len: int = None
     max_limit: int = None
     rbac_policies: dict = None
     timeout: int = None
+    saved_llms: list = None
+    default_llm_id: str = None
+
+class ExtractRuleRequest(BaseModel):
+    history: list
+    llm_id: str = None
+
+class RefreshSuggestionsRequest(BaseModel):
+    llm_id: str = None

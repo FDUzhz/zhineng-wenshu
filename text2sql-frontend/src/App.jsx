@@ -19,30 +19,27 @@ const { Title } = Typography;
 import API_BASE from './config';
 
 // 智能折叠与内部滚动组件
+// ==========================================
+// 辅助组件：智能折叠长文本
+// ==========================================
 const ExpandableContent = ({ text }) => {
   const [expanded, setExpanded] = useState(false);
-  // 创建一个 Ref 来抓取内部的滚动容器
-  const contentRef = useRef(null); 
-  // 字数超过 100，或者换行超过 2 行，就认为是长文本
+  const contentRef = useRef(null);
   const isLong = text && (text.length > 100 || text.split('\n').length > 2);
 
-  // 监听 expanded 状态，只要变成 false（收起），立刻归零滚动条
   useEffect(() => {
     if (!expanded && contentRef.current) {
-      // 加上一点微小的延迟，让重置动作和 CSS 动画配合得更丝滑
-      setTimeout(() => {
-        contentRef.current.scrollTop = 0;
-      }, 50);
+      setTimeout(() => { contentRef.current.scrollTop = 0; }, 50);
     }
   }, [expanded]);
 
   return (
     <div style={{ background: '#f5f7fa', padding: '12px', borderRadius: '6px', border: '1px solid #e5e7eb' }}>
       <div 
-        ref={contentRef} // 将 ref 绑定到滚动容器上
+        ref={contentRef}
         style={{
-          maxHeight: expanded ? '250px' : '60px', // 展开时最大250px，收起时40px
-          overflowY: expanded ? 'auto' : 'hidden',// 展开后出现内部滚动条
+          maxHeight: expanded ? '250px' : '60px',
+          overflowY: expanded ? 'auto' : 'hidden',
           whiteSpace: 'pre-wrap',
           fontSize: '13px',
           color: '#333',
@@ -65,221 +62,183 @@ const ExpandableContent = ({ text }) => {
 
 export default function App() {
   // ==========================================
-  // 1. 全局用户与认证体系 (RBAC)
+  // 1. 认证与权限体系 (Auth & RBAC)
   // ==========================================
   const [currentUser, setCurrentUser] = useState(() => {
     const saved = localStorage.getItem('currentUser');
     return saved ? JSON.parse(saved) : null; 
   });
-
-  // 用来在前端暂存和操作的权限树状态
   const [rbacData, setRbacData] = useState({ admin: [], workspace_admin: [], user: [] });
-  
-  const [loginForm] = Form.useForm();
 
-  const isSystemAdmin = currentUser?.role === 'admin'; 
-  
-  // ==========================================
-  // 2. 动态权限计算引擎
-  // ==========================================
   const checkPermission = (featureKey) => {
-    // 用户未登录，直接 false
     if (!currentUser) return false;
-    // 超级管理员永远放行
-    if (currentUser.role === 'admin') return true; 
-    // 如果权限树状态由于某种原因丢失或不是对象，安全拦截
+    if (currentUser.role === 'admin') return true;
     if (!rbacData || typeof rbacData !== 'object') return false;
     
     const rolePermissions = rbacData[currentUser.role] || [];
     return Array.isArray(rolePermissions) ? rolePermissions.includes(featureKey) : false;
   };
 
-  // 根据动态引擎算出各个大模块的渲染开关
   const canManageDB = checkPermission('manage_db');
   const canManageAsset = checkPermission('manage_asset');
   const canTrainKB = checkPermission('train_kb');
   const canConfigLLM = checkPermission('config_llm');
+  const canSwitchLlm = checkPermission('switch_llm');
 
   // ==========================================
-  // 3. 核心状态
+  // 2. 核心业务状态 (Core Business State)
   // ==========================================
 
-  const [isAssetModalVisible, setIsAssetModalVisible] = useState(false);
+  // 视图与数据库状态
+  const [currentView, setCurrentView] = useState('chat');
+  const [currentDb, setCurrentDb] = useState('');
+  const [sessions, setSessions] = useState([{ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }]);
+  const [activeSessionId, setActiveSessionId] = useState(sessions[0]?.id);
+  const [dashboards, setDashboards] = useState([{ id: 'db_1', name: '全局大盘', items: [] }]);
+  const [targetMsgId, setTargetMsgId] = useState(null);
+
+  // 大模型池状态
+  const [savedLlms, setSavedLlms] = useState([]);
+  const [defaultLlmId, setDefaultLlmId] = useState('');
+  const [myLlmId, setMyLlmId] = useState('');
+  const [currentLlm, setCurrentLlm] = useState('');
+  const [contextLen, setContextLen] = useState(4);
+  const effectiveLlmId = canSwitchLlm ? (myLlmId || defaultLlmId) : defaultLlmId;
+
+  // 数据资产状态
   const [availableTables, setAvailableTables] = useState([]);
   const [selectedTables, setSelectedTables] = useState([]);
-  const [isTrainingAssets, setIsTrainingAssets] = useState(false);
-
   const [assetSearchText, setAssetSearchText] = useState(''); 
+  const assetRequestRef = useRef(null);
 
-  const [isLlmModalVisible, setIsLlmModalVisible] = useState(false); // 新增：LLM配置弹窗
-  const [llmForm] = Form.useForm();
+  // 知识库状态
+  const [kbData, setKbData] = useState([]);
+  const [searchSqlResults, setSearchSqlResults] = useState(null);
+  const [ruleText, setRuleText] = useState('');
+  const [systemUsers, setSystemUsers] = useState([]);
+  const [userSearchText, setUserSearchText] = useState('');
+  const [editingItem, setEditingItem] = useState(null);
+
+  // ==========================================
+  // 3. 弹窗控制与表单实例 (Modals & Forms)
+  // ==========================================
+
+  // 弹窗可见性控制
+  const [isWelcomeModalVisible, setIsWelcomeModalVisible] = useState(false);
+  const [isConfigModalVisible, setIsConfigModalVisible] = useState(false);
+  const [isAssetModalVisible, setIsAssetModalVisible] = useState(false);
+  const [isLlmModalVisible, setIsLlmModalVisible] = useState(false);
+  const [isAddLlmModalVisible, setIsAddLlmModalVisible] = useState(false);
+  const [isKBModalVisible, setIsKBModalVisible] = useState(false);
+  const [isAddKBModalVisible, setIsAddKBModalVisible] = useState(false);
+  const [isEditKBModalVisible, setIsEditKBModalVisible] = useState(false);
+  const [isUserManageModalVisible, setIsUserManageModalVisible] = useState(false);
+
+  // 异步加载状态控制
+  const [isConnectingDB, setIsConnectingDB] = useState(false);
+  const [isAssetLoading, setIsAssetLoading] = useState(false);
+  const [isTrainingAssets, setIsTrainingAssets] = useState(false);
   const [isConfiguringLLM, setIsConfiguringLLM] = useState(false);
-  const [currentLlm, setCurrentLlm] = useState(''); // 保存当前模型名称
-  const [contextLen, setContextLen] = useState(4);
-  
+  const [isLoadingKB, setIsLoadingKB] = useState(false);
+  const [isAddingKB, setIsAddingKB] = useState(false);
+  const [isEditingKB, setIsEditingKB] = useState(false);
+  const [isTrainingRule, setIsTrainingRule] = useState(false);
+  const [isLoadingUsers, setIsLoadingUsers] = useState(false);
 
   // 安全防线表单实例
   const [securityForm] = Form.useForm();
+  const [addUserForm] = Form.useForm();
+  const [addKBForm] = Form.useForm();
+  const [editKBForm] = Form.useForm();
 
-  // 拉取系统全局配置
+  // ==========================================
+  // 4. 数据初始化与生命周期 (Initialization)
+  // ==========================================
+
   const fetchSystemSettings = async () => {
     try {
       const res = await axios.get(`${API_BASE}/api/system_settings`);
-      // 将后端的数据回显到两个 Tab 的表单中
+      const llms = res.data.saved_llms || [];
+      const defId = res.data.default_llm_id || '';
+
+      setSavedLlms(llms);
+      setDefaultLlmId(defId);
+
       llmForm.setFieldsValue({
         base_url: res.data.base_url,
         model: res.data.model,
         temperature: res.data.temperature,
+        temperature_analyze: res.data.temperature_analyze || 0.2,
+        temperature_suggest: res.data.temperature_suggest || 0.8,
         context_len: res.data.context_len
       });
       securityForm.setFieldsValue({ 
         max_limit: res.data.max_limit,
         timeout: res.data.timeout
       });
-      if (res.data.rbac_policies) {
-        setRbacData(res.data.rbac_policies);
+
+      if (res.data.rbac_policies) setRbacData(res.data.rbac_policies);
+      if (res.data.context_len) setContextLen(res.data.context_len);
+
+      const savedUser = JSON.parse(localStorage.getItem('currentUser'));
+      if (savedUser) {
+        const savedMyLlm = localStorage.getItem(`my_llm_${savedUser.username}`);
+        if (savedMyLlm && llms.some(l => l.id === savedMyLlm)) {
+          setMyLlmId(savedMyLlm);
+        } else {
+          setMyLlmId(defId);
+        }
       }
-    } catch(e) { console.error("无法拉取系统配置", e); }
-  };
-
-  // 统一的保存设置函数
-  const handleSaveSettings = async (values) => {
-     try {
-       const payload = { ...values };
-       // 清理空值的逻辑
-       if (!payload.api_key) delete payload.api_key;
-       if (!payload.base_url) delete payload.base_url;
-       if (!payload.model) delete payload.model;
-
-       // 把 React 状态里的权限树强行塞进请求体
-       payload.rbac_policies = rbacData; 
-
-       const res = await axios.post(`${API_BASE}/api/system_settings`, payload);
-       message.success("系统全局设置已保存生效！");
-       if (res.data.current_llm) setCurrentLlm(res.data.current_llm);
-       if (payload.context_len) setContextLen(payload.context_len);
-     } catch (error) {
-       message.error(`保存失败: ${error.response?.data?.detail || error.message}`);
-     }
-   };
-
-  const [currentView, setCurrentView] = useState('chat'); 
-  const [currentDb, setCurrentDb] = useState(''); 
-  const [isWelcomeModalVisible, setIsWelcomeModalVisible] = useState(false); 
-
-  // 用于追踪最新一次的资产拉取请求，防止竞态覆盖
-  const assetRequestRef = useRef(null); 
-  const [isAssetLoading, setIsAssetLoading] = useState(false); // 控制表格的加载动画
-  
-  const [sessions, setSessions] = useState([{ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }]);
-  const [activeSessionId, setActiveSessionId] = useState(sessions[0]?.id);
-  const [dashboards, setDashboards] = useState([{ id: 'db_1', name: '全局大盘', items: [] }]);
-  const [targetMsgId, setTargetMsgId] = useState(null);
-
-  const [isConfigModalVisible, setIsConfigModalVisible] = useState(false);
-  const [configForm] = Form.useForm();
-  const [isConnectingDB, setIsConnectingDB] = useState(false);
-  const [isKBModalVisible, setIsKBModalVisible] = useState(false);
-  const [kbData, setKbData] = useState([]);
-  const [searchSqlResults, setSearchSqlResults] = useState(null); // 保存向量检索的结果
-  const [isLoadingKB, setIsLoadingKB] = useState(false);
-  const [isAddKBModalVisible, setIsAddKBModalVisible] = useState(false);
-  const [addKBForm] = Form.useForm();
-  const [isAddingKB, setIsAddingKB] = useState(false);
-
-  // === 业务规则训练状态 ===
-  const [ruleText, setRuleText] = useState('');
-  const [isTrainingRule, setIsTrainingRule] = useState(false);
-
-  // === 系统元数据库-用户权限管理状态 ===
-  const [isUserManageModalVisible, setIsUserManageModalVisible] = useState(false);
-  const [systemUsers, setSystemUsers] = useState([]);
-  const [isLoadingUsers, setIsLoadingUsers] = useState(false);
-  const [addUserForm] = Form.useForm();
-
-  const [userSearchText, setUserSearchText] = useState('');
-
-  // === 知识库编辑引擎状态 ===
-  const [isEditKBModalVisible, setIsEditKBModalVisible] = useState(false);
-  const [editKBForm] = Form.useForm();
-  const [editingItem, setEditingItem] = useState(null); 
-  const [isEditingKB, setIsEditingKB] = useState(false);
-
-  // 打开编辑弹窗并回显数据
-  const handleOpenEditKB = (record, type) => {
-    setEditingItem({ ...record, type });
-    if (type === 'doc') {
-      editKBForm.setFieldsValue({ content: record.content });
-    } else {
-      editKBForm.setFieldsValue({ question: record.question, sql: record.content });
-    }
-    setIsEditKBModalVisible(true);
-  };
-
-  // 提交修改
-  const handleEditKBSubmit = async () => {
-    try {
-      const values = await editKBForm.validateFields();
-      setIsEditingKB(true);
-
-      // 先删除旧的向量数据
-      await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
-
-      // 再根据类型把修改后的内容重新打入向量库
-      if (editingItem.type === 'doc') {
-        await axios.post(`${API_BASE}/api/train_doc`, { content: values.content });
-      } else {
-        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
-      }
-
-      message.success("修改成功！AI 已经记住了新的规则。");
-      setIsEditKBModalVisible(false);
-      fetchKBData(); // 刷新列表
-    } catch (error) {
-      message.error(`修改失败: ${error.message}`);
-    } finally {
-      setIsEditingKB(false);
+      return llms;
+    } catch(e) {
+      console.error("无法拉取系统配置", e);
+      return [];
     }
   };
 
-  // === 初始化只获取全局状态 ===
-  const loadUserData = async (username) => {
+  const loadUserData = async (userObj) => {
     try {
+      const fetchedLlms = await fetchSystemSettings();
       const res = await axios.get(`${API_BASE}/api/status`);
+
       setCurrentDb(res.data.active_db); 
       setCurrentLlm(res.data.current_llm);
       
-      // 拉取系统的RBAC权限
-      const resSettings = await axios.get(`${API_BASE}/api/system_settings`);
-      if (resSettings.data.rbac_policies) {
-        setRbacData(resSettings.data.rbac_policies);
-      }
-      if (resSettings.data.context_len) {
-        setContextLen(resSettings.data.context_len);
-      }
-
-      // 前端拦截大模型配置状态
-      if (res.data.llm_configured === false) {
-        // 先判断当前登录的是不是系统管理员
-        const savedUser = JSON.parse(localStorage.getItem('currentUser'));
-        if (savedUser?.role === 'admin') {
-          message.warning("检测到系统未配置大模型密钥，请先完成初始化！", 5);
-          setIsLlmModalVisible(true); // 自动弹出配置窗口
+      if (fetchedLlms.length === 0) {
+        if (userObj?.role === 'admin') {
+          message.warning({
+            content: "检测到系统未配置大模型密钥，请先完成初始化！",
+            key: "init_llm_warning",
+            duration: 5});
+          fetchSystemUsers();
+          setIsLlmModalVisible(true);
         } else {
-          message.error("系统维护中：管理员尚未配置底层 AI 节点，您目前无法进行数据探索。", 5);
+          message.error("系统维护中：管理员尚未配置底层 AI 节点。", 5);
         }
       }
     } catch (error) {
-      console.error("无法获取后端状态", error);
+      console.error("获取后端状态失败", error);
       setIsWelcomeModalVisible(true); 
     }
   };
 
   useEffect(() => {
-    if (currentUser) loadUserData(currentUser.username);
-  }, []);
+    if (currentUser) loadUserData(currentUser);
+  }, [currentUser?.username]);
 
-  // === 切换数据库时，强行刷新【对话记录】和【专属看板】 ===
+  // 监听身份或模型池变化，重置专属模型
+  useEffect(() => {
+    if (currentUser?.username && savedLlms.length > 0) {
+      const savedMyLlm = localStorage.getItem(`my_llm_${currentUser.username}`);
+      if (savedMyLlm && savedLlms.some(l => l.id === savedMyLlm)) {
+        setMyLlmId(savedMyLlm);
+      } else {
+        setMyLlmId(defaultLlmId);
+      }
+    }
+  }, [currentUser?.username, defaultLlmId, savedLlms.length]);
+
+  // 切换数据库时，刷新缓存记录
   useEffect(() => {
     if (currentUser && currentDb) {
       const dbKey = `chatSessions_${currentUser.username}_${currentDb}`;
@@ -303,7 +262,7 @@ export default function App() {
     }
   }, [currentDb, currentUser]);
 
-  // === 数据变动时，存入带数据库后缀的专属沙箱 ===
+  // 数据变动本地持久化
   useEffect(() => {
     if (currentUser && currentDb) {
       localStorage.setItem(`chatSessions_${currentUser.username}_${currentDb}`, JSON.stringify(sessions));
@@ -312,19 +271,66 @@ export default function App() {
     }
   }, [sessions, dashboards, currentDb, currentUser]);
 
+  // 看板图表孤儿拦截引擎
+  useEffect(() => {
+    setDashboards(prevDashboards => {
+      let hasChanges = false;
+      const nextDashboards = prevDashboards.map(db => {
+        let dbChanged = false;
+        const updatedItems = db.items.map(item => {
+          if (!item.source) return item;
+          const session = sessions.find(s => s.id === item.source.sessionId);
+
+          if (!session) {
+            if (!item.isOrphaned) {
+              dbChanged = true;
+              return { ...item, isSynced: false, isOrphaned: true };
+            }
+            return item;
+          }
+
+          if (item.isSynced === false) return item;
+
+          const msg = session.messages.find(m => m.id === item.source.msgId);
+          if (msg && (item.chartType !== msg.chart_suggestion || item.sql !== msg.sql || JSON.stringify(item.data) !== JSON.stringify(msg.data))) {
+            dbChanged = true;
+            return { ...item, chartType: msg.chart_suggestion, sql: msg.sql, data: msg.data, isOrphaned: false };
+          }
+          if (item.isOrphaned) {
+             dbChanged = true;
+             return { ...item, isOrphaned: false };
+          }
+          return item;
+        });
+
+        if (JSON.stringify(db.items) !== JSON.stringify(updatedItems)) hasChanges = true;
+        return { ...db, items: updatedItems };
+      });
+      return hasChanges ? nextDashboards : prevDashboards;
+    });
+  }, [sessions]);
+
+  // ==========================================
+  // 5. 业务操作处理函数 (Action Handlers)
+  // ==========================================
+
   const handleLogin = async (values) => {
     try {
       const response = await axios.post(`${API_BASE}/api/login`, values);
       const userObj = { username: response.data.username, role: response.data.role };
-      
       setCurrentUser(userObj);
       localStorage.setItem('currentUser', JSON.stringify(userObj));
-      message.success(`欢迎回来，${userObj.username}！当前角色: ${userObj.role}`);
-      
+      message.success(`欢迎回来，${userObj.username}！`);
       loadUserData(userObj.username);
     } catch (error) {
-      message.error(error.response?.data?.detail || "登录失败，请检查账号密码或后端服务");
+      message.error(error.response?.data?.detail || "登录失败");
     }
+  };
+
+  const handleLogout = () => {
+    setCurrentUser(null);
+    localStorage.removeItem('currentUser');
+    message.info("已退出登录");
   };
 
   const fetchSystemUsers = async () => {
@@ -336,112 +342,114 @@ export default function App() {
     finally { setIsLoadingUsers(false); }
   };
 
-  const handleOpenUserManage = () => {
-    setIsUserManageModalVisible(true);
-    fetchSystemUsers();
-  };
-
-  // === 独立处理全局 LLM 配置更新 ===
-  const handleConfigLLMSubmit = async (values) => {
-    setIsConfiguringLLM(true);
-    try {
-      const res = await axios.post(`${API_BASE}/api/config_llm`, values);
-      message.success("大模型底层节点已全局切换成功！");
-      setCurrentLlm(res.data.current_llm); //
-      setIsLlmModalVisible(false);
-    } catch (error) {
-      message.error(`大模型配置失败: ${error.response?.data?.detail || error.message}`);
-    } finally {
-      setIsConfiguringLLM(false);
-    }
-  };
-
   const handleRoleChange = async (username, newRole) => {
     try {
       await axios.put(`${API_BASE}/api/users/${username}/role`, { role: newRole });
-      message.success(`已成功更新 ${username} 的权限角色`);
+      message.success(`成功更新权限角色`);
       fetchSystemUsers(); 
-    } catch (error) {
-      message.error(error.response?.data?.detail || "更新权限失败");
-    }
+    } catch (error) { message.error(error.response?.data?.detail || "更新失败"); }
   };
 
   const handleAddUser = async (values) => {
     try {
       await axios.post(`${API_BASE}/api/users`, values);
-      message.success(`成功创建新用户 ${values.username}`);
+      message.success(`成功创建用户`);
       addUserForm.resetFields();
       fetchSystemUsers();
-    } catch (error) {
-      message.error(error.response?.data?.detail || "创建用户失败");
-    }
+    } catch (error) { message.error(error.response?.data?.detail || "创建失败"); }
   };
 
   const handleDeleteUser = async (targetUsername) => {
     try {
       await axios.delete(`${API_BASE}/api/users/${targetUsername}`);
-      message.success(`用户 [${targetUsername}] 已被彻底删除`);
-      fetchSystemUsers(); // 瞬间刷新表格，让该用户从页面消失
+      message.success(`用户已被删除`);
+      fetchSystemUsers();
+    } catch (error) { message.error(`删除失败: ${error.response?.data?.detail || error.message}`); }
+  };
+
+  const handleSaveSettings = async (values) => {
+    try {
+      const payload = { ...values };
+      if (!payload.api_key) delete payload.api_key;
+      if (!payload.base_url) delete payload.base_url;
+      if (!payload.model) delete payload.model;
+      payload.rbac_policies = rbacData;
+
+      const res = await axios.post('http://localhost:8080/api/system_settings', payload);
+      message.success("系统全局设置已保存生效！");
+      if (res.data.current_llm) setCurrentLlm(res.data.current_llm);
+      if (payload.context_len) setContextLen(payload.context_len);
     } catch (error) {
-      message.error(`删除失败: ${error.response?.data?.detail || error.message}`);
+      message.error(`保存失败: ${error.response?.data?.detail || error.message}`);
     }
   };
 
-  const handleLogout = () => {
-    setCurrentUser(null);
-    localStorage.removeItem('currentUser');
-    message.info("已安全退出登录");
+  const handleUserSwitchLlm = (newLlmId) => {
+    setMyLlmId(newLlmId);
+    localStorage.setItem(`my_llm_${currentUser.username}`, newLlmId);
+    const modelName = savedLlms.find(l => l.id === newLlmId)?.name;
+    message.success(`已切换至分析基座: ${modelName}`);
   };
 
-  const selectSampleDb = () => {
-    setCurrentDb('示例音乐库 (Chinook)');
-    setIsWelcomeModalVisible(false);
-    message.success("已自动挂载示例数据库，您可以开始探索了！");
+  const handleSetDefaultLlm = async (targetId) => {
+    try {
+      await axios.post('http://localhost:8080/api/system_settings', { default_llm_id: targetId });
+      setDefaultLlmId(targetId);
+      message.success("已更新全局默认模型");
+    } catch(e) { message.error("设置失败"); }
+  };
+
+  const handleAddLlm = async (values) => {
+    try {
+      const newLlm = { id: `llm_${Date.now()}`, ...values };
+      const updatedLlms = [...savedLlms, newLlm];
+      const newDefId = updatedLlms.length === 1 ? newLlm.id : defaultLlmId;
+
+      await axios.post('http://localhost:8080/api/system_settings', {
+        saved_llms: updatedLlms,
+        default_llm_id: newDefId
+      });
+
+      setSavedLlms(updatedLlms);
+      setDefaultLlmId(newDefId);
+      message.success(`模型入库成功`);
+      setIsAddLlmModalVisible(false);
+      addLlmForm.resetFields();
+    } catch (e) { message.error(`添加失败`); }
+  };
+
+  const handleDeleteLlm = async (targetId) => {
+    try {
+      const updatedLlms = savedLlms.filter(llm => llm.id !== targetId);
+      await axios.post('http://localhost:8080/api/system_settings', { saved_llms: updatedLlms });
+      setSavedLlms(updatedLlms);
+      message.success("模型已安全移除");
+    } catch (e) { message.error("删除失败"); }
+  };
+
+  const handleRbacChange = (role, featureKey, isChecked) => {
+    setRbacData(prev => {
+      let roleKeys = prev[role] ? [...prev[role]] : [];
+      if (isChecked) {
+        if (!roleKeys.includes(featureKey)) roleKeys.push(featureKey);
+        if (featureKey === 'edit_sql' && !roleKeys.includes('view_sql')) {
+          roleKeys.push('view_sql');
+          message.info(`已自动为 ${role} 开启关联权限：允许查看 SQL`);
+        }
+      } else {
+        roleKeys = roleKeys.filter(k => k !== featureKey);
+        if (featureKey === 'view_sql' && roleKeys.includes('edit_sql')) {
+          roleKeys = roleKeys.filter(k => k !== 'edit_sql');
+          message.warning(`已自动为 ${role} 关闭关联权限：允许修改 SQL`);
+        }
+      }
+      return { ...prev, [role]: roleKeys };
+    });
   };
 
   const openRemoteConnection = () => {
     setIsWelcomeModalVisible(false);
     setIsConfigModalVisible(true);
-  };
-
-  const openAssetManager = async (targetDbName = null) => {
-    const dbToCheck = (targetDbName && typeof targetDbName === 'string') ? targetDbName : currentDb;
-    
-    if (!dbToCheck || dbToCheck.includes('示例')) {
-      return message.warning("请先连接真实的远程业务数据库！");
-    }
-    setAssetSearchText(''); 
-
-    setIsAssetModalVisible(true);
-    setIsAssetLoading(true); 
-    setAvailableTables([]);  
-    setSelectedTables([]); // 将勾选状态清空
-
-    const currentRequestId = `${dbToCheck}_${Date.now()}`;
-    assetRequestRef.current = currentRequestId;
-
-    try {
-      const res = await axios.get(`${API_BASE}/api/tables`);
-
-      if (assetRequestRef.current !== currentRequestId) {
-        console.warn(`[拦截] 已丢弃过期的表结构请求: ${currentRequestId}`);
-        return; 
-      }
-      setAvailableTables(res.data.tables);
-      
-      // 以 AI 真实的记忆为准，回显勾选状态
-      if (res.data.trained_tables) {
-        setSelectedTables(res.data.trained_tables);
-      }
-    } catch (error) {
-      if (assetRequestRef.current === currentRequestId) {
-        message.error("拉取数据库表结构失败");
-      }
-    } finally {
-      if (assetRequestRef.current === currentRequestId) {
-        setIsAssetLoading(false); 
-      }
-    }
   };
 
   const handleConnectRealDB = async (values) => {
@@ -450,142 +458,80 @@ export default function App() {
         const url = `${API_BASE}/api/connect_db`;
         console.log(url);
       await axios.post(url, values);
-      
       const newDbNameStr = `${values.db_type}: ${values.database}`;
       setCurrentDb(newDbNameStr);
-      
-      message.success(`已成功连接到远程数据库 [${values.database}] 并更新环境！`);
+      message.success(`已连接到远程数据库 [${values.database}]`);
       setIsConfigModalVisible(false);
       
       setTimeout(() => {
-        // 通过独占锁判断，实现仅第一次挂载库时自动弹出资产管家
         const connectFlagKey = `has_connected_before_${currentUser?.username}_${newDbNameStr}`;
         const hasConnectedBefore = localStorage.getItem(connectFlagKey);
-
         if (!hasConnectedBefore) {
-          // 只要触发过一次，就打上死锁标记！
-          // 以后不管用户是点了保存还是取消跳过，再连这个库都不会自动弹窗了！
           localStorage.setItem(connectFlagKey, 'true');
           openAssetManager(newDbNameStr);
         }
       }, 500);
-      
-    } catch (error) {
-      message.error(`配置失败: ${error.response?.data?.detail || error.message}`);
-    } finally {
-      setIsConnectingDB(false);
-    }
-  };
-
-  const handleTrainTables = async () => {
-    // 允许提交空数组，这意味着用户清空了所有表
-    setIsTrainingAssets(true);
-    try {
-      // 1. 发送同步表结构的请求
-      const res = await axios.post(`${API_BASE}/api/train_tables`, { tables: selectedTables });
-      
-      // 2. 将最新的勾选状态持久化存入专属沙箱
-      localStorage.setItem(`synced_tables_${currentUser.username}_${currentDb}`, JSON.stringify(selectedTables));
-      
-      setIsTrainingAssets(false); 
-      setIsAssetModalVisible(false);
-      
-      // 3. 开启全局背景任务提示
-      message.loading({ content: '资产挂载成功！AI 正在后台为您重新生成专属推荐问题...', key: 'refreshSugg', duration: 0 });
-      
-      try {
-        // 这个耗时请求不再阻塞 UI 弹窗，而在后台悄悄运行
-        await axios.post(`${API_BASE}/api/refresh_suggestions`);
-        message.success({ content: '专属推荐问题已更新！刷新工作区即可查看。', key: 'refreshSugg', duration: 3 });
-        
-        // 可选：触发全局刷新 state
-        // setGlobalRefresh(prev => !prev); 
-      } catch (e) {
-        message.error({ content: '资产同步成功，但推荐问题自动更新失败，请稍后手动刷新', key: 'refreshSugg', duration: 4 });
-      }
-      
-    } catch (error) {
-      // 只有彻底失败了，才解除 loading 并把弹窗留着让用户看报错
-      setIsTrainingAssets(false);
-      message.error(`同步失败: ${error.response?.data?.detail || error.message}`);
-    }
+    } catch (error) { message.error(`配置失败`); }
+    finally { setIsConnectingDB(false); }
   };
 
   const handleSwitchToSampleDB = async () => {
     setIsConnectingDB(true);
     try {
-      await axios.post(`${API_BASE}/api/connect_sample_db`);
-      setCurrentDb("示例音乐库 (Chinook)"); 
-      message.success("已成功切回内置示例音乐库！");
+      await axios.post('http://localhost:8080/api/connect_sample_db');
+      setCurrentDb("示例音乐库 (Chinook)");
+      message.success("已切回示例数据库");
       setIsConfigModalVisible(false);
       setIsWelcomeModalVisible(false);
+    } catch (error) { message.error("切换失败"); }
+    finally { setIsConnectingDB(false); }
+  };
+
+  const openAssetManager = async (targetDbName = null) => {
+    const dbToCheck = (targetDbName && typeof targetDbName === 'string') ? targetDbName : currentDb;
+    if (!dbToCheck || dbToCheck.includes('示例')) return message.warning("请先连接真实业务数据库！");
+
+    setAssetSearchText('');
+    setIsAssetModalVisible(true);
+    setIsAssetLoading(true);
+    setAvailableTables([]);
+    setSelectedTables([]);
+
+    const currentRequestId = `${dbToCheck}_${Date.now()}`;
+    assetRequestRef.current = currentRequestId;
+
+    try {
+      const res = await axios.get('http://localhost:8080/api/tables');
+      if (assetRequestRef.current !== currentRequestId) return;
+
+      setAvailableTables(res.data.tables);
+      if (res.data.trained_tables) setSelectedTables(res.data.trained_tables);
     } catch (error) {
-      message.error("切换失败，请检查后端服务");
+      if (assetRequestRef.current === currentRequestId) message.error("拉取数据库表结构失败");
     } finally {
-      setIsConnectingDB(false);
+      if (assetRequestRef.current === currentRequestId) setIsAssetLoading(false);
     }
   };
 
-  const handleAddBusinessRule = async () => {
-    if (!ruleText.trim()) return message.warning("请输入业务规则说明哦！");
-    setIsTrainingRule(true);
+  const handleTrainTables = async () => {
+    setIsTrainingAssets(true);
     try {
-      const res = await axios.post(`${API_BASE}/api/train_doc`, { content: ruleText });
-      message.success(res.data.message);
-      setRuleText(''); 
-      fetchKBData(); // 录入成功后瞬间刷新底部的列表！
+      await axios.post(`${API_BASE}/api/train_tables`, { tables: selectedTables });
+      localStorage.setItem(`synced_tables_${currentUser.username}_${currentDb}`, JSON.stringify(selectedTables));
+      setIsTrainingAssets(false); 
+      setIsAssetModalVisible(false);
+      
+      message.loading({ content: '资产挂载成功！正在重新生成推荐问题...', key: 'refreshSugg', duration: 0 });
+      try {
+        await axios.post(`${API_BASE}/api/refresh_suggestions`);
+        message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 });
+      } catch (e) {
+        message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 });
+      }
     } catch (error) {
-      message.error(`录入失败: ${error.response?.data?.detail || error.message}`);
-    } finally {
-      setIsTrainingRule(false);
+      setIsTrainingAssets(false);
+      message.error(`同步失败`);
     }
-  };
-
-  // === 实时联动与级联删除同步引擎 ===
-  useEffect(() => {
-    setDashboards(prevDashboards => {
-      let hasChanges = false;
-      const nextDashboards = prevDashboards.map(db => {
-        let dbChanged = false;
-        
-        const validItems = db.items.filter(item => {
-          if (!item.source) return true; 
-          
-          const session = sessions.find(s => s.id === item.source.sessionId);
-          if (!session) return false; 
-
-          if (item.isSynced === false) return true; 
-
-          return session.messages.some(m => m.id === item.source.msgId);
-        }).map(item => {
-          if (!item.source) return item;
-          if (item.isSynced === false) return item; 
-
-          const session = sessions.find(s => s.id === item.source.sessionId);
-          const msg = session.messages.find(m => m.id === item.source.msgId);
-          
-          if (msg && (item.chartType !== msg.chart_suggestion || item.sql !== msg.sql || JSON.stringify(item.data) !== JSON.stringify(msg.data))) {
-            dbChanged = true;
-            return { ...item, chartType: msg.chart_suggestion, sql: msg.sql, data: msg.data };
-          }
-          return item;
-        });
-
-        if (validItems.length !== db.items.length || dbChanged) hasChanges = true;
-        return { ...db, items: validItems };
-      });
-      return hasChanges ? nextDashboards : prevDashboards;
-    });
-  }, [sessions]);
-
-  const handleAddKBSubmit = async () => {
-    try {
-      const values = await addKBForm.validateFields();
-      setIsAddingKB(true);
-      await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
-      message.success("手动注入业务知识成功！");
-      setIsAddKBModalVisible(false); addKBForm.resetFields(); fetchKBData(); 
-    } catch (error) { message.error(`添加失败`); } finally { setIsAddingKB(false); }
   };
 
   const fetchKBData = async () => {
@@ -593,39 +539,126 @@ export default function App() {
     try {
       const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}`);
       setKbData(response.data);
-    } catch (error) { message.error(`获取失败: ${error.message}`); } finally { setIsLoadingKB(false); }
+    } catch (error) { message.error(`获取失败`); }
+    finally { setIsLoadingKB(false); }
   };
 
-  // 调用后端大模型的向量检索
+  const handleAddBusinessRule = async () => {
+    if (!ruleText.trim()) return message.warning("请输入业务规则");
+    setIsTrainingRule(true);
+    try {
+      await axios.post(`${API_BASE}/api/train_doc`, { content: ruleText });
+      message.success("录入成功");
+      setRuleText(''); 
+      fetchKBData();
+    } catch (error) { message.error(`录入失败`); }
+    finally { setIsTrainingRule(false); }
+  };
+
   const handleSearchKB = async (value) => {
-    if (!value.trim()) {
-      setSearchSqlResults(null); // 清空搜索框时，恢复显示全部列表
-      return;
-    }
+    if (!value.trim()) { setSearchSqlResults(null); return; }
     setIsLoadingKB(true);
     try {
-      const res = await axios.get(`${API_BASE}/api/search_kb?q=${encodeURIComponent(value)}`);
+      const res = await axios.get(`http://localhost:8080/api/search_kb?q=${encodeURIComponent(value)}`);
       setSearchSqlResults(res.data.data);
-      if (res.data.data.length === 0) message.info("向量库中暂无语义相似的经验");
-    } catch (e) {
-      message.error("语义检索失败");
-    } finally {
-      setIsLoadingKB(false);
-    }
+      if (res.data.data.length === 0) message.info("暂无相似经验");
+    } catch (e) { message.error("检索失败"); }
+    finally { setIsLoadingKB(false); }
+  };
+
+  const handleAddKBSubmit = async () => {
+    try {
+      const values = await addKBForm.validateFields();
+      setIsAddingKB(true);
+      await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
+      message.success("添加成功");
+      setIsAddKBModalVisible(false); addKBForm.resetFields(); fetchKBData(); 
+    } catch (error) { message.error(`添加失败`); }
+    finally { setIsAddingKB(false); }
+  };
+
+  const handleOpenEditKB = (record, type) => {
+    setEditingItem({ ...record, type });
+    if (type === 'doc') editKBForm.setFieldsValue({ content: record.content });
+    else editKBForm.setFieldsValue({ question: record.question, sql: record.content });
+    setIsEditKBModalVisible(true);
+  };
+
+  const handleEditKBSubmit = async () => {
+    try {
+      const values = await editKBForm.validateFields();
+      setIsEditingKB(true);
+      await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
+      if (editingItem.type === 'doc') {
+        await axios.post(`${API_BASE}/api/train_doc`, { content: values.content });
+      } else {
+        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
+      }
+      message.success("修改成功");
+      setIsEditKBModalVisible(false);
+      fetchKBData();
+    } catch (error) { message.error(`修改失败`); }
+    finally { setIsEditingKB(false); }
   };
 
   const handleDeleteKBItem = async (id) => {
-    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); } catch (error) { message.error(`移除失败`); }
+    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
+    catch (error) { message.error(`移除失败`); }
   };
 
-  const handleOpenKBModal = () => { setIsKBModalVisible(true); fetchKBData(); };
+  // 会话与控制视图逻辑
   const handleNewChat = () => { const newSession = { id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }; setSessions([newSession, ...sessions]); setActiveSessionId(newSession.id); setCurrentView('chat'); };
   const updateActiveSession = (newMessages) => { setSessions(prev => prev.map(s => { if (s.id === activeSessionId) { let newTitle = s.title; if (s.title === '新对话' && newMessages.length >= 2) { const firstSys = newMessages.find(m => m.role === 'system' && m.title); if (firstSys) newTitle = firstSys.title; } return { ...s, messages: newMessages, title: newTitle, timestamp: Date.now() }; } return s; })); };
   const handleJumpToChat = (sessionId, msgId) => { setCurrentView('chat'); setActiveSessionId(sessionId); setTargetMsgId(msgId); };
-  const handleClearAllSessions = () => { Modal.confirm({ title: '确认清空所有历史对话吗？', okType: 'danger', onOk: () => { const newSession = { id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }; setSessions([newSession]); setActiveSessionId(newSession.id); setCurrentView('chat'); }}); };
+  const handleClearAllSessions = () => { Modal.confirm({ title: '确认清空？', okType: 'danger', onOk: () => { const newSession = { id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }; setSessions([newSession]); setActiveSessionId(newSession.id); setCurrentView('chat'); }}); };
   const handleDeleteSession = (sessionId) => { Modal.confirm({ title: '确认删除？', onOk: () => { const newSessions = sessions.filter(s => s.id !== sessionId); if (newSessions.length === 0) newSessions.push({ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }); setSessions(newSessions); if (activeSessionId === sessionId) setActiveSessionId(newSessions[0].id); }}); };
   const handleRenameSession = (session) => { let newName = session.title; Modal.confirm({ title: '重命名', content: <Input defaultValue={session.title} onChange={e => newName = e.target.value} />, onOk: () => { if (newName.trim()) setSessions(prev => prev.map(s => s.id === session.id ? { ...s, title: newName.trim() } : s)); }}); };
   const handleTogglePinSession = (sessionId) => { setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, isPinned: !s.isPinned } : s)); };
+  const handleOpenKBModal = () => { setIsKBModalVisible(true); fetchKBData(); };
+
+  const handleResurrectWidget = (widget) => {
+    const newSessionId = `session_${Date.now()}`;
+    const newMsgId = Date.now() + 1;
+
+    //
+    const snapCacheKey = `widget_${widget.id}`;
+    const syncCacheKey = `msg_${newMsgId}`;
+    if (window.__CHART_ZOOM_CACHE__?.[snapCacheKey]) {
+      if (!window.__CHART_ZOOM_CACHE__) window.__CHART_ZOOM_CACHE__ = {};
+      window.__CHART_ZOOM_CACHE__[syncCacheKey] = { ...window.__CHART_ZOOM_CACHE__[snapCacheKey] };
+    }
+
+    const questionText = widget.originalQuestion || widget.title || "请分析图表数据";
+
+    const newSession = {
+      id: newSessionId,
+      title: `[恢复] ${widget.title}`,
+      timestamp: Date.now(),
+      messages: [
+        { id: Date.now(), role: 'user', content: questionText },
+        {
+          id: newMsgId, role: 'system', title: "数据复活成功",
+          message: "已恢复该图表的数据和底层 SQL。您可以继续追问。",
+          sql: widget.sql,
+          data: widget.data,
+          chart_suggestion: widget.chartType,
+          actual_model: currentLlm
+        }
+      ]
+    };
+    setSessions([newSession, ...sessions]);
+    setDashboards(prev => prev.map(db => ({
+      ...db,
+      items: db.items.map(item => item.id === widget.id
+        ? { ...item, isOrphaned: false, isSynced: true, source: { sessionId: newSessionId, msgId: newMsgId } }
+        : item)
+    })));
+
+    setActiveSessionId(newSessionId);
+    setTargetMsgId(newMsgId);
+    setCurrentView('chat');
+    message.success("图表已成功复活！");
+  };
 
   const getGroupedMenuItems = () => {
     const now = Date.now(); const pinned = []; const today = []; const recent = []; const older = [];
@@ -657,84 +690,22 @@ export default function App() {
     return items;
   };
 
-
-    // 勾选框变更处理器
-  const handleRbacChange = (role, featureKey, isChecked) => {
-    setRbacData(prev => {
-      const roleKeys = prev[role] || [];
-      return {
-        ...prev,
-        [role]: isChecked ? [...roleKeys, featureKey] : roleKeys.filter(k => k !== featureKey)
-      };
-    });
-  };
-  // 智能分离业务知识库数据 (提取 SQL 经验和纯文本业务规则)
   const sqlKnowledge = kbData.filter(item => item.training_data_type === 'sql' || item.question);
-  
-  // 无视后端错乱的标签，只要是建表/建索引的语句就拦截
   const docKnowledge = kbData.filter(item => {
     const contentStr = (item.content || '').trim().toUpperCase();
-    // 只要文本以 CREATE 开头（涵盖 CREATE TABLE, CREATE INDEX, CREATE VIEW）统统过滤
-    if (contentStr.startsWith('CREATE ')) return false; 
-    
+    if (contentStr.startsWith('CREATE ')) return false;
     return item.training_data_type === 'documentation' || (!item.question && item.content);
   });
 
-  // ==================== 动态构建用户下拉菜单 ====================
   const menuItemStyle = { padding: '12px 20px', fontSize: '15px' };
   const userMenuItems = [
-    { 
-      key: 'role', 
-      disabled: true, 
-      style: menuItemStyle,
-      label: <div style={{ color: '#888', padding: '4px 0' }}>当前角色: <strong style={{color: '#333'}}>{currentUser?.role}</strong></div> 
-    },
+    { key: 'role', disabled: true, style: menuItemStyle, label: <div style={{ color: '#888', padding: '4px 0' }}>当前角色: <strong style={{color: '#333'}}>{currentUser?.role}</strong></div> },
     { type: 'divider' },
-    
-    // 独立的数据资产管家权限
-    ...(canManageAsset ? [
-      { key: 'asset', 
-        style: menuItemStyle, 
-        icon: <AppstoreAddOutlined style={{ color: '#1677ff', fontSize: '16px' }}/>, 
-        label: '数据资产管家', 
-        onClick: openAssetManager },
-    ] : []),
-
-    // 独立的切换数据库权限
-    ...(canManageDB ? [
-      { key: 'db', 
-        style: menuItemStyle, 
-        icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, 
-        label: currentDb ? '切换连接数据库' : '连接远程数据库', 
-        onClick: () => setIsConfigModalVisible(true) },
-    ] : []),
-
-    // 有 train_kb 权限才能看知识库
-    ...(canTrainKB ? [
-      { key: 'kb', 
-        style: menuItemStyle, 
-        icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, 
-        label: '企业业务知识库', 
-        onClick: handleOpenKBModal },
-    ] : []),
-
-    // 有 config_llm 权限才能看系统中央控制台
-    ...(canConfigLLM ? [
-      { 
-        key: 'admin_center', 
-        style: menuItemStyle,
-        icon: <SettingOutlined style={{ color: '#d4380d' }}/>, 
-        label: '系统中央控制台', 
-        onClick: () => { 
-          fetchSystemSettings(); 
-          fetchSystemUsers(); 
-          setIsLlmModalVisible(true); 
-        } 
-      },
-    ] : []),
-
+    ...(canManageAsset ? [{ key: 'asset', style: menuItemStyle, icon: <AppstoreAddOutlined style={{ color: '#1677ff', fontSize: '16px' }}/>, label: '数据资产管家', onClick: openAssetManager }] : []),
+    ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: () => setIsConfigModalVisible(true) }] : []),
+    ...(canTrainKB ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
+    ...(canConfigLLM ? [{ key: 'admin_center', style: menuItemStyle, icon: <SettingOutlined style={{ color: '#d4380d' }}/>, label: '系统中央控制台', onClick: () => { fetchSystemSettings(); fetchSystemUsers(); setIsLlmModalVisible(true); } }] : []),
     ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
-    
     { key: 'logout', style: menuItemStyle, danger: true, label: '安全退出登录', onClick: handleLogout }
   ];
 
@@ -774,15 +745,32 @@ export default function App() {
         </div>
         
         <Space size="large">
-          {/* 显示当前数据库 */}
           {currentDb && (
             <Tag color="blue" style={{ border: 'none', background: '#e6f4ff', color: '#1677ff', padding: '6px 10px', borderRadius: '6px', fontSize: '13px' }}>
               <DatabaseOutlined style={{ marginRight: 6 }} />
               {currentDb}
             </Tag>
           )}
-          
-          {/* 整合后的下拉菜单 */}
+
+          {savedLlms.length > 0 && (
+            <Tag color="purple" style={{ border: 'none', background: '#f9f0ff', color: '#722ed1', padding: '4px 10px', borderRadius: '6px', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <BulbOutlined />
+              {canSwitchLlm ? (
+                <Select
+                  value={effectiveLlmId}
+                  onChange={handleUserSwitchLlm}
+                  size="small"
+                  bordered={false}
+                  dropdownMatchSelectWidth={false}
+                  style={{ width: 'auto', minWidth: 100, marginLeft: -8, marginRight: -8 }}
+                  options={savedLlms.map(llm => ({ label: llm.name, value: llm.id }))}
+                />
+              ) : (
+                <span>{savedLlms.find(l => l.id === effectiveLlmId)?.name || "系统默认模型"}</span>
+              )}
+            </Tag>
+          )}
+
           <Dropdown menu={{ items: userMenuItems }} placement="bottomRight" trigger={['click']} arrow>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', padding: '4px 8px', borderRadius: 6, transition: 'background 0.3s' }} className="user-dropdown">
               <div style={{ width: 34, height: 34, borderRadius: '50%', background: 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', boxShadow: '0 2px 8px rgba(22,119,255,0.2)' }}>
@@ -818,9 +806,18 @@ export default function App() {
               dashboards={dashboards} setDashboards={setDashboards}
               targetMsgId={targetMsgId} setTargetMsgId={setTargetMsgId}
               contextLen={contextLen}
+              canViewSql={checkPermission('view_sql')}
+              canEditSql={checkPermission('edit_sql')}
+              myLlmId={effectiveLlmId}
             />
           ) : (
-            <Dashboard dashboards={dashboards} setDashboards={setDashboards} sessions={sessions} onJumpToChat={handleJumpToChat} />
+            <Dashboard
+              dashboards={dashboards}
+              setDashboards={setDashboards}
+              sessions={sessions}
+              onJumpToChat={handleJumpToChat}
+              onResurrectWidget={handleResurrectWidget}
+            />
           )}
         </Content>
       </Layout>
@@ -879,31 +876,19 @@ export default function App() {
         </Form>
       </Modal>
 
-      {/* ==================== 企业业务知识库 (Tabs 布局) ==================== */}
       <Modal 
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典</div>} 
-        open={isKBModalVisible} 
-        onCancel={() => setIsKBModalVisible(false)} 
-        footer={null} 
-        width={900} 
-        bodyStyle={{ padding: 0 }} // 去掉原生 padding，让 Tabs 贴边显示
+        open={isKBModalVisible} onCancel={() => setIsKBModalVisible(false)} footer={null} width={900} bodyStyle={{ padding: 0 }}
       >
         <Tabs defaultActiveKey="docs" tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
-          
-          {/* 第一个 Tab：纯文本的业务规则 */}
           <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
             <div style={{ padding: '24px' }}>
               <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
                 <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
-                <p style={{ color: '#888', fontSize: '13px', marginBottom: '12px' }}>
-                  例如：“高价值客户的定义是消费大于5000的user”、“status中，1代表待发货，2代表已发货”。
-                </p>
                 <Input.TextArea 
-                  value={ruleText}
-                  onChange={e => setRuleText(e.target.value)}
-                  placeholder="请输入业务规则，描述越清晰，AI 生成的 SQL 越准确..."
-                  autoSize={{ minRows: 2, maxRows: 5 }}
-                  style={{ marginBottom: '12px', borderRadius: '6px' }}
+                  value={ruleText} onChange={e => setRuleText(e.target.value)}
+                  placeholder="例如：“高价值客户的定义是消费大于5000的user”"
+                  autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
                 />
                 <div style={{ textAlign: 'right' }}>
                   <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
@@ -911,80 +896,41 @@ export default function App() {
                   </Button>
                 </div>
               </div>
-              
-              {/* 业务规则表格：积极分页 (pageSize: 4) */}
               <Table 
-                dataSource={docKnowledge} 
-                rowKey="id" 
-                loading={isLoadingKB} 
-                pagination={{ pageSize: 2, showSizeChanger: false }} 
-                size="small"
+                dataSource={docKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 2, showSizeChanger: false }} size="small"
                 columns={[
-                  { title: '规则内容', 
-                    dataIndex: 'content', 
-                    width: '85%', 
-                    render: text => <ExpandableContent text={text} />
-                  },
-                  { title: '操作', width: '20%', render: (_, r) => (
-                    // Vanna 删文档和删 SQL 调用的是同一个 ID 接口，底层完美通用！
+                  { title: '规则内容', dataIndex: 'content', width: '85%', render: text => <ExpandableContent text={text} /> },
+                  { title: '操作', width: '25%', render: (_, r) => (
                     <Space>
-                      {/* 增加编辑按钮 */}
                       <Button type="text" style={{ color: '#1677ff' }} icon={<EditOutlined />} size="small" onClick={() => handleOpenEditKB(r, 'doc')}>编辑</Button>
-                      <Popconfirm title="确认删除此规则？" onConfirm={() => handleDeleteKBItem(r.id)}>
-                        <Button danger type="text" icon={<DeleteOutlined />} size="small">删除</Button>
-                      </Popconfirm>
+                      <Popconfirm title="确认删除此规则？" onConfirm={() => handleDeleteKBItem(r.id)}><Button danger type="text" icon={<DeleteOutlined />} size="small">删除</Button></Popconfirm>
                     </Space>
                   )}
                 ]} 
               />
             </div>
           </Tabs.TabPane>
-
-          {/* 第二个 Tab：标准 SQL 经验库 */}
           <Tabs.TabPane tab={<span>标准 SQL 经验库</span>} key="sqls">
             <div style={{ padding: '24px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
-                <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对，以提高未来查询准确率。</span>
+                <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对提高准确率。</span>
                 <Space>
-                  {/* 这里接入大模型的语义搜索 */}
-                  <Input.Search 
-                    placeholder="语义检索 (如: 统计业绩最好)" 
-                    allowClear 
-                    onSearch={handleSearchKB} 
-                    style={{ width: 280 }} 
-                  />
+                  <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
                   <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
                 </Space>
               </div>
-              
-              {/* SQL 表格：智能判断当前是否处于搜索模式 */}
               <Table 
-                dataSource={searchSqlResults !== null ? searchSqlResults : sqlKnowledge} 
-                rowKey="id" 
-                loading={isLoadingKB} 
-                pagination={{ pageSize: 4, showSizeChanger: false }} 
-                size="small"
+                dataSource={searchSqlResults !== null ? searchSqlResults : sqlKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
                 columns={[
                   { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> }, 
-                  { 
-                    title: '标准 SQL', 
-                    dataIndex: 'content', 
-                    width: '55%', 
-                    // 使用全新的折叠组件渲染
-                    render: text => <ExpandableContent text={text} /> 
-                  }, 
+                  { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
                   { title: '操作', width: '20%', render: (_, r) => (
                     searchSqlResults !== null ? (
-                      <Tooltip title="向量检索模式下只读，请清空搜索框后操作">
-                        <Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button>
-                      </Tooltip>
+                      <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>
                     ) : (
                       <Space>
-                        {/* 增加编辑按钮 */}
                         <Button type="text" style={{ color: '#1677ff' }} icon={<EditOutlined />} size="small" onClick={() => handleOpenEditKB(r, 'sql')}>编辑</Button>
-                        <Popconfirm title="确认移除？" onConfirm={() => handleDeleteKBItem(r.id)}>
-                          <Button danger type="text" icon={<DeleteOutlined />} size="small">移除</Button>
-                        </Popconfirm>
+                        <Popconfirm title="确认移除？" onConfirm={() => handleDeleteKBItem(r.id)}><Button danger type="text" icon={<DeleteOutlined />} size="small">移除</Button></Popconfirm>
                       </Space>
                     )
                   )}
@@ -992,222 +938,92 @@ export default function App() {
               />
             </div>
           </Tabs.TabPane>
-
         </Tabs>
       </Modal>
       
       <Modal title="注入业务知识" open={isAddKBModalVisible} onOk={handleAddKBSubmit} confirmLoading={isAddingKB} onCancel={() => { setIsAddKBModalVisible(false); addKBForm.resetFields(); }} width={600}>
         <Form form={addKBForm} layout="vertical"><Form.Item name="question" label="用户提问" rules={[{ required: true }]}><Input /></Form.Item><Form.Item name="sql" label="标准 SQL" rules={[{ required: true }]}><Input.TextArea rows={6} /></Form.Item></Form>
       </Modal>
-      <Modal 
-        title={editingItem?.type === 'doc' ? "✏️ 编辑业务规则" : "✏️ 编辑经验 SQL"} 
-        open={isEditKBModalVisible} 
-        onOk={handleEditKBSubmit} 
-        confirmLoading={isEditingKB} 
-        onCancel={() => setIsEditKBModalVisible(false)} 
-        width={700}
-        destroyOnClose
+
+      <Modal
+        title={editingItem?.type === 'doc' ? "✏️ 编辑业务规则" : "✏️ 编辑经验 SQL"} open={isEditKBModalVisible} onOk={handleEditKBSubmit} confirmLoading={isEditingKB} onCancel={() => setIsEditKBModalVisible(false)} width={700} destroyOnClose
       >
         <Form form={editKBForm} layout="vertical">
           {editingItem?.type === 'doc' ? (
-            <Form.Item name="content" label="业务规则内容" rules={[{ required: true, message: '内容不能为空' }]}>
-              <Input.TextArea rows={12} style={{ fontFamily: 'monospace' }} placeholder="支持 Markdown 格式的业务字典说明" />
-            </Form.Item>
+            <Form.Item name="content" label="业务规则内容" rules={[{ required: true }]}><Input.TextArea rows={12} style={{ fontFamily: 'monospace' }} /></Form.Item>
           ) : (
             <>
-              <Form.Item name="question" label="用户提问" rules={[{ required: true }]}>
-                <Input />
-              </Form.Item>
-              <Form.Item name="sql" label="标准 SQL" rules={[{ required: true }]}>
-                <Input.TextArea rows={8} style={{ fontFamily: 'monospace' }} />
-              </Form.Item>
+              <Form.Item name="question" label="用户提问" rules={[{ required: true }]}><Input /></Form.Item>
+              <Form.Item name="sql" label="标准 SQL" rules={[{ required: true }]}><Input.TextArea rows={8} style={{ fontFamily: 'monospace' }} /></Form.Item>
             </>
           )}
         </Form>
       </Modal>
 
-      {/* ==================== 数据资产管家 (按需同步) ==================== */}
       <Modal
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><AppstoreAddOutlined style={{ color: '#1677ff' }} /> 数据资产管家</div>}
-        open={isAssetModalVisible}
-        onCancel={() => setIsAssetModalVisible(false)}
-        width={750}
+        open={isAssetModalVisible} onCancel={() => setIsAssetModalVisible(false)} width={750}
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ color: '#888' }}>已选中 {selectedTables?.length || 0} 张核心表</span>
             <Space>
               <Button onClick={() => setIsAssetModalVisible(false)}>稍后配置</Button>
-              <Button type="primary" loading={isTrainingAssets} onClick={handleTrainTables}>
-                将勾选的表结构同步给 AI
-              </Button>
+              <Button type="primary" loading={isTrainingAssets} onClick={handleTrainTables}>将勾选的表结构同步给 AI</Button>
             </Space>
           </div>
         }
       >
         <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#e6f4ff', padding: '12px', borderRadius: '8px' }}>
-          💡 <b>架构提示</b>：全量拉取会导致 AI 陷入混乱并触发 API 超时。请在此处手动勾选您业务中最核心的实体表或视图，AI 将只针对您的勾选进行深度学习。
+          💡 <b>架构提示</b>：请手动勾选您业务中最核心的实体表或视图，AI 将只针对勾选项进行深度学习。
         </div>
-
         <div style={{ marginBottom: 16 }}>
-          <Input.Search
-            placeholder="搜索表名 (如: user) 或业务说明注释..."
-            allowClear
-            enterButton
-            size="large"
-            value={assetSearchText}
-            onChange={(e) => setAssetSearchText(e.target.value)}
-            style={{ width: '100%' }}
-          />
+          <Input.Search placeholder="搜索表名 (如: user) 或业务说明注释..." allowClear enterButton size="large" value={assetSearchText} onChange={(e) => setAssetSearchText(e.target.value)} />
         </div>
-        
         <Table 
-          size="small"
-          dataSource={availableTables.filter(t => 
-            t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || 
-            (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase()))
-          )}
-          rowKey="name"
-          pagination={{ pageSize: 8 }}
-          rowSelection={{
-            selectedRowKeys: selectedTables,
-            onChange: (newSelectedRowKeys) => setSelectedTables(newSelectedRowKeys),
-          }}
+          size="small" dataSource={availableTables.filter(t => t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase())))} rowKey="name" pagination={{ pageSize: 8 }} rowSelection={{ selectedRowKeys: selectedTables, onChange: setSelectedTables }}
           columns={[
-            { 
-              title: '资产名称 (NAME)', 
-              dataIndex: 'name', 
-              width: '40%', 
-              render: t => <strong style={{ fontFamily: 'monospace', fontSize: '14px' }}>{t}</strong> 
-            },
-            { 
-              title: '资产类型', 
-              dataIndex: 'type', 
-              width: '20%', 
-              render: type => (
-                type === 'view' 
-                  ? <Tag color="purple">数据视图 (View)</Tag> 
-                  : <Tag color="cyan">实体表 (Table)</Tag>
-              ) 
-            },
-            { 
-              title: '业务说明 (COMMENT)', 
-              dataIndex: 'comment', 
-              width: '40%', 
-              render: t => <span style={{ color: '#888', fontSize: '13px' }}>{t || '-'}</span> 
-            },
+            { title: '资产名称', dataIndex: 'name', width: '40%', render: t => <strong style={{ fontFamily: 'monospace', fontSize: '14px' }}>{t}</strong> },
+            { title: '资产类型', dataIndex: 'type', width: '20%', render: type => (type === 'view' ? <Tag color="purple">数据视图</Tag> : <Tag color="cyan">实体表</Tag>) },
+            { title: '业务说明', dataIndex: 'comment', width: '40%', render: t => <span style={{ color: '#888', fontSize: '13px' }}>{t || '-'}</span> },
           ]}
         />
       </Modal>
+
       {/* ==================== 中央系统控制台 ==================== */}
       <Modal
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><SettingOutlined style={{ color: '#d4380d' }} /> 系统中央控制台 (System Settings)</div>}
-        open={isLlmModalVisible} 
-        onCancel={() => setIsLlmModalVisible(false)} 
-        footer={null} 
-        width={800}
-        bodyStyle={{ padding: 0 }}
+        open={isLlmModalVisible} onCancel={() => setIsLlmModalVisible(false)} footer={null} width={800} bodyStyle={{ padding: 0 }}
       >
-        {/* 左对齐 tabBarStyle={{ textAlign: 'left', width: 140 }}，让文字靠左且固定宽度 */}
-        <Tabs defaultActiveKey="users" tabPosition="left" tabBarStyle={{ textAlign: 'left', width: 140 }} style={{ height: 400 }}>
-          
-          {/* Tab 1: 系统用户池 */}
+        <Tabs defaultActiveKey="users" tabPosition="left" tabBarStyle={{ textAlign: 'left', width: 140 }} style={{ height: 440 }}>
+
           <Tabs.TabPane tab={<span><TeamOutlined /> 系统用户池</span>} key="users">
             <div style={{ padding: '16px 24px', height: '100%', overflowY: 'auto' }}>
-              
-              {/* 优化顶部布局，加入搜索框 */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                <div style={{ color: '#666', fontSize: 13 }}>
-                  管理系统实体账号。
-                </div>
-                <Input.Search 
-                  placeholder="搜索用户名..." 
-                  allowClear
-                  onChange={(e) => setUserSearchText(e.target.value)}
-                  style={{ width: 220 }}
-                />
+                <div style={{ color: '#666', fontSize: 13 }}>管理系统实体账号。</div>
+                <Input.Search placeholder="搜索用户名..." allowClear onChange={(e) => setUserSearchText(e.target.value)} style={{ width: 220 }} />
               </div>
-
               <Row gutter={24}>
                 <Col span={15}>
                   <Table 
-                    size="small" 
-                    // 在传递给 dataSource 前，用 filter 进行前端实时内存检索
-                    dataSource={systemUsers.filter(u => u.username.toLowerCase().includes(userSearchText.toLowerCase()))} 
-                    rowKey="username" 
-                    loading={isLoadingUsers}
-                    pagination={{ pageSize: 4 }}
+                    size="small" dataSource={systemUsers.filter(u => u.username.toLowerCase().includes(userSearchText.toLowerCase()))} rowKey="username" loading={isLoadingUsers} pagination={{ pageSize: 4 }}
                     columns={[
-                      { title: '登录名', 
-                        dataIndex: 'username', 
-                        width: '35%', 
-                        ellipsis: true,
-                        render: t => (
-                          <Popover 
-                            title={<span style={{ fontSize: '12px', color: '#888' }}>点击下方文字全选</span>}
-                            content={
-                              // userSelect: 'all' 点一下就能全选整段文字
-                              <span style={{ cursor: 'text', userSelect: 'all', color: '#1677ff', fontWeight: 500, fontFamily: 'monospace', fontSize: '14px' }}>
-                                {t}
-                              </span>
-                            }
-                            placement="topLeft"
-                            trigger="hover"
-                          >
-                            <strong style={{ 
-                              display: 'block', 
-                              overflow: 'hidden', 
-                              textOverflow: 'ellipsis', 
-                              whiteSpace: 'nowrap',
-                              cursor: 'pointer' // 提示用户这里可以交互
-                            }}>
-                              {t}
-                            </strong>
+                      { title: '登录名', dataIndex: 'username', width: '35%', ellipsis: true, render: t => (
+                          <Popover placement="topLeft" trigger="hover" content={<span style={{ cursor: 'text', userSelect: 'all', color: '#1677ff', fontWeight: 500, fontFamily: 'monospace', fontSize: '14px' }}>{t}</span>}>
+                            <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer' }}>{t}</strong>
                           </Popover>
-                        ) 
-                      },
-                      { title: '角色分配', 
-                        dataIndex: 'role', 
-                        width: '40%', 
-                        render: (role, record) => (
-                        <Select 
-                          value={role} 
-                          style={{ width: 110 }}
-                          onChange={(newRole) => handleRoleChange(record.username, newRole)}
-                          disabled={record.username === 'admin'} // 保护初始超级管理员不可降级
-                        >
+                      )},
+                      { title: '角色分配', dataIndex: 'role', width: '35%', render: (role, record) => (
+                        <Select value={role} style={{ width: 110 }} onChange={(newRole) => handleRoleChange(record.username, newRole)} disabled={record.username === 'admin'} >
                           <Select.Option value="admin"><span style={{ color: '#cf1322' }}>系统管理员</span></Select.Option>
                           <Select.Option value="workspace_admin"><span style={{ color: '#d46b08' }}>空间管理员</span></Select.Option>
                           <Select.Option value="user"><span style={{ color: '#096dd9' }}>普通业务员</span></Select.Option>
                         </Select>
                       )},
-                      // 带有二次确认和 admin 保护机制的删除列
-                      { 
-                        title: '移除账号', 
-                        key: 'action', 
-                        width: '25%',
-                        render: (_, record) => (
-                          <Popconfirm
-                            title={`确定要物理删除账号 [${record.username}] 吗？`}
-                            description="删除后该用户将立即失去所有系统访问权限，此操作不可逆！"
-                            onConfirm={() => handleDeleteUser(record.username)}
-                            okText="删除"
-                            cancelText="取消"
-                            okButtonProps={{ danger: true }}
-                            // 如果当前这行是 admin，禁用删除按钮及气泡确认
-                            disabled={record.username === 'admin'} 
-                          >
-                            <Button 
-                              danger 
-                              type="text" 
-                              icon={<DeleteOutlined />} 
-                              size="small"
-                              disabled={record.username === 'admin'} 
-                            >
-                              删除
-                            </Button>
+                      { title: '移除账号', key: 'action', width: '25%', render: (_, record) => (
+                          <Popconfirm title={`确定要删除账号 [${record.username}] 吗？`} onConfirm={() => handleDeleteUser(record.username)} disabled={record.username === 'admin'}>
+                            <Button danger type="text" icon={<DeleteOutlined />} size="small" disabled={record.username === 'admin'}>删除</Button>
                           </Popconfirm>
-                        )
-                      }
+                      )}
                     ]}
                   />
                 </Col>
@@ -1231,112 +1047,125 @@ export default function App() {
             </div>
           </Tabs.TabPane>
           
-          {/* Tab 2: 底层模型基座 */}
-          <Tabs.TabPane tab={<span><BulbOutlined /> AI 基座配置</span>} key="llm">
-            <div style={{ padding: '12px 24px' }}>
-              <div style={{ marginBottom: 12, padding: '8px', background: '#e6f4ff', borderRadius: '8px', border: '1px solid #91caff', display: 'flex', alignItems: 'center' }}>
-                <span style={{ color: '#0958d9', fontWeight: 500, marginRight: 0 }}>当前生效的 AI 引擎：</span>
-                <Tag color="blue" style={{ fontSize: '14px', padding: '2px 8px', margin: 0 }}>
-                  {currentLlm || "未配置"}
-                </Tag>
+          <Tabs.TabPane tab={<span><BulbOutlined /> AI 引擎池</span>} key="llm">
+            <div style={{ padding: '16px 24px', height: '100%', overflowY: 'auto' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                <div style={{ color: '#666', fontSize: 13 }}>管理系统的可用大模型资产池。</div>
+                <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddLlmModalVisible(true)} size="small">新增模型节点</Button>
               </div>
 
-              <Form form={llmForm} layout="vertical" onFinish={handleSaveSettings} initialValues={{ temperature: 0.1, context_len: 4 }}>
+              <Table
+                size="small" dataSource={savedLlms} rowKey="id" pagination={false} bordered
+                scroll={{ y: 140, x: 400 }}
+                columns={[
+                  { title: '默认', key: 'is_default', width: '10%', align: 'center', render: (_, record) => <Radio checked={record.id === defaultLlmId} onChange={() => handleSetDefaultLlm(record.id)} /> },
+                  { title: '别名', dataIndex: 'name', width: '25%', ellipsis: true, render: (text, record) => <Popover content={<span style={{ userSelect: 'all' }}>{text}</span>}><span style={{ cursor: 'pointer', fontWeight: record.id === defaultLlmId ? 'bold' : 'normal', color: record.id === defaultLlmId ? '#1677ff' : 'inherit' }}>{text}</span></Popover> },
+                  { title: '模型名', dataIndex: 'model', width: '20%', ellipsis: true, render: t => <Popover content={<span style={{ cursor: 'text', userSelect: 'all', color: '#1677ff', fontFamily: 'monospace' }}>{t}</span>} placement="topLeft" trigger="hover"><span style={{ fontFamily: 'monospace', cursor: 'pointer' }}>{t}</span></Popover> },
+                  { title: 'Base URL', dataIndex: 'base_url', width: '25%', ellipsis: true, render: t => <Popover content={<span style={{ cursor: 'text', userSelect: 'all' }}>{t}</span>}><span style={{ cursor: 'pointer' }}>{t}</span></Popover> },
+                  { title: '操作', key: 'action', width: '20%', align: 'center', render: (_, record) => {
+                      const isEnvNode = record.id.startsWith('env_llm_');
+                      return (
+                        <Popconfirm title="确定彻底移除此节点？" onConfirm={() => handleDeleteLlm(record.id)} disabled={record.id === defaultLlmId || isEnvNode}>
+                          <Button danger type="text" icon={<DeleteOutlined />} size="small" disabled={record.id === defaultLlmId || isEnvNode}>删除</Button>
+                        </Popconfirm>
+                      );
+                    }
+                  }
+                ]}
+              />
+
+              <Divider orientation="left" plain style={{ color: '#888', fontSize: '12px', margin: '16px 0 12px 0' }}>核心运转参数 (全局生效)</Divider>
+
+              <Form form={llmForm} layout="vertical" onFinish={handleSaveSettings}>
                 <Row gutter={16}>
-                  <Col span={12}>
-                    <Form.Item label="Base URL" name="base_url">
-                      <Input placeholder="留空则保持当前配置" />
+                  <Col span={8}>
+                    <Form.Item label="基础检索发散度" name="temperature" tooltip="控制 SQL 生成与总结。建议 0.1" style={{ marginBottom: 12 }}>
+                      <Input type="number" step="0.1" max="1" min="0" addonBefore="严谨" />
                     </Form.Item>
                   </Col>
-                  <Col span={12}>
-                    <Form.Item label="Model Name" name="model">
-                      <Input placeholder="留空则保持当前配置" />
+                  <Col span={8}>
+                    <Form.Item label="深度洞察发散度" name="temperature_analyze" tooltip="控制 AI 分析报告的创造力。建议 0.2" style={{ marginBottom: 12 }}>
+                      <Input type="number" step="0.1" max="1" min="0" addonBefore="适中" />
+                    </Form.Item>
+                  </Col>
+                  <Col span={8}>
+                    <Form.Item label="推荐问题发散度" name="temperature_suggest" tooltip="控制建议问题的脑洞。建议 0.8" style={{ marginBottom: 12 }}>
+                      <Input type="number" step="0.1" max="1" min="0" addonBefore="创造" />
                     </Form.Item>
                   </Col>
                 </Row>
-                <Form.Item label="API Key" name="api_key">
-                  <Input.Password placeholder="若不修改密钥，请保持此处为空" />
-                </Form.Item>
-                <Divider />
-                <Row gutter={16}>
-                  <Col span={12}>
-                    <Form.Item label="Temperature (发散度)" name="temperature" tooltip="越低 SQL 越稳定，越高越具创造性 (0.0 - 1.0)">
-                      <Input placeholder="默认为0.1" type="number" step="0.1" max="1" min="0" />
+
+                {/* 结合 Row 和 Col，将输入框和按钮保持在同一水平线 */}
+                <Row gutter={16} align="bottom">
+                  <Col span={8}>
+                    <Form.Item label="会话上下文轮数" name="context_len" tooltip="携带历史记录数量" style={{ marginBottom: 0 }}>
+                      <Input type="number" max="20" min="1" addonAfter="轮对话" />
                     </Form.Item>
                   </Col>
-                  <Col span={12}>
-                    <Form.Item label="携带历史轮数 (Context)" name="context_len" tooltip="每次对话携带的历史记录数量，越小越省 Token">
-                      <Input placeholder="默认为4" type="number" max="20" min="1" />
-                    </Form.Item>
+                  <Col span={16} style={{ textAlign: 'right' }}>
+                    <Button type="primary" htmlType="submit">保存全局参数</Button>
                   </Col>
                 </Row>
-                <Button type="primary" htmlType="submit" block>保存 AI 配置</Button>
               </Form>
+
+              <Modal title="新增 AI 模型节点" open={isAddLlmModalVisible} onOk={() => addLlmForm.submit()} onCancel={() => { setIsAddLlmModalVisible(false); addLlmForm.resetFields(); }} destroyOnClose>
+                <Form form={addLlmForm} layout="vertical" onFinish={handleAddLlm}>
+                  <Form.Item label="展示别名" name="name" rules={[{ required: true }]}><Input placeholder="如: 通义千问 Max" /></Form.Item>
+                  <Form.Item label="模型调用名" name="model" rules={[{ required: true }]}><Input placeholder="如: qwen-max" /></Form.Item>
+                  <Form.Item
+                    label="Base URL"
+                    name="base_url"
+                    rules={[{ required: true }]}
+                    tooltip="为保证 OpenAI 官方 SDK 路由兼容，非特殊情况请务必以 /v1 结尾"
+                  ><Input placeholder="如: https://api.deepseek.com/v1" /></Form.Item>
+                  <Form.Item label="API Key" name="api_key" rules={[{ required: true }]}><Input.Password placeholder="安全密钥" /></Form.Item>
+                </Form>
+              </Modal>
             </div>
           </Tabs.TabPane>
 
-          {/* Tab 3: 数据库与安全防线 */}
           <Tabs.TabPane tab={<span><SafetyCertificateOutlined /> 数据安全熔断</span>} key="security">
             <div style={{ padding: '16px 24px' }}>
                <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#e6f4ff', padding: '12px', borderRadius: '8px' }}>
-                为防止恶意查询或大模型生成的 SQL 导致底层业务库瘫痪，请设置系统级的物理熔断阈值。
+                为防止恶意查询或 SQL 导致库瘫痪，请设置系统级的物理熔断阈值。
                </div>
-               {/* 给这里的表单加上 form 实例和 onFinish 事件 */}
-               <Form 
-                 form={securityForm} 
-                 layout="vertical" 
-                 onFinish={handleSaveSettings}
-                 initialValues={{ max_limit: 500, timeout: 30 }} 
-               >
-                 <Form.Item label="单次查询最大返回行数 (Global LIMIT)" name="max_limit" tooltip="系统将在所有大模型生成的 SELECT 语句末尾强制追加此 LIMIT">
-                   <Input type="number" suffix="行" />
-                 </Form.Item>
-                 
-                 <Form.Item label="全局查询超时时间 (Timeout)" name="timeout">
-                   <Input type="number" suffix="秒" />
-                 </Form.Item>
-                 
+               <Form form={securityForm} layout="vertical" onFinish={handleSaveSettings} initialValues={{ max_limit: 500, timeout: 30 }}>
+                 <Form.Item label="单次查询最大返回行数" name="max_limit" tooltip="系统将在大模型 SELECT 结尾追加此 LIMIT"><Input type="number" suffix="行" /></Form.Item>
+                 <Form.Item label="全局查询超时时间" name="timeout"><Input type="number" suffix="秒" /></Form.Item>
                  <Button type="primary" htmlType="submit">应用安全规则</Button>
                </Form>
             </div>
           </Tabs.TabPane>
 
-          {/* Tab 4: RBAC 权限下发 */}
           <Tabs.TabPane tab={<span><LockOutlined /> 角色权限管控</span>} key="roles">
-            <div style={{ padding: '16px 24px' }}>
-               <Table 
-                 size="small"
-                 pagination={false}
-                 dataSource={[
-                   { key: 'manage_db', action: '切换/挂载业务数据库' },
-                   { key: 'manage_asset', action: '数据资产管家 (同步表结构)' },
-                   { key: 'train_kb', action: '训练业务规则与知识库' },
-                   { key: 'config_llm', action: '修改底层大模型节点' },
-                   { key: 'ai_analysis', action: '调用消耗巨大的 AI 深度分析' },
-                 ]}
-                 columns={[
-                   { title: '系统功能操作', dataIndex: 'action', width: '40%' },
-                   { title: '系统管理员', dataIndex: 'admin', render: (_, r) => <Checkbox checked={true} disabled /> }, // 超管默认拥有所有权限，禁止取消
-                   { title: '空间管理员', dataIndex: 'workspace', render: (_, r) => (
-                     <Checkbox 
-                       checked={Array.isArray(rbacData?.workspace_admin) && rbacData.workspace_admin.includes(r.key)}
-                       onChange={(e) => handleRbacChange('workspace_admin', r.key, e.target.checked)} 
-                     />
-                   )},
-                   { title: '普通业务员', dataIndex: 'user', render: (_, r) => (
-                     <Checkbox 
-                       checked={Array.isArray(rbacData?.user) && rbacData.user.includes(r.key)}
-                       onChange={(e) => handleRbacChange('user', r.key, e.target.checked)} 
-                     />
-                   )},
-                 ]}
-               />
-               <Button type="primary" style={{ marginTop: 16 }} onClick={() => handleSaveSettings({})}>
-                 保存权限树
-               </Button>
+            <style>{`.compact-rbac-table .ant-table-tbody > tr > td { padding: 4px 8px !important; }`}</style>
+            <div style={{ display: 'flex', flexDirection: 'column', height: '400px' }}>
+              <div style={{ padding: '16px 20px', height: '100%', overflowY: 'auto' }}>
+                <Table
+                  size="small" pagination={false}
+                  dataSource={[
+                    { key: 'manage_db', action: '切换/挂载业务数据库' },
+                    { key: 'manage_asset', action: '数据资产管家 (同步表结构)' },
+                    { key: 'train_kb', action: '训练业务规则与知识库' },
+                    { key: 'config_llm', action: '修改底层大模型节点' },
+                    { key: 'switch_llm', action: '允许切换当前工作的大模型' },
+                    { key: 'ai_analysis', action: '调用 AI 深度分析' },
+                    { key: 'view_sql', action: '查看底层 SQL 源码' },
+                    { key: 'edit_sql', action: '手动修改并执行 SQL' }
+                  ]}
+                  columns={[
+                    { title: '系统操作', dataIndex: 'action', width: '40%' },
+                    { title: '管理员', dataIndex: 'admin', render: (_, r) => <Checkbox checked={true} disabled /> },
+                    { title: '空间管理', dataIndex: 'workspace', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.workspace_admin) && rbacData.workspace_admin.includes(r.key)} onChange={(e) => handleRbacChange('workspace_admin', r.key, e.target.checked)} />},
+                    { title: '业务员', dataIndex: 'user', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.user) && rbacData.user.includes(r.key)} onChange={(e) => handleRbacChange('user', r.key, e.target.checked)} />}
+                  ]}
+                />
+              </div>
+              <div style={{ padding: '12px 24px', borderTop: '1px solid #f0f0f0', textAlign: 'right', background: '#fff' }}>
+                <Button type="primary" onClick={() => handleSaveSettings({})}>保存权限树</Button>
+              </div>
             </div>
           </Tabs.TabPane>
-
         </Tabs>
       </Modal>
     </Layout>
