@@ -1,4 +1,4 @@
-# 小蜂助手 核心技术架构与产品文档
+# 小蜂助手 (Little Bee Assistant) - 核心技术架构与产品文档
 
 ## 快速启动 (How to Run)
 
@@ -9,24 +9,17 @@
 * **Python 3.10+**
 * **Node.js 18+**
 * (可选) 在 `text2sql-backend` 根目录下创建 `.env` 文件，并填入大模型密钥，格式如下：
-  ```
+  ```json
   LLM='[
     {
-        "别名":"...",         # 给用户看的名字，如 ChatGPT
-        "model_name":"...",   # 调用的模型名，如 gpt-5
-        "url":"https://...",  # base_url，需要兼容 OpenAI 的格式
-        "api_key":"sk-..."    # API key
-    },
-    {
-        "别名":"...", 
-        "model_name":"...", 
-        "url":"...",
-        "api_key":"..."
-    },
-    ...
+        "别名":"DeepSeek V3",                 // 填写给用户看的别名
+        "model_name":"deepseek-chat",   
+        "url":"https://api.deepseek.com/v1",  // 强烈建议以 /v1 结尾，确保兼容 OpenAI 官方 SDK 路由
+        "api_key":"sk-..."    
+    }
   ]'
   ```
-  如果没有在.env中设置大模型密钥，可在系统运行后的弹出窗口中进行设置
+  *注：如果没有在 `.env` 中设置，也可在系统首屏的“中央控制台”弹出窗口中进行可视化配置。*
 
 ### 2. 运行后端服务
 
@@ -36,10 +29,9 @@
 cd text2sql-backend
 pip install -r requirements.txt
 uvicorn main:app --reload --port 8080
-
 ```
 
-*(注：首次启动时系统会自动下载内置示例数据库并在根目录创建 `data/` 物理隔离仓。)*
+*(注：首次启动时，系统会自动下载内置示例数据库（Chinook），并在根目录创建 `data/` 物理隔离仓用于存储 ChromaDB 向量数据与缓存。)*
 
 ### 3. 运行前端应用
 
@@ -49,130 +41,105 @@ uvicorn main:app --reload --port 8080
 cd text2sql-frontend
 npm install
 npm run dev
-
 ```
 
-启动完成后，在浏览器中访问控制台输出的本地地址（通常为 `http://localhost:5173` 或 `http://localhost:3000`），即可开始体验。
+启动完成后，在浏览器中访问控制台输出的本地地址（通常为 `http://localhost:5173`），即可开始体验。
 
 ---
 
 ## 一、 核心业务功能 (Core Features)
 
 ### 1. 智能数据探索 (Natural Language Data Exploration)
-
-* **对话式分析 (Text-to-SQL)**：用户无需编写 SQL，通过自然语言提问（如“统计上个月各省份的销量排行”），AI 自动理解意图并生成高精度 SQL 并在目标数据库中执行。
-* **智能图表生成**：系统根据返回的数据结构，自动选择并渲染最适合的图表类型（包括核心数值指标、数据明细表、柱状图、条形图、饼图等），并支持用户一键无缝切换图表类型。
-* **秒级智能推荐 (Dynamic Suggestions)**：打开新对话时，系统基于底层数据库特征，瞬间从预生成的题库中随机召回 4 个高质量的探索问题，打破用户的“冷启动”障碍。
+* **对话式分析 (Text-to-SQL)**：用户无需编写 SQL，通过自然语言提问，AI 自动理解意图并生成高精度 SQL 并在目标数据库中执行。
+* **智能图表与物理探针**：系统不仅能根据数据结构自动渲染柱状、折线、饼图或明细表，还内置了**数值物理探针**，精准识别纯文本明细数据（如邮箱、姓名），强制阻断 AI 乱画图表的幻觉。
+* **秒级智能推荐 (Dynamic Suggestions)**：打开新对话时，系统基于底层数据库特征，瞬间从离线预生成的缓存题库中随机召回 4 个高质量的探索问题，打破用户的“冷启动”障碍。
 * **自适应 Token 消耗预估仪**：在对话输入框上方实时显示发车 Token 载量，精准感知底层大模型上下文窗口压力，让每一次提问的消耗都透明可控。
 
 ### 2. 交互式可视化看板 (Interactive Dashboard)
-
-* **积木式布局**：支持将聊天中的任意图表或数据卡片推送到全局看板，用户可自由拖拽、缩放，构建千人千面的个性化 BI 大屏。
+* **积木式布局**：支持将聊天中的任意图表或数据卡片推送到全局看板，自由拖拽、缩放，构建千人千面的个性化 BI 大屏。
 * **双模状态流转**：
   * **实时联动**：看板图表与原对话保持连接，当聊天框中修改提问或更新 SQL 时，看板图表瞬间同步最新数据。
   * **固定快照 (Snapshot)**：一键冻结图表当前状态，不受后续对话修改的影响，完美定格关键业务瞬间。
-* **大屏报告导出**：一键将整个排版好的大盘看板渲染为超高清、纯净版的 PDF 数据报告。
+* **全景无缝 PDF 导出**：引入测算算法，一键生成打破视口限制、无截断、无幽灵高度的超清自适应长图 PDF 报告。
 
 ### 3. 数据资产管家 (Data Asset Manager)
-
 * **精准靶向同步**：告别传统的“全量拉取”，为管理员提供可视化的资产面板，支持一键识别底层所有的实体表 (Table) 与数据视图 (View)。
 * **毫秒级检索**：支持对海量表名及业务注释进行双字段的极速模糊搜索。
-* **按需挂载**：管理员可手动勾选核心业务表同步给 AI 大脑，从源头切断系统表或备份表对 AI 的干扰，彻底解决大模型 API 超时与幻觉问题。
+* **按需挂载**：管理员可手动勾选核心业务表同步给 AI 大脑，从源头切断系统表或备份表对 AI 的干扰，彻底解决大模型 API 超时与元数据污染问题。
 
 ### 4. 专家级业务知识库 (RAG Knowledge Base)
-
-* **业务规则与黑话词典 (Documentation)**：允许用户通过自然语言录入极其复杂的业务逻辑或公司内部黑话（如：“高价值客户的定义是……”），AI 在后续生成 SQL 时会自动遵循这些规则。
-* **标准 SQL 经验库**：支持手动注入高质量的【提问-SQL】对，作为大模型 Few-Shot 学习的范本。
-* **向量级语义检索 (Semantic Search)**：内置纯血的 ChromaDB 向量检索，用户在搜索经验时，无需字面匹配，系统能够理解查询词的语义并精准召回高度相关的底层经验。
+* **跨轮次业务规则提炼**：大模型具备卓越的上下文指代消解能力，能从多轮对话中自动提炼复杂的业务黑话（如“高消费用户”），并支持将其自动拆分为独立的规则实体入库。
+* **伪 SQL 劫持反问**：遇到未定义的业务词汇时，系统会强制阻断 AI 的“预训练脑补”，通过生成伪 SQL 触发拦截器，主动向用户反问口径定义，确保业务严谨性。
+* **向量级语义检索 (Semantic Search)**：内置纯血 ChromaDB，无论是表结构还是业务规则，均通过向量匹配召回，实现对模糊自然语言的高效映射。
 
 ### 5. 系统与安全管控 (System & Security)
-
-* **中央控制台 (Central Console)**：超级管理员专属的全局配置中心，一站式管理 AI 基座节点（动态切换模型与修改 Temperature / Context Length 参数）、数据安全防线与角色权限矩阵。
-* **全局查询熔断 (Global SQL Interceptor)**：底层物理级安全防线。智能拦截无限制的跨表大查询，强制追加全局阈值上限（如 LIMIT 500），彻底杜绝大模型幻觉拖死底层业务数据库。
-* **细粒度权限树 (Dynamic RBAC)**：支持通过前端控制台动态分发底层系统权限（将“连接数据库”与“同步资产”彻底解绑），实现基于角色的 UI 动态渲染。
-* **多数据源隔离**：不同用户的聊天记录、收藏的看板完全隔离；并且同一用户在切换不同底层数据库时，其工作区数据也会瞬间随之切换，互不干扰。
+* **八大核心权限矩阵 (Dynamic RBAC)**：细粒度管控 `config_llm` (配置大模型)、`manage_db` (管理数据库)、`view_sql` (查看源码)、`manage_dashboard` (看板管理) 等 8 项核心操作，实现 Admin、Workspace Admin 与普通用户的三级隔离。
+* **全局查询熔断 (Global SQL Interceptor)**：底层物理级安全防线。智能拦截无限制的跨表大查询，强制追加全局阈值上限（如 LIMIT 500），并配备 Python 级线程超时硬熔断，彻底杜绝把业务库拖宕机。
+* **多数据源隔离沙箱**：不同用户的聊天记录、看板布局完全隔离；同一用户切换不同底层数据库时，其工作区缓存也会瞬间跟随切换，绝不串号。
 
 ---
 
 ## 二、 核心技术栈 (Tech Stack)
 
 ### 1. 前端技术栈 (Frontend)
-
 * **核心框架**: React 18 (基于 Functional Components 与 React Hooks)
-* **UI 组件库**: Ant Design (利用 `Table`, `Modal`, `Tabs`, `Form`, `GridLayout`, `Popover` 等)
+* **UI 组件库**: Ant Design (利用受控组件、唯一 Key 消息防抖等高级特性)
 * **图表引擎**: ECharts (`echarts-for-react` 封装)
-* **可拖拽网格布局**: `react-grid-layout` & `react-resizable`
-* **网页截图与 PDF 导出引擎**: `html2canvas` + `jspdf`
-* **HTTP 客户端**: `axios`
-* **状态与存储管理**: React State (`useState`, `useEffect`) + `localStorage` (本地持久化隔离)
+* **可拖拽大屏引擎**: `react-grid-layout` & `react-resizable`
+* **高清全景导出引擎**: `html2canvas` + `jspdf`
+* **状态管理**: 响应式 React State + 本地 `localStorage` 多重隔离沙箱
 
 ### 2. 后端技术栈 (Backend)
-
 * **核心框架**: FastAPI (Python 异步 Web 框架)
-* **请求验证**: Pydantic (`BaseModel`)
-* **AI 数据分析框架**: Vanna (处理 Text-to-SQL 管道、数据库连接、RAG 检索)
-* **大语言模型对接**: 兼容 OpenAI API 规范的 LLM 接口 (默认支持动态热切换)
-* **数据处理**: Pandas (DataFrame 过滤、清洗与转换)
+* **大语言模型引擎**: 兼容 OpenAI API 规范的通用接入层 (支持 DeepSeek, Qwen, Kimi 等动态热切换)
+* **AI 数据分析核心**: Vanna.AI (深度定制：重写 Prompt 中枢、强化 RAG 上下文组装)
+* **并发与熔断**: Python `concurrent.futures.ThreadPoolExecutor`
+* **数据处理**: Pandas (DataFrame 过滤、清洗与 NaN 序列化修复)
 
 ### 3. 数据层与底层存储 (Data & Storage)
-
-* **关系型数据库驱动**: MySQL (`PyMySQL` 等), PostgreSQL (`psycopg2` 等), SQLite (`sqlite3`)
-* **向量数据库 (Vector DB)**: ChromaDB (Vanna 底层依赖，采用物理隔离目录 `data/` 存储元数据与向量文件)
-* **静态缓存**: 本地 JSON 文件缓存 (用于离线预生成数据的 O(1) 随机召回)
+* **关系型数据库驱动**: MySQL, PostgreSQL, SQLite
+* **向量数据库 (Vector DB)**: ChromaDB (纯本地化部署，数据零外泄)
+* **持久化模拟器**: 内存级配置字典 (未来可无缝迁移至 Redis/MySQL) + 本地 JSON 高速缓存。
 
 ---
 
 ## 三、 核心技术实现方案 (Implementation Details)
 
-### 1. RAG 架构下的 Token 探针与高水位线算法
-* **剥离 RAG 盲盒机制**：摒弃传统的字符乘法预估模型，采用“基础文本 Token + RAG 知识库盲盒补偿值”的加法模型。
-* **自适应高水位线校准**：由于 Vanna 后端检索召回的表结构存在“阅后即焚”特性，前端通过抓取拦截大模型响应中的 `real_usage` 并减去纯文本长度，反向测算出每次隐藏的 RAG 长度。利用 `Math.max(prevOffset, hiddenRagTokens)` 记录当前会话的最大附加载量，确保仪表盘进度稳步攀升，消除 RAG 架构下的视觉恐慌。
+### 1. 动态图表渲染与“双写记忆体引擎” (Dual-Write Cache)
+* **ECharts 幽灵状态清除**: 结合 `notMerge={true}` 并绑定动态 `key={widget.chartType}`，强制 React Virtual DOM 在切换图表类型时全量重绘，杜绝跨 Series 的坐标轴残留。
+* **双写记忆体 (Zoom State Preserver)**：为解决“图表从对话孤立到看板后，拖拽状态重置”的问题，系统在监听 ECharts `datazoom` 事件时，同步将坐标写入“聊天级缓存”和“快照级备份缓存”。即使源对话被物理删除，图表也能无缝切换至备份频道，永远保持用户的最后一次缩放坐标。
 
-### 2. 防 OOM 物理拦截器 (SQL Safety Interceptor)
-* **轻量级安全网**：在执行大模型生成的 SQL 之前进行二次安检。利用正则表达式精准识别纯聚合查询（如 COUNT/SUM），并探测是否存在 LIMIT 子句。
-* **物理篡改与所见即所得**：对高危查询实施物理级别的强制篡改与截断（强制追加 LIMIT 配置值），并将拦截后的安全 SQL 同步回显至前端代码编辑器。既保证了小白用户的底层数据库安全，又为高级极客保留了手动解除限制的自由度。
+### 2. 全景视角 PDF 导出算法 (God-View Export)
+* **打破视口截断与 Transform 逃逸**：彻底抛弃传统的 `scrollHeight` 与 A4 比例固定算法。在点击导出的瞬间：
+  1. 强行清除容器的 `minHeight` 与外部滚动偏移，执行 `window.scrollTo(0, 0)` 将浏览器视口死死锁定在原点。
+  2. 启用**像素雷达扫描** (`getBoundingClientRect`)，遍历所有被 `transform` 绝对定位的图表卡片，精准算出极其极限的最右 (`maxRight`) 和最下 (`maxBottom`) 物理边界。
+  3. 按照物理边界撑开绝对无裁切的 DOM，并调用 `html2canvas` 强制执行 `scale: 2` 的超高清采样。
+  4. 根据算出宽高比智能适配长卷模式（横向 `l` 或纵向 `p`），生成的 PDF 数据大屏严丝合缝，彻底消除幽灵高度和截断盲区。
 
-### 3. 数据驱动视图的 RBAC 渲染引擎
-* **防御“幽灵回滚”与 TDZ 陷阱**：通过精心编排的 React Hooks 声明顺序，确保权限字典 `rbacData` 优先初始化，避免触发 JavaScript 暂时性死区 (Temporal Dead Zone) 导致白屏。
-* **动态状态机**：构建基于 `Array.isArray` 与可选链 `?.` 的终极防御状态机，动态计算 `canManageDB`, `canManageAsset` 等功能开关。这套机制直接驱动了顶层导航、侧边栏和下拉菜单的自动挂载与卸载，实现真正意义上的“千人千面”。
+### 3. 跨轮次规则提炼与结构化抽取引擎 (Structured RAG Extraction)
+* **根治“信息密度偏见”与“合并惯性”**：传统的 RAG 抽取容易丢失多轮对话中的指代信息，或将不同的概念揉成一段话。
+* 系统利用 `[{role}]` 角色标识强化历史对话边界，并通过 Prompt 强制大模型进行跨轮次推理，最后利用正则表达式 `re.search(r'\[.*\]')` 捕获大模型输出的严谨 **JSON 数组**。
+* 后端通过遍历数组，将“高销月”和“低销月”等规则**拆分为独立的 Document 循环写入 ChromaDB**，大幅度提高未来 SQL 检索阶段的向量命中精度。
 
-### 4. 前端状态流转与联动引擎
-* **闭包陷阱 (Stale Closure) 规避**: 在 React 异步状态更新（如 `setCurrentDb`）后需要立刻读取状态时，采用显式参数传递（`overrideDb` 模式）而非依赖外部 State，打破闭包限制。
-* **多源数据隔离沙箱**: 利用 `localStorage` 键名拼接策略 (`chatSessions_${username}_${dbName}`)，在纯前端实现了基于用户身份和当前连接数据库的物理级数据隔离，切换数据库时触发 `useEffect` 重新挂载对应沙箱数据。
-* **大盘图表状态机 (同步引擎)**:
-  * 基于 `useEffect` 深度监听 `[sessions]` 数组变化。
-  * 采用 **Snapshot Diffing (快照比对)** 算法：遍历看板 `dashboards` 中的组件，利用 `source.msgId` 溯源匹配。
-  * 通过 `isSynced` 布尔值控制数据流：为 `true` 时，接收上游 `sessions` 的 `chartType`, `sql`, `data` 覆写更新；为 `false` 时，执行 `return item` 阻断更新，实现“时间冻结”快照。
-  * **级联删除**: 当检测到看板图表的源 `sessionId` 在会话树中已不存在时，触发同步引擎自动清理游离图表实例。
+### 4. 多模态认知防线：物理探针与伪 SQL 劫持
+* **数值物理探针 (Numeric Physical Probe)**：大模型看到 JSON 就有画图的冲动。系统在 Python 引擎侧前置拦截，遍历第一行数据判断是否存在 `int/float` 类型的字段 (`has_numeric`)。如果查出的全是邮箱或姓名，将强制向 LLM 下发【一票否决】指令，死死将渲染模式锁定为 `table`。
+* **伪 SQL 劫持反脑补 (Pseudo-SQL Hijack)**：当用户提问包含未定义的业务词汇时，大模型往往会滥用预训练知识“瞎编”口径。系统在 Vanna 的 Prompt 中植入最高行为指令：遇到未知词汇，必须停止生成有效查询，并输出形如 `SELECT 'CLARIFY: 什么是XXX'` 的**合法伪 SQL**。后端捕获该特征后，瞬间转换为友好的 UI 反问，彻底堵死大模型幻觉。
 
-### 5. 动态图表渲染与 DOM 控制
-* **ECharts 幽灵状态清除**: 结合 `notMerge={true}` 属性，并在 React 组件层面强行绑定动态 `key={widget.chartType}`，强制 React Virtual DOM 在切换图表类型（如柱状图切饼图）时销毁旧 Canvas 实例并全量重绘，解决跨系列(Series)坐标轴与图形残留问题。
-* **高精度 PDF 导出计算**:
-  * 利用 `useRef` 获取目标容器的真实 DOM。
-  * 调用 `html2canvas` 并设置 `scale: 2` 提升像素采样率以防模糊。
-  * 将 Canvas 转为 Base64，结合目标 `jsPDF` 的 A4 尺寸 (`pdfWidth`, `pdfHeight`) 与原图的 Aspect Ratio (宽高比) 进行缩放裁剪计算，最后通过 `pdf.addImage` 写入流。
+### 5. 防 OOM 物理拦截与线程级熔断 (SQL Safety Interceptor)
+* **SQL 语法级拦截**：利用正则表达式精准识别纯聚合查询（如 COUNT/SUM，直接放行），对常规的 SELECT 实施物理级别的强制篡改与截断（自动追加 `LIMIT 500` 配置值）。
+* **线程池硬熔断**：将数据库 `run_sql` 放入 `ThreadPoolExecutor` 隔离运行。结合用户设置的 Timeout 阈值，一旦查询超时立刻引发 `TimeoutError` 并强制关闭线程池（拔网线），并将优化建议（如增加时间范围条件）反馈给用户，彻底保护底层数据库免受“大表全表扫描”的毁灭性打击。
 
-### 6. Text-to-SQL 数据库解析引擎
-* **企业级 DDL 智能抽取**:
-  * 摒弃暴力的全量 `SHOW TABLES`，采用查询 `information_schema.tables` 与 `information_schema.columns` 进行精准抽取。
-  * 针对不同数据库驱动大小写与列名解析差异，弃用 `row['COLUMN_NAME']`，改用 Pandas DataFrame 的物理位置索引 `row.iloc[n]` 提取元数据。
-* **数据库上下文脱钩**: 防止 ORM/连接池上下文污染 `DATABASE()` 函数，在后端全局变量中提取实际 `db_name` 强行注入 SQL 抽取语句中，确保元数据查询的确定性。
-
-### 7. RAG 知识库与离线缓存架构
-* **NaN 序列化黑洞处理**: Pandas DataFrame 缺失值默认为 `NaN`，在 FastAPI 返回 JSON 前，强制执行 `df.fillna("")` 数据清洗，防止 JSON 序列化崩溃截断。
-* **大模型预生成池化策略**: 在触发库结构同步时，利用 LLM 离线推理高优分析问题，写入本地 `suggestions_cache_{db_name}.json`。
-* **O(1) 随机召回**: 前端请求提示建议时，不再穿透调用 LLM，而是利用 Python `random.sample` 进行内存洗牌，实现“零等待”加载体验。
+### 6. RAG 架构下的 Token 探针与高水位线算法
+* **剥离 RAG 盲盒机制**：摒弃传统的字符乘法预估模型。通过抓取大模型响应报文中的 `real_usage.prompt_tokens` 真实消耗，反向测算出每次隐藏的向量知识库（RAG）附加长度。
+* **自适应高水位线校准**：利用 `Math.max(prevOffset, hiddenRagTokens)` 算法记录当前会话的最大附加载量，确保仪表盘的 Token 百分比进度稳步攀升，消除 RAG 黑盒带来的视觉恐慌。
 
 ## 四、待持久化数据池 (Pending Persistence)
-目前系统状态主要依赖本地存储与内存字典运行，未来向生产环境部署时，需将以下核心数据整体迁移至关系型数据库（如 MySQL/PostgreSQL）：
-- 系统用户库及密码哈希映射
-- 全局动态设置 (Temperature, Context Length, Global LIMIT)
-- RBAC 角色权限树矩阵表
-- 底层 AI 大模型基座凭证 (API Keys & Base URLs)
-- 用户历史对话记录及看板布局 JSON 树
+目前系统状态主要依赖本地存储 (localStorage) 与后端内存字典 (Memory Dict) 运行以保证极速的开发测试体验。未来向生产环境部署时，需将以下核心数据迁移至关系型数据库（如 PostgreSQL/MySQL）：
+- 系统用户账号表及权限树映射 (Role-Based Policies)
+- 全局动态设置 (Temperature, Context Length, Timeout)
+- 底层 AI 大模型基座凭证 (API Keys, Base URLs 及 Default 路由)
+- 用户历史对话 JSON 树及仪表盘布局 (Dashboard Layouts) 状态表
 
 ---
 
-*(本文档记录截至当前的项目开发进度，随着迭代可继续扩充测试和部署方案)*
-
----
+*(本文档记录截至当前架构重构版本。随着后续迭代，可继续扩充分布式部署与生产级网关方案)*
