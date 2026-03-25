@@ -32,9 +32,27 @@ SYSTEM_SETTINGS_TABLE = {
     "max_limit": 500,
     "timeout": 30,
     "rbac_policies": {
-        "admin": ["manage_db", "manage_asset", "train_kb", "config_llm", "ai_analysis"],
-        "workspace_admin": ["manage_db", "manage_asset", "train_kb", "ai_analysis"],
-        "user": ["ai_analysis"]
+        "admin": [
+            'manage_db',    # 数据库连接管理 (挂载/切换数据库)
+            'manage_asset', # 数据资产管理 (同步表结构、生成推荐问题)
+            'train_kb',     # 知识库与规则管理 (存入经验、提炼业务规则)
+            'config_llm',   # 配置和管理大模型、系统级参数
+            'switch_llm',   # 切换当前使用的大模型
+            'ai_analysis',  # AI 数据探索 (使用对话框进行自然语言查询)
+            'view_sql',     # 查看 SQL 源码
+            'edit_sql',     # 编辑并执行 SQL
+        ],
+        "workspace_admin": [
+            "manage_db", 
+            "manage_asset", 
+            "train_kb", 
+            "ai_analysis",
+            "switch_llm",
+            "view_sql"
+        ],
+        "user": [
+            "ai_analysis"
+        ]
     },
     "saved_llms": [], 
     "default_llm_id": ""
