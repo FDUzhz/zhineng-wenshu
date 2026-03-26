@@ -45,7 +45,7 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
              // 1. 写入主缓存（可能是聊天级，也可能是快照级）
              window.__CHART_ZOOM_CACHE__[cacheKey] = { start, end };
              
-             // 2. 💡 极核修复 1：永远保持对快照的“影子双写”！
+             // 2. 保持对快照的“影子双写”
              // 这样即使源对话被突然删除，退回到快照状态，坐标也绝对不会重置！
              if (backupCacheKey && backupCacheKey !== cacheKey) {
                window.__CHART_ZOOM_CACHE__[backupCacheKey] = { start, end };
@@ -382,7 +382,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
       return <Table dataSource={widget.data} columns={columns} size="small" pagination={false} rowKey={(_, i) => i} scroll={{ y: 220 }} />;
     }
 
-    // 💡 如果源存在且未断开、未被删(isOrphaned)，绑定聊天频道；否则绑定自己的快照频道
+    // 如果源存在且未断开、未被删(isOrphaned)，绑定聊天频道；否则绑定自己的快照频道
     const backupCacheKey = `widget_${widget.id}`;
     const currentCacheKey = widget.isSynced && !widget.isOrphaned && widget.source ? `msg_${widget.source.msgId}` : backupCacheKey;
 
@@ -443,7 +443,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         return {
           tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
           legend: { data: yAxisKeys, top: 0, type: 'scroll' },
-          // 💡 极核修复 3：边缘全面内收 8%，防止滚动条和 Y 轴标签被切断
+          // 边缘全面内收 8%，防止滚动条和 Y 轴标签被切断
           grid: { left: '8%', right: showDataZoom ? 55 : 20, bottom: '8%', top: 40, containLabel: true },
           xAxis: { type: 'value' },
           yAxis: { 

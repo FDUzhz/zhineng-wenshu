@@ -32,7 +32,7 @@ export default function ResultPanel({
   const enlargedChartRef = useRef(null);
   const [isEnlarged, setIsEnlarged] = useState(false);
 
-  // 极核引擎：生成当前组件实例的唯一 ID，防止事件总线引起无限死循环
+  // 生成当前组件实例的唯一 ID，防止事件总线引起无限死循环
   const instanceId = useRef(Math.random().toString(36).substring(2, 9)).current;
 
   useEffect(() => {

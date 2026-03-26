@@ -553,7 +553,7 @@ export default function MainWorkspace({
       <div className="message-list" style={{ flex: 1, overflowY: 'auto', padding: '20px', backgroundColor: '#fff', borderRadius: '12px', boxShadow: '0 2px 12px rgba(0,0,0,0.04)', marginBottom: '20px' }}>
         {messages.length === 0 ? (
           /* ==========================================
-           * 💡 美化升级：全新居中的空状态 (Empty State) 欢迎页
+           * 美化升级：居中的空状态 (Empty State) 欢迎页
            * ========================================== */
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: '85%', padding: '40px 20px' }}>
 
