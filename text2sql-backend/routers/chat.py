@@ -67,19 +67,43 @@ def ask_database(request: AskRequest):
                 context_lines.append(f"AI上一次生成的SQL: {m.get('sql')}")
 
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
-        clarify_instruction = """
-        【致命红线指令：反脑补与伪SQL劫持】
-        请仔细检查用户的提问中是否包含特定的“业务口径”、“黑话”或“指标定义”（例如：活跃、高消费、流失等）。
-        1. 检查上述上下文和业务规则中，是否已经提供了该词汇的明确计算逻辑。
-        2. 如果【没有】提供，你【绝对禁止】使用通用常识去猜测它的含义并生成真实的查询 SQL！
-        3. 实体隔离原则：如果你在业务规则中查到了“【实体A】的口径是XXX”，但用户当前查询的主体是“【实体B】”（例如查到了流派的高销量规则，但用户在查专辑的高销量），【绝对禁止】将 A 的规则套用在 B 身上！你必须认为 B 的规则不存在。
-        4. 由于系统格式限制，当你遇到未定义的术语时，请你强制输出以下这段合法的伪 SQL 语句作为警报（不要输出其他任何内容）：
-           SELECT 'CLARIFY: 请问您对【该未知术语】的准确定义是什么？'
-        """
-
-        final_query = f"{context_str}\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
+        original_get_docs = app_state.vn.get_related_documentation
         
-        raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
+        def filtered_get_docs(*args, **kwargs):
+            raw_docs = original_get_docs(*args, **kwargs)
+            valid_docs = []
+            for d in raw_docs:
+                if d.startswith(f"[USER:{request.username}]"):
+                    valid_docs.append(d) # 允许当前用户的个人规则
+                elif d.startswith("[GLOBAL]"):
+                    valid_docs.append(d) # 允许全局规则
+                elif not d.startswith("[USER:"):
+                    valid_docs.append(d) # 兼容以前没有打标签的旧数据（默认视为全局）
+                # 其他以 [USER:xxx] 开头但不是当前用户的，物理丢弃！
+            return valid_docs
+            
+        try:
+            # 挂载拦截器
+            app_state.vn.get_related_documentation = filtered_get_docs
+        
+            clarify_instruction = f"""
+            【致命红线指令：反脑补与伪SQL劫持】
+            请仔细检查用户的提问中是否包含特定的“业务口径”、“黑话”或“指标定义”（例如：活跃、高消费、流失等）。
+            1. 检查上述上下文和业务规则中，是否已经提供了该词汇的明确计算逻辑。
+            2. 如果【没有】提供，你【绝对禁止】使用通用常识去猜测它的含义并生成真实的查询 SQL！
+            3. 实体隔离原则：如果你在业务规则中查到了“【实体A】的口径是XXX”，但用户当前查询的主体是“【实体B】”，【绝对禁止】将 A 的规则套用在 B 身上！
+            4. 【多租户规则优先级】：如果检索到的业务规则中，带有 [USER:{request.username}] 的个人规则与 [GLOBAL] 全局规则对同一个术语定义发生冲突，你【必须】无视全局规则，绝对以个人专属规则为准！
+            5. 由于系统格式限制，当你遇到未定义的术语时，请你强制输出以下这段合法的伪 SQL 语句作为警报：
+               SELECT 'CLARIFY: 请问您对【该未知术语】的准确定义是什么？'
+            """
+
+            final_query = f"{context_str}\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
+            
+            raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
+        
+        finally:
+            app_state.vn.get_related_documentation = original_get_docs
+        
         if "CLARIFY:" in raw_sql:
             # 提取单引号里的提示语（如：请问您对高消费用户的定义是什么？）
             match = re.search(r"CLARIFY:\s*(.*?)('|\"|$)", raw_sql)
@@ -165,11 +189,19 @@ def ask_database(request: AskRequest):
                     if isinstance(v, str) and v.replace('.', '', 1).isdigit():
                         has_numeric = True
                         break
-            # 强制告知总数 + 赋予图表判断权
-            # 强制告知大模型“物理侦测”的结果，一票否决它的幻觉
+            
+            current_limit = app_state.settings.get("max_limit", 500)
+            is_truncated = len(json_data) >= current_limit
+            
+            # 动态组装数据量文案，如果是截断的，直接在 Prompt 里对大模型拉响红色警报
+            count_info = f"共 {len(json_data)} 条"
+            if is_truncated:
+                count_info += f"（⚠️警报：由于全局安全阈值，底层数据已被强制截断为 {current_limit} 条。这并非真实的数据库全量！）"
+
+            # 强制告知大模型“物理侦测”和“截断判定”的结果
             llm_prompt = f"""
             用户问题：{request.query} 
-            SQL执行结果：共 {len(json_data)} 条。
+            SQL执行结果：{count_info}
             数据包含的列名：{sample_keys}
             【系统物理判定：该数据是否包含数值型指标？】：{'是' if has_numeric else '否'}
             前3条数据样本：{json_data[:3]}
@@ -177,7 +209,7 @@ def ask_database(request: AskRequest):
             请严格按JSON格式输出以下字段：
             {{
                 "title": "概括性标题(限10字内)", 
-                "message": "一句话回答用户(必须准确包含数据总量 {len(json_data)} 条，绝不能捏造数量)", 
+                "message": "一句话回答用户。如果系统提示了数据被截断，你【必须】在回复中明确说明'受单次查询最大返回行数限制，仅为您展示前 {current_limit} 条记录'，绝不能误导用户这是真实全量！", 
                 "chart": "建议的渲染模式",
                 "suggestions": ["追问1", "追问2"]
             }}
@@ -463,7 +495,7 @@ def extract_business_rule(req: ExtractRuleRequest):
         )
 
         result_text = response.choices[0].message.content.strip()
-# 使用正则安全提取 JSON 数组，防止大模型在前后加废话
+        # 使用正则安全提取 JSON 数组，防止大模型在前后加废话
         json_match = re.search(r'\[.*\]', result_text, re.DOTALL)
         if not json_match:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或 AI 输出格式异常。")
@@ -479,7 +511,9 @@ def extract_business_rule(req: ExtractRuleRequest):
         for rule in rules_list:
             rule_name = rule.get("rule_name", "业务规则")
             rule_content = rule.get("rule_content", "")
-            rule_text = f"{rule_name}: {rule_content}"
+            
+            prefix = f"[USER:{req.username}]" if req.scope == "personal" else "[GLOBAL]"
+            rule_text = f"{prefix} {rule_name}: {rule_content}"
 
             app_state.vn.train(documentation=rule_text)
             added_rules.append(rule_text)

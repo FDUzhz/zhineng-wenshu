@@ -81,7 +81,10 @@ export default function App() {
 
   const canManageDB = checkPermission('manage_db');
   const canManageAsset = checkPermission('manage_asset');
-  const canTrainKB = checkPermission('train_kb');
+  const canTrainPersonalKB = checkPermission('train_kb_personal');
+  const canTrainGlobalKB = checkPermission('train_kb_global');
+  const canTrainSqlKB = checkPermission('train_kb_sql');
+  const canTrainKB = canTrainPersonalKB || canTrainGlobalKB || canTrainSqlKB;
   const canConfigLLM = checkPermission('config_llm');
   const canSwitchLlm = checkPermission('switch_llm');
 
@@ -115,7 +118,14 @@ export default function App() {
   const [kbData, setKbData] = useState([]);
   const [searchSqlResults, setSearchSqlResults] = useState(null);
   const [ruleText, setRuleText] = useState('');
+  const [ruleScope, setRuleScope] = useState('personal');
   const [systemUsers, setSystemUsers] = useState([]);
+
+  useEffect(() => {
+    if (!canTrainPersonalKB && canTrainGlobalKB) setRuleScope('global');
+    if (canTrainPersonalKB) setRuleScope('personal');
+  }, [canTrainPersonalKB, canTrainGlobalKB]);
+
   const [userSearchText, setUserSearchText] = useState('');
   const [editingItem, setEditingItem] = useState(null);
 
@@ -555,7 +565,11 @@ export default function App() {
     if (!ruleText.trim()) return message.warning("请输入业务规则");
     setIsTrainingRule(true);
     try {
-      await axios.post(`${API_BASE}/api/train_doc`, { content: ruleText });
+      await axios.post(`${API_BASE}/api/train_doc`, { 
+        content: ruleText,
+        username: currentUser.username,
+        scope: ruleScope
+      });
       message.success("录入成功");
       setRuleText(''); 
       fetchKBData();
@@ -587,7 +601,10 @@ export default function App() {
 
   const handleOpenEditKB = (record, type) => {
     setEditingItem({ ...record, type });
-    if (type === 'doc') editKBForm.setFieldsValue({ content: record.content });
+    if (type === 'doc') {
+      const cleanText = (record.content || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '');
+      editKBForm.setFieldsValue({ content: record.content });
+    }
     else editKBForm.setFieldsValue({ question: record.question, sql: record.content });
     setIsEditKBModalVisible(true);
   };
@@ -598,7 +615,12 @@ export default function App() {
       setIsEditingKB(true);
       await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
       if (editingItem.type === 'doc') {
-        await axios.post(`${API_BASE}/api/train_doc`, { content: values.content });
+        const isGlobal = (editingItem.content || '').startsWith('[GLOBAL]');
+        await axios.post(`${API_BASE}/api/train_doc`, { 
+          content: values.content,
+          username: currentUser.username,
+          scope: isGlobal ? 'global' : 'personal'
+        });
       } else {
         await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
       }
@@ -702,7 +724,15 @@ export default function App() {
   const docKnowledge = kbData.filter(item => {
     const contentStr = (item.content || '').trim().toUpperCase();
     if (contentStr.startsWith('CREATE ')) return false;
-    return item.training_data_type === 'documentation' || (!item.question && item.content);
+    const isDoc = item.training_data_type === 'documentation' || (!item.question && item.content);
+    if (!isDoc) return false;
+    
+    // 物理隔离：只展示全局的，和自己专属的，隐藏别人的规则
+    const currentUserName = currentUser?.username.toUpperCase();
+    if (contentStr.startsWith('[GLOBAL]')) return true;
+    if (contentStr.startsWith(`[USER:${currentUserName}]`)) return true;
+    if (!contentStr.startsWith('[USER:')) return true; // 兼容旧系统的未标记数据
+    return false;
   });
 
   const menuItemStyle = { padding: '12px 20px', fontSize: '15px' };
@@ -817,6 +847,7 @@ export default function App() {
               canViewSql={checkPermission('view_sql')}
               canEditSql={checkPermission('edit_sql')}
               myLlmId={effectiveLlmId}
+              currentUser={currentUser}
             />
           ) : (
             <Dashboard
@@ -888,64 +919,124 @@ export default function App() {
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典</div>} 
         open={isKBModalVisible} onCancel={() => setIsKBModalVisible(false)} footer={null} width={900} bodyStyle={{ padding: 0 }}
       >
-        <Tabs defaultActiveKey="docs" tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
-          <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
-            <div style={{ padding: '24px' }}>
-              <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
-                <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
-                <Input.TextArea 
-                  value={ruleText} onChange={e => setRuleText(e.target.value)}
-                  placeholder="例如：“高价值客户的定义是消费大于5000的user”"
-                  autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
-                />
-                <div style={{ textAlign: 'right' }}>
-                  <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
-                    让 AI 学习该规则
-                  </Button>
+        {/* 动态设置默认选中的 Tab */}
+        <Tabs defaultActiveKey={(canTrainPersonalKB || canTrainGlobalKB) ? "docs" : "sqls"} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
+          
+          {/* 只有具备个人或全局业务规则权限，才渲染【业务规则与术语】Tab */}
+          {(canTrainPersonalKB || canTrainGlobalKB) && (
+            <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
+              <div style={{ padding: '24px' }}>
+                
+                {/* 只有拥有任一权限的人，才能看到上面的录入框 */}
+                <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
+                  <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
+                  <div style={{ marginBottom: 12 }}>
+                     <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
+                       {/* 动态渲染单选框选项 */}
+                       {canTrainPersonalKB && <Radio value="personal">个人专属 (仅对您自己生效)</Radio>}
+                       {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
+                     </Radio.Group>
+                  </div>
+                  
+                  <Input.TextArea 
+                    value={ruleText} onChange={e => setRuleText(e.target.value)}
+                    placeholder="例如：“高价值客户的定义是消费大于5000的user”"
+                    autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
+                  />
+                  <div style={{ textAlign: 'right' }}>
+                    <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
+                      让 AI 学习该规则
+                    </Button>
+                  </div>
                 </div>
+
+                <Table 
+                  dataSource={docKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
+                  columns={[
+                    { title: '生效范围', 
+                      width: '12%', 
+                      filters: [
+                        { text: '个人专属', value: 'personal' },
+                        { text: '全局共享', value: 'global' },
+                        { text: '未标记 (旧数据)', value: 'unmarked' }
+                      ],
+                      // 拦截过滤逻辑
+                      onFilter: (value, record) => {
+                        const content = record.content || '';
+                        if (value === 'global') return content.startsWith('[GLOBAL]');
+                        if (value === 'personal') return content.startsWith('[USER:');
+                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:');
+                        return false;
+                      },
+                      render: (_, r) => {
+                        if ((r.content || '').startsWith('[GLOBAL]')) return <Tag color="blue">全局共享</Tag>;
+                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人专属</Tag>;
+                        return <Tag color="default">未标记</Tag>;
+                    }},
+                    { title: '规则内容', dataIndex: 'content', width: '70%', render: text => {
+                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '');
+                        return <ExpandableContent text={cleanText} />;
+                    }},
+                    { title: '操作', width: '15%', render: (_, r) => {
+                        // 如果是全局规则，检查全局权限；如果是个人规则，检查个人权限
+                        const isGlobal = (r.content || '').startsWith('[GLOBAL]');
+                        const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
+                        
+                        if (!canEditThis) return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;
+                        
+                        return (
+                          <Space>
+                            <Button type="text" style={{ color: '#1677ff' }} icon={<EditOutlined />} size="small" onClick={() => handleOpenEditKB(r, 'doc')}>编辑</Button>
+                            <Popconfirm title="确认删除此规则？" onConfirm={() => handleDeleteKBItem(r.id)}><Button danger type="text" icon={<DeleteOutlined />} size="small">删除</Button></Popconfirm>
+                          </Space>
+                        );
+                    }}
+                  ]} 
+                />
               </div>
-              <Table 
-                dataSource={docKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 2, showSizeChanger: false }} size="small"
-                columns={[
-                  { title: '规则内容', dataIndex: 'content', width: '85%', render: text => <ExpandableContent text={text} /> },
-                  { title: '操作', width: '25%', render: (_, r) => (
-                    <Space>
-                      <Button type="text" style={{ color: '#1677ff' }} icon={<EditOutlined />} size="small" onClick={() => handleOpenEditKB(r, 'doc')}>编辑</Button>
-                      <Popconfirm title="确认删除此规则？" onConfirm={() => handleDeleteKBItem(r.id)}><Button danger type="text" icon={<DeleteOutlined />} size="small">删除</Button></Popconfirm>
-                    </Space>
-                  )}
-                ]} 
-              />
-            </div>
-          </Tabs.TabPane>
-          <Tabs.TabPane tab={<span>标准 SQL 经验库</span>} key="sqls">
-            <div style={{ padding: '24px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
-                <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对提高准确率。</span>
-                <Space>
-                  <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
-                  <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
-                </Space>
+            </Tabs.TabPane>
+          )}
+
+          {/* 只有具备标准 SQL 权限，才渲染【标准 SQL 经验库】Tab */}
+          {canTrainSqlKB && (
+            <Tabs.TabPane tab={<span>标准 SQL 经验库</span>} key="sqls">
+              <div style={{ padding: '24px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
+                  <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对提高准确率。</span>
+                  <Space>
+                    <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
+                    {/* 检查 canTrainSqlKB 权限 */}
+                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
+                  </Space>
+                </div>
+                <Table 
+                  dataSource={searchSqlResults !== null ? searchSqlResults : sqlKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
+                  columns={[
+                    { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> }, 
+                    { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
+                    { title: '操作', width: '20%', render: (_, r) => {
+                      if (searchSqlResults !== null) {
+                        return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
+                      }
+                      
+                      {/* 拦截越权操作，为了保险起见，保留判定： */}
+                      if (!canTrainSqlKB) {
+                        return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;
+                      }
+                      
+                      return (
+                        <Space>
+                          <Button type="text" style={{ color: '#1677ff' }} icon={<EditOutlined />} size="small" onClick={() => handleOpenEditKB(r, 'sql')}>编辑</Button>
+                          <Popconfirm title="确认移除？" onConfirm={() => handleDeleteKBItem(r.id)}><Button danger type="text" icon={<DeleteOutlined />} size="small">移除</Button></Popconfirm>
+                        </Space>
+                      );
+                    }}
+                  ]}
+                />
               </div>
-              <Table 
-                dataSource={searchSqlResults !== null ? searchSqlResults : sqlKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
-                columns={[
-                  { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> }, 
-                  { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
-                  { title: '操作', width: '20%', render: (_, r) => (
-                    searchSqlResults !== null ? (
-                      <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>
-                    ) : (
-                      <Space>
-                        <Button type="text" style={{ color: '#1677ff' }} icon={<EditOutlined />} size="small" onClick={() => handleOpenEditKB(r, 'sql')}>编辑</Button>
-                        <Popconfirm title="确认移除？" onConfirm={() => handleDeleteKBItem(r.id)}><Button danger type="text" icon={<DeleteOutlined />} size="small">移除</Button></Popconfirm>
-                      </Space>
-                    )
-                  )}
-                ]}
-              />
-            </div>
-          </Tabs.TabPane>
+            </Tabs.TabPane>
+          )}
+
         </Tabs>
       </Modal>
       
@@ -1154,7 +1245,9 @@ export default function App() {
                   dataSource={[
                     { key: 'manage_db', action: '切换/挂载业务数据库' },
                     { key: 'manage_asset', action: '数据资产管家 (同步表结构)' },
-                    { key: 'train_kb', action: '训练业务规则与知识库' },
+                    { key: 'train_kb_personal', action: '录入/修改个人专属业务规则' },
+                    { key: 'train_kb_global', action: '录入/修改全局共享业务规则' },
+                    { key: 'train_kb_sql', action: '录入/修改标准 SQL 经验库' },
                     { key: 'config_llm', action: '修改底层大模型节点' },
                     { key: 'switch_llm', action: '允许切换当前工作的大模型' },
                     { key: 'ai_analysis', action: '调用 AI 深度分析' },
@@ -1163,9 +1256,9 @@ export default function App() {
                   ]}
                   columns={[
                     { title: '系统操作', dataIndex: 'action', width: '40%' },
-                    { title: '管理员', dataIndex: 'admin', render: (_, r) => <Checkbox checked={true} disabled /> },
-                    { title: '空间管理', dataIndex: 'workspace', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.workspace_admin) && rbacData.workspace_admin.includes(r.key)} onChange={(e) => handleRbacChange('workspace_admin', r.key, e.target.checked)} />},
-                    { title: '业务员', dataIndex: 'user', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.user) && rbacData.user.includes(r.key)} onChange={(e) => handleRbacChange('user', r.key, e.target.checked)} />}
+                    { title: '系统管理员', dataIndex: 'admin', render: (_, r) => <Checkbox checked={true} disabled /> },
+                    { title: '空间管理员', dataIndex: 'workspace', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.workspace_admin) && rbacData.workspace_admin.includes(r.key)} onChange={(e) => handleRbacChange('workspace_admin', r.key, e.target.checked)} />},
+                    { title: '普通业务员', dataIndex: 'user', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.user) && rbacData.user.includes(r.key)} onChange={(e) => handleRbacChange('user', r.key, e.target.checked)} />}
                   ]}
                 />
               </div>

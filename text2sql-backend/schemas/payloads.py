@@ -22,6 +22,7 @@ class AskRequest(BaseModel):
     db_id: str = None
     history: list = []
     llm_id: str = None
+    username: str = "default_user"
 
 class RunSQLRequest(BaseModel):
     sql: str
@@ -37,6 +38,8 @@ class TrainTablesRequest(BaseModel):
 
 class DocRequest(BaseModel):
     content: str
+    username: str = "default_user" 
+    scope: str = "global"
 
 class LoginRequest(BaseModel):
     username: str
@@ -67,6 +70,8 @@ class SystemSettingsRequest(BaseModel):
 class ExtractRuleRequest(BaseModel):
     history: list
     llm_id: str = None
+    username: str = "default_user" 
+    scope: str = "personal"
 
 class RefreshSuggestionsRequest(BaseModel):
     llm_id: str = None

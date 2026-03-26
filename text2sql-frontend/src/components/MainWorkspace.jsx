@@ -21,7 +21,8 @@ export default function MainWorkspace({
   contextLen,
   canViewSql,
   canEditSql,
-  myLlmId
+  myLlmId,
+  currentUser
 }) {
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
@@ -219,7 +220,8 @@ export default function MainWorkspace({
         query: query,
         db_id: currentDb,
         history: currentHistory,
-        llm_id: myLlmId
+        llm_id: myLlmId, 
+        username: currentUser?.username || 'default_user'
       }, {
         signal: abortControllerRef.current.signal 
       });
@@ -380,7 +382,9 @@ export default function MainWorkspace({
     try {
       const res = await axios.post(`${API_BASE}/api/extract_rule`, {
         history: historyToAnalyze,
-        llm_id: myLlmId
+        llm_id: myLlmId,
+        username: currentUser?.username || 'default_user', 
+        scope: 'personal'
       });
       hide();
 
@@ -453,15 +457,15 @@ export default function MainWorkspace({
     let widgetH = 2;
 
     if (isText) {
-      widgetW = 1; 
+      widgetW = 2; 
       widgetH = 1; 
     } else {
       if (dataLength > 15) {
-        widgetW = 6;
-        widgetH = 3;
+        widgetW = 4;
+        widgetH = 2;
       } else if (dataLength > 6) {
-        widgetW = 3;
-        widgetH = 3;
+        widgetW = 2;
+        widgetH = 2;
       } else {
         widgetW = 2;
         widgetH = 2;

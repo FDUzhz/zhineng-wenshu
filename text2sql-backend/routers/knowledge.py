@@ -33,8 +33,11 @@ async def train_business_rule(req: DocRequest):
     if not req.content or not req.content.strip():
         raise HTTPException(status_code=400, detail="规则内容不能为空")
     try:
-        app_state.vn.train(documentation=req.content)
-        return {"status": "success", "message": "成功将业务规则录入 AI 大脑"}
+        prefix = f"[USER:{req.username}]" if req.scope == "personal" else "[GLOBAL]"
+        final_text = f"{prefix} {req.content.strip()}"
+        
+        app_state.vn.train(documentation=final_text)
+        return {"status": "success", "message": f"成功将{ '个人' if req.scope == 'personal' else '全局' }业务规则录入 AI 大脑"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"录入失败: {str(e)}")
 

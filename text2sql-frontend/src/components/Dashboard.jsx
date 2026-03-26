@@ -223,13 +223,23 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     const isText = msg.chart_suggestion === 'text_only' || msg.chart_suggestion === 'table';
     const dataLength = msg.data ? msg.data.length : 0;
     
-    let widgetW = 6; let widgetH = 2;
+    let widgetW = 6;
+    let widgetH = 2;
+
     if (isText) {
-      widgetW = 1; widgetH = 1; 
+      widgetW = 2; 
+      widgetH = 1; 
     } else {
-      if (dataLength > 15) { widgetW = 6; widgetH = 3; } 
-      else if (dataLength > 6) { widgetW = 3; widgetH = 3; } 
-      else { widgetW = 2; widgetH = 2; }
+      if (dataLength > 15) {
+        widgetW = 4;
+        widgetH = 2;
+      } else if (dataLength > 6) {
+        widgetW = 2;
+        widgetH = 2;
+      } else {
+        widgetW = 2;
+        widgetH = 2;
+      }
     }
 
     const newWidget = {

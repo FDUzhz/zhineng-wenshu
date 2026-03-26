@@ -35,7 +35,9 @@ SYSTEM_SETTINGS_TABLE = {
         "admin": [
             'manage_db',    # 数据库连接管理 (挂载/切换数据库)
             'manage_asset', # 数据资产管理 (同步表结构、生成推荐问题)
-            'train_kb',     # 知识库与规则管理 (存入经验、提炼业务规则)
+            'train_kb_personal',    # 管理个人专属业务规则
+            'train_kb_global',  # 管理全局共享业务规则
+            'train_kb_sql',     # 管理标准 SQL 经验库
             'config_llm',   # 配置和管理大模型、系统级参数
             'switch_llm',   # 切换当前使用的大模型
             'ai_analysis',  # AI 数据探索 (使用对话框进行自然语言查询)
@@ -45,13 +47,15 @@ SYSTEM_SETTINGS_TABLE = {
         "workspace_admin": [
             "manage_db", 
             "manage_asset", 
+            'train_kb_personal',
             "train_kb", 
             "ai_analysis",
             "switch_llm",
             "view_sql"
         ],
         "user": [
-            "ai_analysis"
+            "ai_analysis",
+            'train_kb_personal'
         ]
     },
     "saved_llms": [], 
