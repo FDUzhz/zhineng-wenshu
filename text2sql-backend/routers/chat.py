@@ -1,14 +1,62 @@
 import re, json, random, os
 from fastapi import APIRouter, HTTPException
-from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshSuggestionsRequest, ExtractRuleRequest
+from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshSuggestionsRequest, ExtractRuleRequest, AnswerFeedbackRequest
 from core.state import app_state
 from core.config import DATA_DIR
 import concurrent.futures
 import time
 from pydantic import BaseModel
 from openai import OpenAI
+from threading import Lock
 
 router = APIRouter()
+FEEDBACK_FILE = os.path.join(DATA_DIR, "answer_feedback.json")
+feedback_lock = Lock()
+
+def load_feedback_records():
+    if not os.path.exists(FEEDBACK_FILE):
+        return []
+    try:
+        with open(FEEDBACK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def save_feedback_records(records: list):
+    with open(FEEDBACK_FILE, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False, indent=2)
+
+def build_feedback_instruction(username: str) -> str:
+    records = load_feedback_records()
+    if not records:
+        return ""
+
+    current_user = username or "default_user"
+    user_records = [r for r in records if r.get("username") == current_user]
+    liked = [r for r in reversed(user_records) if r.get("feedback_type") == "like"][:3]
+    disliked = [r for r in reversed(user_records) if r.get("feedback_type") == "dislike"][:3]
+
+    if not liked and not disliked:
+        return ""
+
+    lines = ["【用户反馈学习偏好】"]
+    if liked:
+        lines.append("用户近期点赞偏好（优先参考）：")
+        for idx, item in enumerate(liked, start=1):
+            q = (item.get("query") or "").strip()[:80]
+            a = (item.get("answer") or "").strip().replace("\n", " ")[:120]
+            lines.append(f"{idx}. 问题: {q}；用户认可的回答风格: {a}")
+
+    if disliked:
+        lines.append("用户近期点踩问题（避免重复）：")
+        for idx, item in enumerate(disliked, start=1):
+            q = (item.get("query") or "").strip()[:80]
+            a = (item.get("answer") or "").strip().replace("\n", " ")[:120]
+            lines.append(f"{idx}. 问题: {q}；不满意点参考: {a}")
+
+    lines.append("请在本次回答中尽量贴合用户点赞风格，并避免重现点踩中的表达或推理方式。")
+    return "\n".join(lines)
 
 # SQL 安全与限流拦截器
 def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
@@ -67,6 +115,7 @@ def ask_database(request: AskRequest):
                 context_lines.append(f"AI上一次生成的SQL: {m.get('sql')}")
 
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
+        feedback_instruction = build_feedback_instruction(request.username)
         original_get_docs = app_state.vn.get_related_documentation
         
         def filtered_get_docs(*args, **kwargs):
@@ -97,7 +146,7 @@ def ask_database(request: AskRequest):
                SELECT 'CLARIFY: 请问您对【该未知术语】的准确定义是什么？'
             """
 
-            final_query = f"{context_str}\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
+            final_query = f"{context_str}\n{feedback_instruction}\n\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
             
             raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
         
@@ -294,6 +343,36 @@ def analyze_data(req: AnalyzeRequest):
         return {"insight": response.choices[0].message.content}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"洞察失败: {str(e)}")
+
+@router.post("/api/answer_feedback")
+def answer_feedback(req: AnswerFeedbackRequest):
+    feedback_type = (req.feedback_type or "").strip().lower()
+    if feedback_type not in ["like", "dislike"]:
+        raise HTTPException(status_code=400, detail="feedback_type 仅支持 like 或 dislike")
+
+    record = {
+        "username": req.username or "default_user",
+        "query": req.query,
+        "answer": req.answer,
+        "sql": req.sql,
+        "feedback_type": feedback_type,
+        "timestamp": int(time.time())
+    }
+
+    with feedback_lock:
+        records = load_feedback_records()
+        records.append(record)
+        if len(records) > 3000:
+            records = records[-3000:]
+        save_feedback_records(records)
+
+    if feedback_type == "like" and req.sql and req.query:
+        try:
+            app_state.vn.train(question=req.query, sql=req.sql)
+        except Exception as e:
+            print(f"点赞自动学习写入 SQL 经验库失败: {e}")
+
+    return {"status": "success", "message": "反馈已记录，后续回答会参考您的偏好"}
 
 @router.get("/api/suggestions")
 def get_dynamic_suggestions(llm_id: str = None):

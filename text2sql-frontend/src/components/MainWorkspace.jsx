@@ -3,7 +3,8 @@ import { Input, Button, Spin, Modal, Checkbox,
   Divider, message, Tag, Space, Tooltip, Progress } from 'antd';
 import { 
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
-  ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined } from '@ant-design/icons';
+  ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
+  LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled } from '@ant-design/icons';
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
 import ReactMarkdown from 'react-markdown';
@@ -438,6 +439,33 @@ export default function MainWorkspace({
     setMessages(updatedMessages);
   };
 
+  const handleAnswerFeedback = async (systemMsgId, feedbackType) => {
+    const msgIndex = messages.findIndex(m => m.id === systemMsgId);
+    if (msgIndex <= 0) return;
+
+    const systemMsg = messages[msgIndex];
+    const userMsg = messages[msgIndex - 1];
+    if (!systemMsg || !userMsg || userMsg.role !== 'user') return;
+
+    const updatedMessages = messages.map(msg => 
+      msg.id === systemMsgId ? { ...msg, feedback: feedbackType } : msg
+    );
+    setMessages(updatedMessages);
+
+    try {
+      await axios.post(`${API_BASE}/api/answer_feedback`, {
+        username: currentUser?.username || 'default_user',
+        query: userMsg.content || userMsg.message || '',
+        answer: systemMsg.message || systemMsg.content || '',
+        sql: systemMsg.sql || null,
+        feedback_type: feedbackType
+      });
+      message.success(feedbackType === 'like' ? '已点赞，AI 会学习您的偏好' : '已收到点踩反馈，后续会优化回答');
+    } catch (error) {
+      message.error(error.response?.data?.detail || '反馈提交失败，请稍后重试');
+    }
+  };
+
   const handleOpenPushModal = (msg) => {
     setMsgToPush(msg);
     setSelectedDashboards([]);
@@ -705,6 +733,30 @@ export default function MainWorkspace({
                           <Tooltip title="对图表或数据不满意？换个姿势重新生成">
                             <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => handleRegenerate(item.id)} style={{ color: '#888', fontSize: '13px' }}>
                               重新回答
+                            </Button>
+                          </Tooltip>
+
+                          <Tooltip title="点赞这条回答，帮助 AI 学到您的偏好">
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={item.feedback === 'like' ? <LikeFilled /> : <LikeOutlined />}
+                              onClick={() => handleAnswerFeedback(item.id, 'like')}
+                              style={{ color: item.feedback === 'like' ? '#52c41a' : '#888', fontSize: '13px' }}
+                            >
+                              点赞
+                            </Button>
+                          </Tooltip>
+
+                          <Tooltip title="点踩这条回答，帮助 AI 避免类似问题">
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={item.feedback === 'dislike' ? <DislikeFilled /> : <DislikeOutlined />}
+                              onClick={() => handleAnswerFeedback(item.id, 'dislike')}
+                              style={{ color: item.feedback === 'dislike' ? '#ff4d4f' : '#888', fontSize: '13px' }}
+                            >
+                              点踩
                             </Button>
                           </Tooltip>
                           

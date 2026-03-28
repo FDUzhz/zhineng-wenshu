@@ -75,3 +75,10 @@ class ExtractRuleRequest(BaseModel):
 
 class RefreshSuggestionsRequest(BaseModel):
     llm_id: str = None
+
+class AnswerFeedbackRequest(BaseModel):
+    username: str = "default_user"
+    query: str
+    answer: str
+    sql: str = None
+    feedback_type: str
