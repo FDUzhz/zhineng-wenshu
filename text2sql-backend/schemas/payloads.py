@@ -6,11 +6,16 @@ class TrainRequest(BaseModel):
 
 class DBConnectRequest(BaseModel):
     db_type: str
-    host: str
-    port: int
-    username: str
-    password: str
-    database: str
+    host: str = None
+    port: int = None
+    username: str = None
+    password: str = None
+    database: str = None
+    sqlite_path: str = None
+    csv_path: str = None
+    csv_table_name: str = None
+    source_name: str = None
+    save_source: bool = True
 
 class LLMConfigRequest(BaseModel):
     api_key: str = None
@@ -82,3 +87,6 @@ class AnswerFeedbackRequest(BaseModel):
     answer: str
     sql: str = None
     feedback_type: str
+
+class DataSourceSwitchRequest(BaseModel):
+    source_id: str

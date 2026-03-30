@@ -59,7 +59,9 @@ SYSTEM_SETTINGS_TABLE = {
         ]
     },
     "saved_llms": [], 
-    "default_llm_id": ""
+    "default_llm_id": "",
+    "saved_data_sources": [],
+    "default_data_source_id": ""
 }
 
 env_llms_str = os.getenv("LLM")

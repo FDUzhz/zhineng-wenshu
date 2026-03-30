@@ -21,6 +21,9 @@ pandas>=2.1.0
 # 用于直连企业真实数据库 (SQLite 为 Python 内置，无需安装)
 PyMySQL>=1.1.0          # MySQL 驱动
 psycopg2-binary>=2.9.9  # PostgreSQL 驱动
+pymssql>=2.3.0          # SQL Server 驱动
+clickhouse-connect>=0.7.0  # ClickHouse 驱动
+SQLAlchemy>=2.0.0       # 通用 SQL 引擎适配
 
 # --- 工程化工具 ---
 python-dotenv>=1.0.0

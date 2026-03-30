@@ -95,6 +95,7 @@ export default function App() {
   // 视图与数据库状态
   const [currentView, setCurrentView] = useState('chat');
   const [currentDb, setCurrentDb] = useState('');
+  const [currentDbType, setCurrentDbType] = useState('sqlite');
   const [sessions, setSessions] = useState([{ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }]);
   const [activeSessionId, setActiveSessionId] = useState(sessions[0]?.id);
   const [dashboards, setDashboards] = useState([{ id: 'db_1', name: '全局大盘', items: [] }]);
@@ -113,6 +114,8 @@ export default function App() {
   const [selectedTables, setSelectedTables] = useState([]);
   const [assetSearchText, setAssetSearchText] = useState(''); 
   const assetRequestRef = useRef(null);
+  const [savedDataSources, setSavedDataSources] = useState([]);
+  const [defaultDataSourceId, setDefaultDataSourceId] = useState('');
 
   // 知识库状态
   const [kbData, setKbData] = useState([]);
@@ -165,6 +168,7 @@ export default function App() {
   const [addUserForm] = Form.useForm();
   const [addKBForm] = Form.useForm();
   const [editKBForm] = Form.useForm();
+  const selectedConnectDbType = Form.useWatch('db_type', configForm) || 'mysql';
 
   // ==========================================
   // 4. 数据初始化与生命周期 (Initialization)
@@ -211,13 +215,29 @@ export default function App() {
     }
   };
 
+  const fetchDataSources = async () => {
+    try {
+      const res = await axios.get(`${API_BASE}/api/data_sources`);
+      const sources = res.data.data || [];
+      const selectedDefault = res.data.default_data_source_id || (sources[0]?.id || '');
+      setSavedDataSources(sources);
+      setDefaultDataSourceId(selectedDefault);
+      return sources;
+    } catch (e) {
+      console.error('拉取数据源列表失败', e);
+      return [];
+    }
+  };
+
   const loadUserData = async (userObj) => {
     try {
       const fetchedLlms = await fetchSystemSettings();
       const res = await axios.get(`${API_BASE}/api/status`);
 
       setCurrentDb(res.data.active_db); 
+      setCurrentDbType(res.data.active_db_type || 'sqlite');
       setCurrentLlm(res.data.current_llm);
+      await fetchDataSources();
       
       if (fetchedLlms.length === 0) {
         if (userObj?.role === 'admin') {
@@ -464,7 +484,107 @@ export default function App() {
 
   const openRemoteConnection = () => {
     setIsWelcomeModalVisible(false);
+    fetchDataSources();
     setIsConfigModalVisible(true);
+  };
+
+  const handleDbTypeChange = (dbType) => {
+    if (dbType === 'mysql') {
+      configForm.setFieldsValue({ port: 3306 });
+    } else if (dbType === 'postgresql') {
+      configForm.setFieldsValue({ port: 5432 });
+    } else if (dbType === 'sqlserver') {
+      configForm.setFieldsValue({ port: 1433 });
+    } else if (dbType === 'clickhouse') {
+      configForm.setFieldsValue({ port: 8123 });
+    } else if (dbType === 'sqlite_file') {
+      configForm.setFieldsValue({
+        host: '',
+        port: undefined,
+        username: '',
+        password: '',
+        database: '',
+        sqlite_path: ''
+      });
+    } else if (dbType === 'csv_file') {
+      configForm.setFieldsValue({
+        host: '',
+        port: undefined,
+        username: '',
+        password: '',
+        database: '',
+        sqlite_path: '',
+        csv_path: '',
+        csv_table_name: ''
+      });
+    }
+  };
+
+  const handleFillSourceToForm = (sourceId) => {
+    const source = savedDataSources.find(s => s.id === sourceId);
+    if (!source) return;
+    configForm.setFieldsValue({
+      db_type: source.db_type,
+      host: source.host,
+      port: source.port,
+      username: source.username,
+      database: source.database,
+      sqlite_path: source.sqlite_path,
+      csv_path: source.csv_path,
+      csv_table_name: source.csv_table_name,
+      source_name: source.name,
+      save_source: true
+    });
+    message.info(`已将数据源 [${source.name}] 填充到连接表单`);
+  };
+
+  const promptAssetSyncAfterSwitch = (targetDbName) => {
+    if (!canManageAsset) return;
+    if (!targetDbName || String(targetDbName).includes('示例')) return;
+
+    Modal.confirm({
+      title: '数据源切换成功',
+      content: '是否立即打开【数据资产管家】同步该数据源的表结构？',
+      okText: '立即同步',
+      cancelText: '稍后再说',
+      onOk: () => openAssetManager(targetDbName)
+    });
+  };
+
+  const handleSwitchDataSource = async (sourceId) => {
+    if (!sourceId) return;
+    setIsConnectingDB(true);
+    try {
+      const res = await axios.post(`${API_BASE}/api/data_sources/switch`, { source_id: sourceId });
+      setCurrentDb(res.data.active_db);
+      setDefaultDataSourceId(sourceId);
+
+      const switchedSource = savedDataSources.find(s => s.id === sourceId);
+      if (switchedSource) setCurrentDbType(switchedSource.db_type);
+
+      message.success(res.data.message || '数据源切换成功');
+      setIsConfigModalVisible(false);
+      setTimeout(() => {
+        promptAssetSyncAfterSwitch(res.data.active_db);
+      }, 250);
+    } catch (error) {
+      message.error(error.response?.data?.detail || '切换数据源失败');
+    } finally {
+      setIsConnectingDB(false);
+    }
+  };
+
+  const handleDeleteDataSource = async (sourceId) => {
+    try {
+      await axios.delete(`${API_BASE}/api/data_sources/${sourceId}`);
+      message.success('数据源已删除');
+      const latest = await fetchDataSources();
+      if (defaultDataSourceId === sourceId && latest.length > 0) {
+        setDefaultDataSourceId(latest[0].id);
+      }
+    } catch (error) {
+      message.error(error.response?.data?.detail || '删除数据源失败');
+    }
   };
 
   const handleConnectRealDB = async (values) => {
@@ -473,9 +593,21 @@ export default function App() {
         const url = `${API_BASE}/api/connect_db`;
         console.log(url);
       await axios.post(url, values);
-      const newDbNameStr = `${values.db_type}: ${values.database}`;
+      const newDbNameStr = values.db_type === 'sqlite_file'
+        ? `sqlite: ${(values.sqlite_path || '').split('/').pop() || 'local.db'}`
+        : values.db_type === 'csv_file'
+          ? `csv: ${(values.csv_path || '').split('/').pop() || 'data.csv'}`
+          : `${values.db_type}: ${values.database}`;
       setCurrentDb(newDbNameStr);
-      message.success(`已连接到远程数据库 [${values.database}]`);
+      setCurrentDbType(values.db_type === 'sqlite_file' ? 'sqlite' : values.db_type === 'csv_file' ? 'csv' : values.db_type);
+      await fetchDataSources();
+      message.success(
+        values.db_type === 'sqlite_file'
+          ? `已连接 SQLite 文件 [${(values.sqlite_path || '').split('/').pop() || ''}]`
+          : values.db_type === 'csv_file'
+            ? `已连接 CSV 数据源 [${(values.csv_path || '').split('/').pop() || ''}]`
+            : `已连接到远程数据库 [${values.database}]`
+      );
       setIsConfigModalVisible(false);
       
       setTimeout(() => {
@@ -495,6 +627,8 @@ export default function App() {
     try {
       await axios.post(`${API_BASE}/api/connect_sample_db`);
       setCurrentDb("示例音乐库 (Chinook)");
+      setCurrentDbType('sqlite');
+      await fetchDataSources();
       message.success("已切回示例数据库");
       setIsConfigModalVisible(false);
       setIsWelcomeModalVisible(false);
@@ -740,7 +874,7 @@ export default function App() {
     { key: 'role', disabled: true, style: menuItemStyle, label: <div style={{ color: '#888', padding: '4px 0' }}>当前角色: <strong style={{color: '#333'}}>{currentUser?.role}</strong></div> },
     { type: 'divider' },
     ...(canManageAsset ? [{ key: 'asset', style: menuItemStyle, icon: <AppstoreAddOutlined style={{ color: '#1677ff', fontSize: '16px' }}/>, label: '数据资产管家', onClick: openAssetManager }] : []),
-    ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: () => setIsConfigModalVisible(true) }] : []),
+    ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: openRemoteConnection }] : []),
     ...(canTrainKB ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
     ...(canConfigLLM ? [{ key: 'admin_center', style: menuItemStyle, icon: <SettingOutlined style={{ color: '#d4380d' }}/>, label: '系统中央控制台', onClick: () => { fetchSystemSettings(); fetchSystemUsers(); setIsLlmModalVisible(true); } }] : []),
     ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
@@ -884,23 +1018,87 @@ export default function App() {
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><SafetyCertificateOutlined style={{ color: '#52c41a' }} /> 配置数据源与系统环境</div>}
         open={isConfigModalVisible} onCancel={() => setIsConfigModalVisible(false)} footer={null} width={600}
       >
+        <div style={{ marginBottom: 16, padding: '10px 12px', background: '#f6ffed', border: '1px solid #b7eb8f', borderRadius: 8, color: '#237804', fontSize: 13 }}>
+          当前数据库类型：{currentDbType || '-'}，当前数据源：{currentDb || '未连接'}
+        </div>
+
+        <div style={{ marginBottom: 16, padding: '12px', background: '#fafafa', borderRadius: 8, border: '1px solid #f0f0f0' }}>
+          <div style={{ fontWeight: 600, marginBottom: 8 }}>已保存数据源（支持快速切换）</div>
+          <Space.Compact style={{ width: '100%' }}>
+            <Select
+              value={defaultDataSourceId || undefined}
+              placeholder="请选择已保存数据源"
+              style={{ width: '100%' }}
+              onChange={setDefaultDataSourceId}
+              options={savedDataSources.map(s => ({
+                value: s.id,
+                label: `${s.name} (${String(s.db_type || '').toUpperCase()})`
+              }))}
+            />
+            <Button onClick={() => handleFillSourceToForm(defaultDataSourceId)} disabled={!defaultDataSourceId}>填充表单</Button>
+            <Button type="primary" onClick={() => handleSwitchDataSource(defaultDataSourceId)} disabled={!defaultDataSourceId} loading={isConnectingDB}>一键切换</Button>
+            <Popconfirm title="确认删除该数据源吗？" onConfirm={() => handleDeleteDataSource(defaultDataSourceId)} okText="删除" cancelText="取消" disabled={!defaultDataSourceId}>
+              <Button danger disabled={!defaultDataSourceId}>删除</Button>
+            </Popconfirm>
+          </Space.Compact>
+        </div>
+
         <Form form={configForm} layout="vertical" onFinish={handleConnectRealDB}>
           <div style={{ fontWeight: 'bold', fontSize: 15, marginBottom: 16, borderBottom: '1px solid #eee', paddingBottom: 8 }}>1. 业务数据库直连</div>
           <Row gutter={16}>
             <Col span={8}>
-              <Form.Item label="数据库引擎" name="db_type" initialValue="mysql" rules={[{ required: true }]}><Select><Select.Option value="mysql">MySQL</Select.Option><Select.Option value="postgresql">PostgreSQL</Select.Option></Select></Form.Item>
+              <Form.Item label="数据库引擎" name="db_type" initialValue="mysql" rules={[{ required: true }]}>
+                <Select onChange={handleDbTypeChange}>
+                  <Select.Option value="mysql">MySQL</Select.Option>
+                  <Select.Option value="postgresql">PostgreSQL</Select.Option>
+                  <Select.Option value="sqlserver">SQL Server</Select.Option>
+                  <Select.Option value="clickhouse">ClickHouse</Select.Option>
+                  <Select.Option value="sqlite_file">SQLite 文件</Select.Option>
+                  <Select.Option value="csv_file">CSV 文件</Select.Option>
+                </Select>
+              </Form.Item>
             </Col>
-            <Col span={12}>
-              <Form.Item label="主机地址" name="host" rules={[{ required: true }]}><Input placeholder="IP或域名" /></Form.Item>
-            </Col>
-            <Col span={4}>
-              <Form.Item label="端口" name="port" initialValue="3306" rules={[{ required: true }]}><Input /></Form.Item>
-            </Col>
+            {selectedConnectDbType === 'sqlite_file' ? (
+              <Col span={16}>
+                <Form.Item label="SQLite 文件路径" name="sqlite_path" rules={[{ required: true, message: '请输入 SQLite 文件绝对路径' }]}>
+                  <Input placeholder="例如：/Users/xxx/data/demo.sqlite" />
+                </Form.Item>
+              </Col>
+            ) : selectedConnectDbType === 'csv_file' ? (
+              <Col span={16}>
+                <Form.Item label="CSV 文件路径" name="csv_path" rules={[{ required: true, message: '请输入 CSV 文件绝对路径' }]}>
+                  <Input placeholder="例如：/Users/xxx/data/sales.csv" />
+                </Form.Item>
+              </Col>
+            ) : (
+              <>
+                <Col span={12}>
+                  <Form.Item label="主机地址" name="host" rules={[{ required: true }]}><Input placeholder="IP或域名" /></Form.Item>
+                </Col>
+                <Col span={4}>
+                  <Form.Item label="端口" name="port" initialValue="3306" rules={[{ required: true }]}><Input /></Form.Item>
+                </Col>
+              </>
+            )}
           </Row>
+
+          {selectedConnectDbType === 'csv_file' && (
+            <Row gutter={16}>
+              <Col span={12}><Form.Item label="导入后表名（可选）" name="csv_table_name"><Input placeholder="默认使用文件名" /></Form.Item></Col>
+            </Row>
+          )}
+
+          {(selectedConnectDbType !== 'sqlite_file' && selectedConnectDbType !== 'csv_file') && (
+            <Row gutter={16}>
+              <Col span={8}><Form.Item label="用户名" name="username" rules={[{ required: true }]}><Input /></Form.Item></Col>
+              <Col span={8}><Form.Item label="密码" name="password" rules={[{ required: true }]}><Input.Password /></Form.Item></Col>
+              <Col span={8}><Form.Item label="数据库名" name="database" rules={[{ required: true }]}><Input /></Form.Item></Col>
+            </Row>
+          )}
+
           <Row gutter={16}>
-            <Col span={8}><Form.Item label="用户名" name="username" rules={[{ required: true }]}><Input /></Form.Item></Col>
-            <Col span={8}><Form.Item label="密码" name="password" rules={[{ required: true }]}><Input.Password /></Form.Item></Col>
-            <Col span={8}><Form.Item label="数据库名" name="database" rules={[{ required: true }]}><Input /></Form.Item></Col>
+            <Col span={16}><Form.Item label="数据源名称（可选）" name="source_name"><Input placeholder="例如：生产MySQL-订单库" /></Form.Item></Col>
+            <Col span={8}><Form.Item label="保存到数据源池" name="save_source" valuePropName="checked" initialValue={true}><Checkbox>保存</Checkbox></Form.Item></Col>
           </Row>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 24 }}>

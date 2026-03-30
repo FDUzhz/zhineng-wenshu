@@ -35,6 +35,7 @@ class AppState:
         })
         self.vn.allow_llm_to_see_data = True 
         self.ACTIVE_DB_NAME = "示例音乐库 (Chinook)"
+        self.ACTIVE_DB_TYPE = "sqlite"
         
         self._init_sample_db()
 
