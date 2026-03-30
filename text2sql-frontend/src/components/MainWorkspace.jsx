@@ -34,7 +34,8 @@ export default function MainWorkspace({
       const fetchSuggestions = async () => {
         setLoadingSuggestions(true);
         try {
-          const res = await axios.get(`${API_BASE}/api/suggestions?llm_id=${myLlmId}`);
+          const currentTenant = currentUser?.tenant_id || 'default_tenant';
+          const res = await axios.get(`${API_BASE}/api/suggestions?llm_id=${myLlmId}&tenant_id=${currentTenant}`);
           setDynamicSuggestions(res.data);
         } catch (error) {
           console.error("无法获取动态推荐", error);
@@ -222,7 +223,8 @@ export default function MainWorkspace({
         db_id: currentDb,
         history: currentHistory,
         llm_id: myLlmId, 
-        username: currentUser?.username || 'default_user'
+        username: currentUser?.username || 'default_user',
+        tenant_id: currentUser?.tenant_id || 'default_tenant'
       }, {
         signal: abortControllerRef.current.signal 
       });
@@ -385,7 +387,8 @@ export default function MainWorkspace({
         history: historyToAnalyze,
         llm_id: myLlmId,
         username: currentUser?.username || 'default_user', 
-        scope: 'personal'
+        scope: 'personal',
+        tenant_id: currentUser?.tenant_id || 'default_tenant'
       });
       hide();
 

@@ -3,7 +3,7 @@ import { Layout, Menu, Button, Typography, Space, Popover, Radio,
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
   Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd'; 
 import { 
-  MessageOutlined, DashboardOutlined, PlusOutlined, 
+  MessageOutlined, DashboardOutlined, PlusOutlined, CrownOutlined, 
   SettingOutlined, UserOutlined, DatabaseOutlined, BookOutlined,
   MoreOutlined, EditOutlined, DeleteOutlined, PushpinOutlined, BulbOutlined, 
   ClearOutlined, LockOutlined, SafetyCertificateOutlined, ApiOutlined,
@@ -12,11 +12,33 @@ import {
 import axios from 'axios';
 import MainWorkspace from './components/MainWorkspace';
 import Dashboard from './components/Dashboard';
+import PlatformAdmin from './components/PlatformAdmin';
 
 const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
 
 import API_BASE from './config';
+
+axios.interceptors.request.use((config) => {
+  const token = localStorage.getItem('accessToken');
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+}, (error) => {
+  return Promise.reject(error);
+});
+
+// 如果后端返回 401 (Token失效)，自动踢出登录
+axios.interceptors.response.use(response => response, error => {
+  if (error.response && error.response.status === 401) {
+    localStorage.removeItem('currentUser');
+    localStorage.removeItem('accessToken');
+    window.location.reload(); // 强制刷新回登录页
+  }
+  return Promise.reject(error);
+});
+
 
 // 智能折叠与内部滚动组件
 // ==========================================
@@ -87,6 +109,9 @@ export default function App() {
   const canTrainKB = canTrainPersonalKB || canTrainGlobalKB || canTrainSqlKB;
   const canConfigLLM = checkPermission('config_llm');
   const canSwitchLlm = checkPermission('switch_llm');
+  // super admin 控制状态与表单实例
+  const [isPlatformModalVisible, setIsPlatformModalVisible] = useState(false);
+  const [platformForm] = Form.useForm();
 
   // ==========================================
   // 2. 核心业务状态 (Core Business State)
@@ -176,7 +201,10 @@ export default function App() {
 
   const fetchSystemSettings = async () => {
     try {
-      const res = await axios.get(`${API_BASE}/api/system_settings`);
+      const localUser = JSON.parse(localStorage.getItem('currentUser'));
+      const tenantId = currentUser?.tenant_id || localUser?.tenant_id || 'default_tenant';
+
+      const res = await axios.get(`${API_BASE}/api/system_settings?tenant_id=${tenantId}`);
       const llms = res.data.saved_llms || [];
       const defId = res.data.default_llm_id || '';
 
@@ -352,11 +380,18 @@ export default function App() {
   const handleLogin = async (values) => {
     try {
       const response = await axios.post(`${API_BASE}/api/login`, values);
-      const userObj = { username: response.data.username, role: response.data.role };
+      const userObj = { 
+        username: response.data.username, 
+        role: response.data.role,
+        tenant_id: response.data.tenant_id
+      };
+
+      localStorage.setItem('accessToken', response.data.access_token);
+
       setCurrentUser(userObj);
       localStorage.setItem('currentUser', JSON.stringify(userObj));
       message.success(`欢迎回来，${userObj.username}！`);
-      loadUserData(userObj.username);
+      loadUserData(userObj);
     } catch (error) {
       message.error(error.response?.data?.detail || "登录失败");
     }
@@ -365,13 +400,15 @@ export default function App() {
   const handleLogout = () => {
     setCurrentUser(null);
     localStorage.removeItem('currentUser');
+    localStorage.removeItem('accessToken');
     message.info("已退出登录");
   };
 
   const fetchSystemUsers = async () => {
     setIsLoadingUsers(true);
     try {
-      const res = await axios.get(`${API_BASE}/api/users`);
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      const res = await axios.get(`${API_BASE}/api/users?tenant_id=${tenantId}`);
       setSystemUsers(res.data);
     } catch (error) { message.error("拉取系统用户失败"); }
     finally { setIsLoadingUsers(false); }
@@ -379,7 +416,11 @@ export default function App() {
 
   const handleRoleChange = async (username, newRole) => {
     try {
-      await axios.put(`${API_BASE}/api/users/${username}/role`, { role: newRole });
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      await axios.put(`${API_BASE}/api/users/${username}/role`, { 
+        role: newRole, 
+        tenant_id: tenantId
+      });
       message.success(`成功更新权限角色`);
       fetchSystemUsers(); 
     } catch (error) { message.error(error.response?.data?.detail || "更新失败"); }
@@ -387,7 +428,11 @@ export default function App() {
 
   const handleAddUser = async (values) => {
     try {
-      await axios.post(`${API_BASE}/api/users`, values);
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      await axios.post(`${API_BASE}/api/users`, { 
+        ...values, 
+        tenant_id: tenantId // 创建时打上企业烙印
+      });
       message.success(`成功创建用户`);
       addUserForm.resetFields();
       fetchSystemUsers();
@@ -396,7 +441,8 @@ export default function App() {
 
   const handleDeleteUser = async (targetUsername) => {
     try {
-      await axios.delete(`${API_BASE}/api/users/${targetUsername}`);
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      await axios.delete(`${API_BASE}/api/users/${targetUsername}?tenant_id=${tenantId}`);
       message.success(`用户已被删除`);
       fetchSystemUsers();
     } catch (error) { message.error(`删除失败: ${error.response?.data?.detail || error.message}`); }
@@ -404,7 +450,9 @@ export default function App() {
 
   const handleSaveSettings = async (values) => {
     try {
-      const payload = { ...values };
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      const payload = { ...values, tenant_id: tenantId }; // 注入企业标识
+
       if (!payload.api_key) delete payload.api_key;
       if (!payload.base_url) delete payload.base_url;
       if (!payload.model) delete payload.model;
@@ -428,7 +476,11 @@ export default function App() {
 
   const handleSetDefaultLlm = async (targetId) => {
     try {
-      await axios.post(`${API_BASE}/api/system_settings`, { default_llm_id: targetId });
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      await axios.post(`${API_BASE}/api/system_settings`, { 
+        default_llm_id: targetId,
+        tenant_id: tenantId // 注入企业标识
+      });
       setDefaultLlmId(targetId);
       message.success("已更新全局默认模型");
     } catch(e) { message.error("设置失败"); }
@@ -436,13 +488,15 @@ export default function App() {
 
   const handleAddLlm = async (values) => {
     try {
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
       const newLlm = { id: `llm_${Date.now()}`, ...values };
       const updatedLlms = [...savedLlms, newLlm];
       const newDefId = updatedLlms.length === 1 ? newLlm.id : defaultLlmId;
 
       await axios.post(`${API_BASE}/api/system_settings`, {
         saved_llms: updatedLlms,
-        default_llm_id: newDefId
+        default_llm_id: newDefId,
+        tenant_id: tenantId
       });
 
       setSavedLlms(updatedLlms);
@@ -455,8 +509,12 @@ export default function App() {
 
   const handleDeleteLlm = async (targetId) => {
     try {
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
       const updatedLlms = savedLlms.filter(llm => llm.id !== targetId);
-      await axios.post(`${API_BASE}/api/system_settings`, { saved_llms: updatedLlms });
+      await axios.post(`${API_BASE}/api/system_settings`, { 
+        saved_llms: updatedLlms,
+        tenant_id: tenantId // 注入企业标识 
+      });
       setSavedLlms(updatedLlms);
       message.success("模型已安全移除");
     } catch (e) { message.error("删除失败"); }
@@ -702,7 +760,8 @@ export default function App() {
       await axios.post(`${API_BASE}/api/train_doc`, { 
         content: ruleText,
         username: currentUser.username,
-        scope: ruleScope
+        scope: ruleScope,
+        tenant_id: currentUser.tenant_id
       });
       message.success("录入成功");
       setRuleText(''); 
@@ -726,7 +785,10 @@ export default function App() {
     try {
       const values = await addKBForm.validateFields();
       setIsAddingKB(true);
-      await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
+      await axios.post(`${API_BASE}/api/training`, { 
+        question: values.question, 
+        sql: values.sql,
+        tenant_id: currentUser.tenant_id });
       message.success("添加成功");
       setIsAddKBModalVisible(false); addKBForm.resetFields(); fetchKBData(); 
     } catch (error) { message.error(`添加失败`); }
@@ -753,10 +815,14 @@ export default function App() {
         await axios.post(`${API_BASE}/api/train_doc`, { 
           content: values.content,
           username: currentUser.username,
-          scope: isGlobal ? 'global' : 'personal'
+          scope: isGlobal ? 'global' : 'personal',
+          tenant_id: currentUser.tenant_id
         });
       } else {
-        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
+        await axios.post(`${API_BASE}/api/training`, { 
+          question: values.question, 
+          sql: values.sql,
+          tenant_id: currentUser.tenant_id });
       }
       message.success("修改成功");
       setIsEditKBModalVisible(false);
@@ -768,6 +834,17 @@ export default function App() {
   const handleDeleteKBItem = async (id) => {
     try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
     catch (error) { message.error(`移除失败`); }
+  };
+
+  const handleCreateTenant = async (values) => {
+    try {
+      const res = await axios.post(`${API_BASE}/api/platform/create_tenant`, values);
+      message.success(res.data.message);
+      setIsPlatformModalVisible(false);
+      platformForm.resetFields();
+    } catch (error) {
+      message.error(error.response?.data?.detail || "开通失败");
+    }
   };
 
   // 会话与控制视图逻辑
@@ -877,6 +954,10 @@ export default function App() {
     ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: openRemoteConnection }] : []),
     ...(canTrainKB ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
     ...(canConfigLLM ? [{ key: 'admin_center', style: menuItemStyle, icon: <SettingOutlined style={{ color: '#d4380d' }}/>, label: '系统中央控制台', onClick: () => { fetchSystemSettings(); fetchSystemUsers(); setIsLlmModalVisible(true); } }] : []),
+    ...(currentUser?.role === 'platform_admin' ? [
+        { type: 'divider' },
+        { key: 'platform_ops', style: menuItemStyle, icon: <CrownOutlined style={{ color: '#faad14', fontSize: '16px' }}/>, label: 'SaaS 平台运营中心', onClick: () => setIsPlatformModalVisible(true) }
+    ] : []),
     ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
     { key: 'logout', style: menuItemStyle, danger: true, label: '安全退出登录', onClick: handleLogout }
   ];
@@ -905,6 +986,10 @@ export default function App() {
 
   const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0];
 
+  if (currentUser && currentUser.role === 'platform_admin') {
+    return <PlatformAdmin currentUser={currentUser} onLogout={handleLogout} />;
+  }
+  
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <Header style={{ background: '#fff', padding: '0 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #f0f0f0', zIndex: 10 }}>
@@ -1466,6 +1551,32 @@ export default function App() {
             </div>
           </Tabs.TabPane>
         </Tabs>
+      </Modal>
+
+      <Modal
+        title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><CrownOutlined style={{ color: '#faad14' }} /> 平台控制台 - 开通新企业</div>}
+        open={isPlatformModalVisible} onCancel={() => setIsPlatformModalVisible(false)} footer={null} width={500}
+      >
+        <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#fffbe6', padding: '12px', borderRadius: '8px', border: '1px solid #ffe58f' }}>
+          ⚠️ 警告：这是平台级最高权限操作。新开通的企业将拥有完全独立的物理数据隔离区。
+        </div>
+        <Form form={platformForm} layout="vertical" onFinish={handleCreateTenant}>
+          <Form.Item label="平台最高授权码" name="platform_secret_key" rules={[{ required: true }]}>
+            <Input.Password placeholder="请输入平台 Super Secret Key" />
+          </Form.Item>
+          <Form.Item label="新企业唯一标识 (Tenant ID)" name="new_tenant_id" rules={[{ required: true }]}>
+            <Input placeholder="例如：tenant_xiaofeng" />
+          </Form.Item>
+          <Form.Item label="交付给客户的超管账号" name="root_username" rules={[{ required: true }]}>
+            <Input placeholder="例如：admin_xiaofeng" />
+          </Form.Item>
+          <Form.Item label="初始密码" name="root_password" rules={[{ required: true }]}>
+            <Input.Password placeholder="例如：888888" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" block size="large" style={{ background: '#faad14', borderColor: '#faad14', fontWeight: 'bold' }}>
+            立即开通
+          </Button>
+        </Form>
       </Modal>
     </Layout>
   );
