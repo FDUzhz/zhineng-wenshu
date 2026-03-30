@@ -568,7 +568,7 @@ export default function MainWorkspace({
     try {
       const res = await axios.post(`${API_BASE}/api/refresh_suggestions`, { llm_id: myLlmId });
       setDynamicSuggestions(res.data.data); // 更新前端的推荐问题列表
-      message.success("✨ AI 已成功为您重新生成专属探索问题！");
+      message.success("AI 已成功为您重新生成专属探索问题！");
     } catch (error) {
       message.error(`生成失败: ${error.response?.data?.detail || error.message}`);
     } finally {
