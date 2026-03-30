@@ -27,7 +27,7 @@ class AskRequest(BaseModel):
     db_id: str = None
     history: list = []
     llm_id: str = None
-    username: str = "default_user"
+    # username 和 tenant_id 已被 JWT Token 接管，从入参中剔除！
 
 class RunSQLRequest(BaseModel):
     sql: str
@@ -36,14 +36,13 @@ class RunSQLRequest(BaseModel):
 class AnalyzeRequest(BaseModel):
     query: str
     data: list
-    llm_id: str = None # 已支持多租户令牌
+    llm_id: str = None 
 
 class TrainTablesRequest(BaseModel):
     tables: list[str]
 
 class DocRequest(BaseModel):
     content: str
-    username: str = "default_user" 
     scope: str = "global"
 
 class LoginRequest(BaseModel):
@@ -62,9 +61,9 @@ class SystemSettingsRequest(BaseModel):
     api_key: str = None
     base_url: str = None
     model: str = None
-    temperature: float = None           # 基础SQL与总结 (默认 0.1)
-    temperature_analyze: float = None   # 深度洞察 (默认 0.2)
-    temperature_suggest: float = None   # 推荐问题 (默认 0.8)
+    temperature: float = None           
+    temperature_analyze: float = None   
+    temperature_suggest: float = None   
     context_len: int = None
     max_limit: int = None
     rbac_policies: dict = None
@@ -75,14 +74,12 @@ class SystemSettingsRequest(BaseModel):
 class ExtractRuleRequest(BaseModel):
     history: list
     llm_id: str = None
-    username: str = "default_user" 
     scope: str = "personal"
 
 class RefreshSuggestionsRequest(BaseModel):
     llm_id: str = None
 
 class AnswerFeedbackRequest(BaseModel):
-    username: str = "default_user"
     query: str
     answer: str
     sql: str = None
@@ -90,3 +87,9 @@ class AnswerFeedbackRequest(BaseModel):
 
 class DataSourceSwitchRequest(BaseModel):
     source_id: str
+
+
+class CreateTenantRequest(BaseModel):
+    new_tenant_id: str        # 新企业标识 (如: tenant_aliyun)
+    root_username: str        # 分配给该企业的超级管理员账号
+    root_password: str        # 初始密码

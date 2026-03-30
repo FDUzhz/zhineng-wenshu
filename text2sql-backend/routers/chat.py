@@ -8,6 +8,8 @@ import time
 from pydantic import BaseModel
 from openai import OpenAI
 from threading import Lock
+from fastapi import Depends
+from core.security import get_current_user
 
 router = APIRouter()
 FEEDBACK_FILE = os.path.join(DATA_DIR, "answer_feedback.json")
@@ -80,17 +82,21 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
     return f"{clean_sql} LIMIT {max_limit}"
 
 @router.post("/api/ask")
-def ask_database(request: AskRequest):
+def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"]
+    username = current_user["username"] # 提取绝对安全的用户名身份
+    
     try:
         # ===================================================================
         # 物理隔离，为当前请求动态挂载专属大模型节点
-        from core.config import SYSTEM_SETTINGS_TABLE
-        saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
+        from core.config import SYSTEM_SETTINGS_TABLE, get_default_tenant_settings
+        tenant_settings = SYSTEM_SETTINGS_TABLE.setdefault(tenant_id, get_default_tenant_settings())
+        saved_llms = tenant_settings.get("saved_llms", [])
+        default_id = tenant_settings.get("default_llm_id", "")
 
         # 优先用用户前端传过来的专属 llm_id，如果没有，用系统默认的
         target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
         if not target_llm:
-            default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
 
         if not target_llm:
@@ -99,41 +105,43 @@ def ask_database(request: AskRequest):
         from openai import OpenAI
         new_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
 
-        # 动态重置当前 Vanna 实例的 AI 大脑
-        app_state.vn.client = new_client
-        app_state.client = new_client
-
-        app_state.vn.model = target_llm["model"]
-        app_state.vn.config['model'] = target_llm["model"]
+        # 动态重置当前企业专属 Vanna 实例的 AI 大脑
+        tenant_vn = app_state.get_vn(tenant_id)
+        tenant_vn.client = new_client
+        tenant_vn.model = target_llm["model"]
+        tenant_vn.config['model'] = target_llm["model"]
         # ===================================================================
 
         context_lines = []
-        for m in request.history[-app_state.settings["context_len"]:]:
+        for m in request.history[-tenant_settings.get("context_len", 4):]:
             if m.get('role') == 'user':
                 context_lines.append(f"用户提问: {m.get('content', '')}")
             elif m.get('role') == 'system' and m.get('sql'):
                 context_lines.append(f"AI上一次生成的SQL: {m.get('sql')}")
 
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
-        feedback_instruction = build_feedback_instruction(request.username)
-        original_get_docs = app_state.vn.get_related_documentation
+        
+        # 强制使用可信的 username
+        feedback_instruction = build_feedback_instruction(username) 
+        
+        # 去掉多余的 (request.tenant_id) 导致的方法调用错误
+        original_get_docs = tenant_vn.get_related_documentation
         
         def filtered_get_docs(*args, **kwargs):
             raw_docs = original_get_docs(*args, **kwargs)
             valid_docs = []
             for d in raw_docs:
-                if d.startswith(f"[USER:{request.username}]"):
-                    valid_docs.append(d) # 允许当前用户的个人规则
+                # 强制使用可信的 username
+                if d.startswith(f"[USER:{username}]"):
+                    valid_docs.append(d) 
                 elif d.startswith("[GLOBAL]"):
-                    valid_docs.append(d) # 允许全局规则
+                    valid_docs.append(d) 
                 elif not d.startswith("[USER:"):
-                    valid_docs.append(d) # 兼容以前没有打标签的旧数据（默认视为全局）
-                # 其他以 [USER:xxx] 开头但不是当前用户的，物理丢弃！
+                    valid_docs.append(d) 
             return valid_docs
             
         try:
-            # 挂载拦截器
-            app_state.vn.get_related_documentation = filtered_get_docs
+            tenant_vn.get_related_documentation = filtered_get_docs
         
             clarify_instruction = f"""
             【致命红线指令：反脑补与伪SQL劫持】
@@ -141,62 +149,54 @@ def ask_database(request: AskRequest):
             1. 检查上述上下文和业务规则中，是否已经提供了该词汇的明确计算逻辑。
             2. 如果【没有】提供，你【绝对禁止】使用通用常识去猜测它的含义并生成真实的查询 SQL！
             3. 实体隔离原则：如果你在业务规则中查到了“【实体A】的口径是XXX”，但用户当前查询的主体是“【实体B】”，【绝对禁止】将 A 的规则套用在 B 身上！
-            4. 【多租户规则优先级】：如果检索到的业务规则中，带有 [USER:{request.username}] 的个人规则与 [GLOBAL] 全局规则对同一个术语定义发生冲突，你【必须】无视全局规则，绝对以个人专属规则为准！
+            4. 【多租户规则优先级】：如果检索到的业务规则中，带有 [USER:{username}] 的个人规则与 [GLOBAL] 全局规则对同一个术语定义发生冲突，你【必须】无视全局规则，绝对以个人专属规则为准！
             5. 由于系统格式限制，当你遇到未定义的术语时，请你强制输出以下这段合法的伪 SQL 语句作为警报：
                SELECT 'CLARIFY: 请问您对【该未知术语】的准确定义是什么？'
             """
 
             final_query = f"{context_str}\n{feedback_instruction}\n\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
-            
-            raw_sql = app_state.vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
+            raw_sql = tenant_vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
         
         finally:
-            app_state.vn.get_related_documentation = original_get_docs
+            tenant_vn.get_related_documentation = original_get_docs
         
         if "CLARIFY:" in raw_sql:
-            # 提取单引号里的提示语（如：请问您对高消费用户的定义是什么？）
             match = re.search(r"CLARIFY:\s*(.*?)('|\"|$)", raw_sql)
             clarify_msg = match.group(1).strip() if match else "请问您对提问中的业务术语具体是怎么定义的？"
             return {"message": clarify_msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
             
         clean_sql = re.sub(r'```sql\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
-        # 如果大模型报错（没有 SELECT/WITH，或者包含中文说明），直接作为文本返回
+        
         if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
             return {
                 "title": "AI 缺少判断依据", 
-                "message": clean_sql, # 把大模型的输出直接显示给用户看
+                "message": clean_sql,
                 "sql": None, 
                 "data": [], 
                 "chart_suggestion": None, 
                 "suggestions": []
             }
-        if not app_state.vn.is_sql_safe(clean_sql): 
+            
+        if not tenant_vn.is_sql_safe(clean_sql): 
             return {"message": clean_sql, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
             
         try:
-            safe_sql = enforce_sql_limit(clean_sql, max_limit=app_state.settings["max_limit"])
-            timeout_sec = float(app_state.settings.get("timeout", 30)) # 获取前端配置的超时秒数
-            # 使用单线程池将数据库查询包装起来，赋予它“可超时”的属性
+            safe_sql = enforce_sql_limit(clean_sql, max_limit=tenant_settings.get("max_limit", 500))
+            timeout_sec = float(tenant_settings.get("timeout", 30)) 
             
             print(f"[安全引擎] 准备连接数据库，当前设定的物理熔断阈值: {timeout_sec} 秒")
             print(f"[执行 SQL] {safe_sql}")
 
             start_time = time.time()
-
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            future = executor.submit(app_state.vn.run_sql, safe_sql)
+            future = executor.submit(tenant_vn.run_sql, safe_sql)
             
             try:
-                # 设定闹钟，如果规定时间内没出结果，立刻引发 TimeoutError
                 df = future.result(timeout=timeout_sec)
-                # 正常跑完，和平关闭线程池
                 executor.shutdown(wait=False) 
-
                 elapsed_time = time.time() - start_time
                 print(f"[性能探针] SQL 执行完毕，实际底层耗时: {elapsed_time:.4f} 秒")
-                
             except concurrent.futures.TimeoutError:
-                # 发生超时
                 executor.shutdown(wait=False, cancel_futures=True) 
                 elapsed_time = time.time() - start_time
                 print(f"[安全引擎] 触发物理熔断，耗时到达 {elapsed_time:.4f} 秒，已被主线程强行拔网线")
@@ -213,15 +213,14 @@ def ask_database(request: AskRequest):
                 "title": "SQL执行失败", "message": f"错误信息：{str(e)}", 
                 "sql": clean_sql, "data": [], "chart_suggestion": None, "suggestions": []
             }
-        df = df.replace({float('nan'): None})
             
+        df = df.replace({float('nan'): None})
         json_data = df.to_dict(orient='records')
 
-        # 设置默认值，防止 LLM 解析失败时兜底
         message = f"为您找到 {len(json_data)} 条数据分析结果："
         suggestions = []
         title = "数据洞察"
-        chart_suggestion = 'table' # 默认改为不画图的表格模式
+        chart_suggestion = 'table' 
         actual_model = target_llm["model"]
         real_prompt_tokens = 0
 
@@ -229,25 +228,18 @@ def ask_database(request: AskRequest):
             sample_keys = list(json_data[0].keys()) if json_data else []
             has_numeric = False
             if json_data:
-                # 遍历第一行数据，只要有一个值是纯数字，就认为具有绘图潜力
                 for k, v in json_data[0].items():
-                    if isinstance(v, (int, float)):
-                        has_numeric = True
-                        break
-                    # 兼容把数字存成字符串的情况 (如 "123.45")
-                    if isinstance(v, str) and v.replace('.', '', 1).isdigit():
+                    if isinstance(v, (int, float)) or (isinstance(v, str) and v.replace('.', '', 1).isdigit()):
                         has_numeric = True
                         break
             
-            current_limit = app_state.settings.get("max_limit", 500)
+            current_limit = tenant_settings.get("max_limit", 500)
             is_truncated = len(json_data) >= current_limit
             
-            # 动态组装数据量文案，如果是截断的，直接在 Prompt 里对大模型拉响红色警报
             count_info = f"共 {len(json_data)} 条"
             if is_truncated:
                 count_info += f"（⚠️警报：由于全局安全阈值，底层数据已被强制截断为 {current_limit} 条。这并非真实的数据库全量！）"
 
-            # 强制告知大模型“物理侦测”和“截断判定”的结果
             llm_prompt = f"""
             用户问题：{request.query} 
             SQL执行结果：{count_info}
@@ -265,22 +257,21 @@ def ask_database(request: AskRequest):
             
             【chart字段极度严苛的红线规则】：
             1. 仅限可选值：table, bar, line, pie
-            2. 【一票否决】：如果【系统物理判定】为“否”（即查出来全是邮箱、姓名、电话、时间等纯文本），【强制】输出 table，绝对禁止画图！
-            3. 【一票否决】：如果用户明确是在查“明细”、“名单”、“列表”或者数据总量只有 1 条，【强制】输出 table！
-            4. 【强烈建议画图】：如果【系统物理判定】为“是”，且含有分类维度（如按月、按国家、按类型的多行汇总数据），请务必选择 bar, line 或 pie 展现你的专业性！
+            2. 【一票否决】：如果【系统物理判定】为“否”，【强制】输出 table，绝对禁止画图！
+            3. 【一票否决】：如果用户明确是在查“明细”、“名单”或数据只有 1 条，【强制】输出 table！
+            4. 【强烈建议画图】：如果【系统物理判定】为“是”，且含有分类维度，请务必选择 bar, line 或 pie！
             """
             
-            response = app_state.client.chat.completions.create(
+            # 使用专属的 new_client 发起请求，不使用全局的 app_state.client，防止并发串库
+            response = new_client.chat.completions.create(
                 model=target_llm["model"], 
                 messages=[{"role": "user", "content": llm_prompt}], 
-                temperature=app_state.settings["temperature"]
+                temperature=tenant_settings.get("temperature", 0.1)
             )
 
             real_prompt_tokens = response.usage.prompt_tokens
             print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
 
-            actual_model = response.model
-            
             # 使用正则安全提取 JSON
             json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
             if json_str:
@@ -288,14 +279,11 @@ def ask_database(request: AskRequest):
                 message = res_dict.get("message", message)
                 suggestions = res_dict.get("suggestions", [])
                 title = res_dict.get("title", title)
-                
-                # 获取大模型判定的图表类型，如果它乱回答就兜底为 table
                 parsed_chart = res_dict.get("chart", "table").lower()
                 chart_suggestion = parsed_chart if parsed_chart in ['bar', 'line', 'pie', 'table'] else 'table'
 
         except Exception as e: 
-            real_prompt_tokens = 0
-            print("AI生成总结和图表建议失败:", str(e)) # 失败不阻断，走默认兜底
+            print("AI生成总结和图表建议失败:", str(e)) 
 
         return {
             "title": title, 
@@ -311,11 +299,12 @@ def ask_database(request: AskRequest):
         raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
 
 @router.post("/api/run_sql")
-def run_sql_direct(request: RunSQLRequest):
+def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"] # 提取绝对安全的租户ID
     try:
-        if not app_state.vn.is_sql_safe(request.sql):
+        if not app_state.get_vn(tenant_id).is_sql_safe(request.sql):
             raise HTTPException(status_code=400, detail="禁止执行包含修改或删除指令的 SQL。")
-        df = app_state.vn.run_sql(request.sql)
+        df = app_state.get_vn(tenant_id).run_sql(request.sql)
         df = df.replace({float('nan'): None})
         json_data = df.to_dict(orient='records')
         chart_suggestion = 'text_only' if len(df) == 1 and len(df.columns) == 1 else 'bar'
@@ -324,18 +313,24 @@ def run_sql_direct(request: RunSQLRequest):
         raise HTTPException(status_code=500, detail=f"SQL 执行报错: {str(e)}")
 
 @router.post("/api/analyze")
-def analyze_data(req: AnalyzeRequest):
-    from core.config import SYSTEM_SETTINGS_TABLE
-    saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
-    default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+def analyze_data(req: AnalyzeRequest, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"]
+    from core.config import SYSTEM_SETTINGS_TABLE, get_default_tenant_settings
+    
+    # 只读取本企业的专属大模型配置
+    tenant_settings = SYSTEM_SETTINGS_TABLE.setdefault(tenant_id, get_default_tenant_settings())
+    saved_llms = tenant_settings.get("saved_llms", [])
+    default_id = tenant_settings.get("default_llm_id", "")
+    
     target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
     if not target_llm:
         target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
+        
     try:
         prompt = f"""你是一个资深的数据商业分析师。\n提问："{req.query}"\n数据：{json.dumps(req.data, ensure_ascii=False)}\n请写一段专业、深度的业务洞察报告。"""
         from openai import OpenAI
         local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
-        analyze_temp = app_state.settings.get("temperature_analyze", 0.2)
+        analyze_temp = tenant_settings.get("temperature_analyze", 0.2)
         response = local_client.chat.completions.create(
             model=target_llm["model"], 
             messages=[{"role": "user", "content": prompt}], 
@@ -345,18 +340,22 @@ def analyze_data(req: AnalyzeRequest):
         raise HTTPException(status_code=500, detail=f"洞察失败: {str(e)}")
 
 @router.post("/api/answer_feedback")
-def answer_feedback(req: AnswerFeedbackRequest):
+def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"]
+    username = current_user["username"] # 强制使用 Token 里的用户名，防伪造
+    
     feedback_type = (req.feedback_type or "").strip().lower()
     if feedback_type not in ["like", "dislike"]:
         raise HTTPException(status_code=400, detail="feedback_type 仅支持 like 或 dislike")
 
     record = {
-        "username": req.username or "default_user",
+        "username": username,
         "query": req.query,
         "answer": req.answer,
         "sql": req.sql,
         "feedback_type": feedback_type,
-        "timestamp": int(time.time())
+        "timestamp": int(time.time()),
+        "tenant_id": tenant_id
     }
 
     with feedback_lock:
@@ -368,17 +367,21 @@ def answer_feedback(req: AnswerFeedbackRequest):
 
     if feedback_type == "like" and req.sql and req.query:
         try:
-            app_state.vn.train(question=req.query, sql=req.sql)
+            app_state.get_vn(tenant_id).train(question=req.query, sql=req.sql)
         except Exception as e:
             print(f"点赞自动学习写入 SQL 经验库失败: {e}")
 
     return {"status": "success", "message": "反馈已记录，后续回答会参考您的偏好"}
 
 @router.get("/api/suggestions")
-def get_dynamic_suggestions(llm_id: str = None):
-    from core.config import SYSTEM_SETTINGS_TABLE
-    saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
-    default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"]
+    from core.config import SYSTEM_SETTINGS_TABLE, get_default_tenant_settings
+    
+    tenant_settings = SYSTEM_SETTINGS_TABLE.setdefault(tenant_id, get_default_tenant_settings())
+    saved_llms = tenant_settings.get("saved_llms", [])
+    default_id = tenant_settings.get("default_llm_id", "")
+    
     target_llm = next((llm for llm in saved_llms if llm["id"] == llm_id), None)
     if not target_llm:
         target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
@@ -390,13 +393,14 @@ def get_dynamic_suggestions(llm_id: str = None):
         {"icon": "⚠️", "title": "异常预警", "desc": "查找低于平均值或状态异常的记录"}
     ]
     try:
-        if not app_state.ACTIVE_DB_NAME:
+        # 使用企业专属的活跃数据库
+        current_db = app_state.active_db_names.get(tenant_id)
+        if not current_db:
             return default_suggestions
 
-        safe_db_name = app_state.ACTIVE_DB_NAME.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
-        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{safe_db_name}.json")
+        safe_db_name = current_db.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
+        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{tenant_id}_{safe_db_name}.json")
         
-        # 1. 查缓存（如果有，瞬间秒回，O(1) 召回）
         if os.path.exists(cache_file):
             with open(cache_file, "r", encoding="utf-8") as f: 
                 cached_suggestions = json.load(f)
@@ -405,29 +409,24 @@ def get_dynamic_suggestions(llm_id: str = None):
             elif len(cached_suggestions) > 0: 
                 return cached_suggestions
 
-        # 2. 如果没缓存（全新的数据库），检查是否配了大模型
-        if not getattr(app_state, 'is_llm_configured', False):
+        if not saved_llms:
             return default_suggestions
 
-        # 3. 放弃依赖 training_data，主动嗅探当前库的真实表名
         schema_summary = ""
         try:
-            # 尝试 MySQL / PostgreSQL
-            df_schema = app_state.vn.run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
+            df_schema = app_state.get_vn(tenant_id).run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
             schema_summary = df_schema.to_string()
         except Exception:
             try:
-                # 尝试 SQLite
-                df_schema = app_state.vn.run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
+                df_schema = app_state.get_vn(tenant_id).run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
                 schema_summary = df_schema.to_string()
             except Exception:
                 schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
 
-        # 4. 请求大模型现场出题
         prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数，可以问一些能够被绘制成图表的多值统计量。"
         from openai import OpenAI
         local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
-        suggest_temp = app_state.settings.get("temperature_suggest", 0.8)
+        suggest_temp = tenant_settings.get("temperature_suggest", 0.8)
         response = local_client.chat.completions.create(
             model=target_llm["model"], 
             messages=[{"role": "user", "content": prompt}], 
@@ -435,7 +434,6 @@ def get_dynamic_suggestions(llm_id: str = None):
         )
         json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
         
-        # 5. 写入缓存并返回
         if json_str:
             suggestions = json.loads(json_str.group(0))
             with open(cache_file, "w", encoding="utf-8") as f: 
@@ -450,43 +448,43 @@ def get_dynamic_suggestions(llm_id: str = None):
     
 
 @router.post("/api/refresh_suggestions")
-async def refresh_suggestions(req: RefreshSuggestionsRequest):
+async def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"]
     try:
-        from core.config import SYSTEM_SETTINGS_TABLE
-        saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
-        default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+        from core.config import SYSTEM_SETTINGS_TABLE, get_default_tenant_settings
+        tenant_settings = SYSTEM_SETTINGS_TABLE.setdefault(tenant_id, get_default_tenant_settings())
+        saved_llms = tenant_settings.get("saved_llms", [])
+        default_id = tenant_settings.get("default_llm_id", "")
+        
         target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
         if not target_llm:
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
             
-        current_db = app_state.ACTIVE_DB_NAME
+        current_db = app_state.active_db_names.get(tenant_id)
         if not current_db:
             raise HTTPException(status_code=400, detail="未连接任何数据库")
 
         print(f"🚀 正在强制请求大模型为 {current_db} 重新生成推荐问题...")
         
-        # 优先读取“数据资产管家”中已挂载的表结构 (DDL)
         schema_summary = ""
         try:
-            training_data = app_state.vn.get_training_data()
+            training_data = app_state.get_vn(tenant_id).get_training_data()
             if not training_data.empty:
                 ddl_df = training_data[training_data['training_data_type'] == 'ddl']
                 if not ddl_df.empty:
-                    # 只提取管理员精准挂载的表结构发给大模型
                     schema_summary = "\n".join(ddl_df['content'].tolist())[:4000]
                     print("✅ 探测到管理员已挂载精准资产，将基于已挂载的表生成推荐问题！")
         except Exception:
             pass
 
-        # 如果没有挂载任何数据资产，执行底层的全局全库嗅探 (回退机制)
         if not schema_summary:
             print("⚠️ 未探测到挂载资产，执行全局底层嗅探...")
             try:
-                df_schema = app_state.vn.run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
+                df_schema = app_state.get_vn(tenant_id).run_sql("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20")
                 schema_summary = df_schema.to_string()
             except Exception:
                 try:
-                    df_schema = app_state.vn.run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
+                    df_schema = app_state.get_vn(tenant_id).run_sql("SELECT name FROM sqlite_master WHERE type='table' LIMIT 20")
                     schema_summary = df_schema.to_string()
                 except Exception:
                     schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
@@ -494,7 +492,7 @@ async def refresh_suggestions(req: RefreshSuggestionsRequest):
         prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数，可以问一些能够被绘制成图表的多值统计量。"
         from openai import OpenAI
         local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
-        suggest_temp = app_state.settings.get("temperature_suggest", 0.8)
+        suggest_temp = tenant_settings.get("temperature_suggest", 0.8)
         response = local_client.chat.completions.create(
             model=target_llm["model"],
             messages=[{"role": "user", "content": prompt}],
@@ -510,13 +508,12 @@ async def refresh_suggestions(req: RefreshSuggestionsRequest):
         
         safe_db_name = current_db.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
         import os
-        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{safe_db_name}.json")
+        # 缓存文件名必须加上 tenant_id 防止不同租户覆盖
+        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{tenant_id}_{safe_db_name}.json")
         
-        # 写入物理硬盘，确保新窗口能读到！
         with open(cache_file, "w", encoding="utf-8") as f:
             json.dump(questions_list, f, ensure_ascii=False, indent=2)
             
-        # 洗牌并返回给当前页面 4 个
         import random
         return {"status": "success", "data": random.sample(questions_list, min(4, len(questions_list)))}
         
@@ -525,25 +522,25 @@ async def refresh_suggestions(req: RefreshSuggestionsRequest):
     
 
 @router.post("/api/extract_rule")
-def extract_business_rule(req: ExtractRuleRequest):
+def extract_business_rule(req: ExtractRuleRequest, current_user: dict = Depends(get_current_user)):
+    tenant_id = current_user["tenant_id"]
+    username = current_user["username"] # 使用绝对安全的用户名
+    
     try:
-        from core.config import SYSTEM_SETTINGS_TABLE
-        from core.state import app_state  # 确保引入了 app_state
+        from core.config import SYSTEM_SETTINGS_TABLE, get_default_tenant_settings
+        tenant_settings = SYSTEM_SETTINGS_TABLE.setdefault(tenant_id, get_default_tenant_settings())
 
-        saved_llms = SYSTEM_SETTINGS_TABLE.get("saved_llms", [])
-        default_id = SYSTEM_SETTINGS_TABLE.get("default_llm_id", "")
+        saved_llms = tenant_settings.get("saved_llms", [])
+        default_id = tenant_settings.get("default_llm_id", "")
         target_llm = next((llm for llm in saved_llms if llm["id"] == req.llm_id), None)
         if not target_llm:
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
 
-        # 将最近的对话记录拼接成文本供 AI 阅读 (最多回溯 8 条防超载)
-        # 加上角色中括号，强化对话边界感，利于跨气泡解析
         chat_text = "\n".join([
             f"[{m.get('role', 'unknown')}]: {m.get('content') or m.get('message') or ''}"
             for m in req.history[-8:]
         ])
 
-        # 强制跨轮次解析与 JSON 数组分离输出的 Prompt
         prompt = f"""
         你是一个严谨的数据资产管理员。请阅读以下用户与AI的最近对话记录：
         {chat_text}
@@ -570,34 +567,31 @@ def extract_business_rule(req: ExtractRuleRequest):
         response = local_client.chat.completions.create(
             model=target_llm["model"],
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.1 # 极低温度保证严谨
+            temperature=0.1 
         )
 
         result_text = response.choices[0].message.content.strip()
-        # 使用正则安全提取 JSON 数组，防止大模型在前后加废话
         json_match = re.search(r'\[.*\]', result_text, re.DOTALL)
         if not json_match:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或 AI 输出格式异常。")
 
         rules_list = json.loads(json_match.group())
         
-        # 拦截：如果 AI 觉得没有规则，或者超出了记忆范围
         if not rules_list:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或对话已超出记忆范围。")
             
-        # 成功提炼！遍历所有规则，独立调用 Vanna 存入 doc 知识库
         added_rules = []
         for rule in rules_list:
             rule_name = rule.get("rule_name", "业务规则")
             rule_content = rule.get("rule_content", "")
             
-            prefix = f"[USER:{req.username}]" if req.scope == "personal" else "[GLOBAL]"
+            # 强制使用 Token 里的真实 username 拼装规则前缀
+            prefix = f"[USER:{username}]" if req.scope == "personal" else "[GLOBAL]"
             rule_text = f"{prefix} {rule_name}: {rule_content}"
 
-            app_state.vn.train(documentation=rule_text)
+            app_state.get_vn(tenant_id).train(documentation=rule_text)
             added_rules.append(rule_text)
 
-        # 返回 "rules" 数组，与前端修改后的代码完全对应
         return {
             "status": "success",
             "message": "提炼成功",
