@@ -7,6 +7,7 @@ SQLALCHEMY_DATABASE_URL = "sqlite:///./saas_production.db"
 
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL, 
+    # check_same_thread 是 SQLite 特有的参数，MySQL 不需要
     connect_args={"check_same_thread": False} if "sqlite" in SQLALCHEMY_DATABASE_URL else {}
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

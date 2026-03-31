@@ -93,3 +93,15 @@ class CreateTenantRequest(BaseModel):
     new_tenant_id: str        # 新企业标识 (如: tenant_aliyun)
     root_username: str        # 分配给该企业的超级管理员账号
     root_password: str        # 初始密码
+
+class SessionSyncRequest(BaseModel):
+    id: str
+    title: str
+    db_name: str
+    messages: list = []
+
+class DashboardSyncRequest(BaseModel):
+    id: str
+    name: str
+    db_name: str
+    items: list = []

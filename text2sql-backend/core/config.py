@@ -60,16 +60,16 @@ def get_default_tenant_settings():
     }
 
 
-# 系统用户表
-SYSTEM_USERS_TABLE = {
-    "xiaofeng_admin": {"password": "xiaofeng", "role": "platform_admin", "tenant_id": "SYSTEM"},
+# # 系统用户表
+# SYSTEM_USERS_TABLE = {
+#     "xiaofeng_admin": {"password": "xiaofeng", "role": "platform_admin", "tenant_id": "SYSTEM"},
 
-    "admin": {"password": "admin123", "role": "admin", "tenant_id": "default_tenant"},
-    "workspace": {"password": "work123", "role": "workspace_admin", "tenant_id": "default_tenant"},
-    "user": {"password": "user123", "role": "user", "tenant_id": "default_tenant"}
-}
+#     "admin": {"password": "admin123", "role": "admin", "tenant_id": "default_tenant"},
+#     "workspace": {"password": "work123", "role": "workspace_admin", "tenant_id": "default_tenant"},
+#     "user": {"password": "user123", "role": "user", "tenant_id": "default_tenant"}
+# }
 
-# 装载
-SYSTEM_SETTINGS_TABLE = {
-    "default_tenant": get_default_tenant_settings()
-}
+# # 装载
+# SYSTEM_SETTINGS_TABLE = {
+#     "default_tenant": get_default_tenant_settings()
+# }

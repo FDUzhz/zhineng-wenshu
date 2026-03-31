@@ -20,6 +20,7 @@ class ChatSession(Base):
     __tablename__ = "chat_sessions"
     id = Column(String(100), primary_key=True)
     title = Column(String(200))
+    db_name = Column(String(200))
     username = Column(String(50), ForeignKey("users.username"))
     tenant_id = Column(String(50), ForeignKey("tenants.id"))
     messages = Column(JSON, default=[]) # 存储该会话的所有对话列表
@@ -29,6 +30,7 @@ class Dashboard(Base):
     __tablename__ = "dashboards"
     id = Column(String(100), primary_key=True)
     name = Column(String(200))
+    db_name = Column(String(200))
     username = Column(String(50), ForeignKey("users.username"))
     tenant_id = Column(String(50), ForeignKey("tenants.id"))
     items = Column(JSON, default=[]) # 存放图表小部件的布局和数据源

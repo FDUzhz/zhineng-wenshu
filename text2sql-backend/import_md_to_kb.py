@@ -4,16 +4,23 @@
 import re
 import os
 from core.vanna_custom import CustomizedVanna
-from core.config import DEFAULT_MODEL_NAME
+from core.config import DEFAULT_MODEL_NAME, DATA_DIR
 
 # ================= 配置区域 =================
-# 1. Markdown 文件路径
+# 1. 租户与数据库信息 (适配最新的多租户隔离架构)
+TENANT_ID = "default_tenant"  # 默认体验租户账号
+DB_TYPE = "mysql"             # 数据库类型
+DB_NAME = "fengling20191112"            # 你的目标数据库名
+
+# 2. Markdown 文件路径
 FILE_NAME = 'afe-fengling-all-views.md'
 MD_FILE_DIR = "./experience" 
 MD_FILE_PATH = os.path.join(MD_FILE_DIR, FILE_NAME)
 
-# 2. 目标数据库的 ChromaDB 物理隔离仓路径
-VECTOR_DB_PATH = os.path.join("./data", "chroma_db_mysql_fengling20191112")
+# 3. 动态拼接真实的 ChromaDB 物理隔离仓路径
+# 格式: chroma_db_default_tenant_mysql_fl2019
+SAFE_DB_NAME = f"{DB_TYPE}_{DB_NAME}".replace(".", "_").replace("-", "_")
+VECTOR_DB_PATH = os.path.join(DATA_DIR, f"chroma_db_{TENANT_ID}_{SAFE_DB_NAME}")
 # ============================================
 
 def process_and_train():
@@ -22,15 +29,13 @@ def process_and_train():
         return
 
     print(f"正在加载 Vanna 向量库: {VECTOR_DB_PATH} ...")
-    vn = CustomizedVanna(config={'model': DEFAULT_MODEL_NAME, 'path': VECTOR_DB_PATH})
+    # 必须带上 dialect 参数，否则 Vanna 底层可能会报错
+    vn = CustomizedVanna(config={'model': DEFAULT_MODEL_NAME, 'dialect': DB_TYPE, 'path': VECTOR_DB_PATH})
 
     with open(MD_FILE_PATH, 'r', encoding='utf-8') as f:
         content = f.read()
 
     # 正则捕获
-    # 解释：
-    # 1. `(### \s*\d+\.\d+.*?)`：匹配以 "### 1.1" 开头的块，.*? 采用非贪婪模式提取正文
-    # 2. `(?=\n\s*---|\n\s*## |\n\s*### |\Z)`：关键断言！只要碰到横线 "---"、大标题 "## "、下一个视图 "### " 或文件结尾，就立刻停止捕获！完美切断尾巴！
     pattern = re.compile(r'(### \s*\d+\.\d+.*?(?=\n\s*---|\n\s*## |\n\s*### |\Z))', re.DOTALL | re.MULTILINE)
     
     chunks = pattern.findall(content)
@@ -54,8 +59,11 @@ def process_and_train():
         print(f"正在灌入知识: {title_line} ...")
         
         try:
+            # 加上 [GLOBAL] 前缀！这样后端的 chat.py 才能跨越隔离机制，读取到这些全局业务规则
+            global_chunk = f"[GLOBAL]\n{chunk}"
+            
             # 将 Markdown 块打入 ChromaDB
-            vn.train(documentation=chunk)
+            vn.train(documentation=global_chunk)
             success_count += 1
         except Exception as e:
             print(f"灌入失败 {title_line}: {e}")
