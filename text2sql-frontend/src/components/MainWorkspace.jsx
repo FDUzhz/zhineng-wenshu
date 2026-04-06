@@ -4,7 +4,7 @@ import { Input, Button, Spin, Modal, Checkbox,
 import { 
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
-  LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled } from '@ant-design/icons';
+  LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
 import ReactMarkdown from 'react-markdown';
@@ -303,6 +303,33 @@ export default function MainWorkspace({
     const newHistory = messages.slice(0, msgIndex);
     setEditingMsgId(null);
     handleSend(editContent, newHistory);
+  };
+
+  const handleCopyText = async (text) => {
+    const content = String(text || '').trim();
+    if (!content) {
+      message.warning('没有可复制的内容');
+      return;
+    }
+
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(content);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = content;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      message.success('已复制到剪贴板');
+    } catch (e) {
+      message.error('复制失败，请手动复制');
+    }
   };
 
   const handleRegenerate = (systemMsgId) => {
@@ -690,14 +717,6 @@ export default function MainWorkspace({
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           {/* 核心修正：用户的提问退回使用普通文本展示，避免将其当做 Markdown 解析 */}
                           <span>{item.message || item.content}</span>
-                          <EditOutlined 
-                            style={{ cursor: 'pointer', opacity: 0.8, fontSize: '14px' }} 
-                            onClick={() => {
-                              setEditingMsgId(item.id);
-                              setEditContent(item.message || item.content);
-                            }}
-                            title="编辑并重新提问"
-                          />
                         </div>
                       )
                     ) : (
@@ -709,6 +728,32 @@ export default function MainWorkspace({
                       </div>
                     )}
                   </div>
+
+                  {item.role === 'user' && editingMsgId !== item.id && (
+                    <div style={{ width: '100%', display: 'flex', justifyContent: 'flex-end', marginTop: '8px', gap: '8px' }}>
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<CopyOutlined />}
+                        onClick={() => handleCopyText(item.message || item.content)}
+                        style={{ color: '#888', fontSize: '13px' }}
+                      >
+                        复制
+                      </Button>
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<EditOutlined />}
+                        onClick={() => {
+                          setEditingMsgId(item.id);
+                          setEditContent(item.message || item.content);
+                        }}
+                        style={{ color: '#888', fontSize: '13px' }}
+                      >
+                        重新编辑
+                      </Button>
+                    </div>
+                  )}
 
                   {item.sql && (
                     <div style={{ marginTop: '12px', width: '100%', minWidth: '600px' }}>

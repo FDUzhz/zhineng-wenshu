@@ -733,7 +733,7 @@ export default function App() {
       
       message.loading({ content: '资产挂载成功！正在重新生成推荐问题...', key: 'refreshSugg', duration: 0 });
       try {
-        await axios.post(`${API_BASE}/api/refresh_suggestions`);
+        await axios.post(`${API_BASE}/api/refresh_suggestions`, {});
         message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 });
       } catch (e) {
         message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 });
@@ -971,6 +971,9 @@ export default function App() {
             <div style={{ color: '#888', marginTop: 8 }}>自然语言驱动的新一代商业智能</div>
           </div>
           <Form form={loginForm} layout="vertical" onFinish={handleLogin}>
+            <Form.Item name="tenant_id">
+              <Input size="large" placeholder="企业标识 (普通用户必填；xiaofeng_admin 可留空)" />
+            </Form.Item>
             <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
               <Input prefix={<UserOutlined style={{ color: '#bfbfbf' }} />} size="large" placeholder="账号 (admin / workspace / user)" />
             </Form.Item>
@@ -1109,7 +1112,7 @@ export default function App() {
 
         <div style={{ marginBottom: 16, padding: '12px', background: '#fafafa', borderRadius: 8, border: '1px solid #f0f0f0' }}>
           <div style={{ fontWeight: 600, marginBottom: 8 }}>已保存数据源（支持快速切换）</div>
-          <Space.Compact style={{ width: '100%' }}>
+          <div style={{ marginBottom: '12px' }}>
             <Select
               value={defaultDataSourceId || undefined}
               placeholder="请选择已保存数据源"
@@ -1120,12 +1123,14 @@ export default function App() {
                 label: `${s.name} (${String(s.db_type || '').toUpperCase()})`
               }))}
             />
+          </div>
+          <Space wrap style={{ width: '100%' }}>
             <Button onClick={() => handleFillSourceToForm(defaultDataSourceId)} disabled={!defaultDataSourceId}>填充表单</Button>
             <Button type="primary" onClick={() => handleSwitchDataSource(defaultDataSourceId)} disabled={!defaultDataSourceId} loading={isConnectingDB}>一键切换</Button>
             <Popconfirm title="确认删除该数据源吗？" onConfirm={() => handleDeleteDataSource(defaultDataSourceId)} okText="删除" cancelText="取消" disabled={!defaultDataSourceId}>
               <Button danger disabled={!defaultDataSourceId}>删除</Button>
             </Popconfirm>
-          </Space.Compact>
+          </Space>
         </div>
 
         <Form form={configForm} layout="vertical" onFinish={handleConnectRealDB}>

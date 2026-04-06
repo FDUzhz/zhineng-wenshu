@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from schemas.payloads import DBConnectRequest, TrainTablesRequest, DataSourceSwitchRequest, SystemSettingsRequest
 from core.state import app_state
-from core.vanna_custom import CustomizedVanna
+from core.vanna_custom import CustomizedVanna, normalize_customer_id
 from core.security import get_current_user
 
 # 💡 引入数据库引擎
@@ -365,6 +365,14 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         real_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         tenant_vn.client = real_client
         tenant_vn.config['model'] = target_llm["model"]
+        
+        # 💡 注入数据隔离条件
+        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        if normalized_customer_id:
+            tenant_vn.config['isolation_customer_id'] = normalized_customer_id
+            tenant_vn.isolation_customer_id = normalized_customer_id
+            tenant_vn.config['isolation_field_name'] = 'CustomerId'
+            tenant_vn.isolation_field_name = 'CustomerId'
 
         # --- 清理历史记忆 ---
         training_data = tenant_vn.get_training_data()

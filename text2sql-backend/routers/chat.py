@@ -10,6 +10,7 @@ from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshS
 from core.state import app_state
 from core.config import DATA_DIR, get_default_tenant_settings
 from core.security import get_current_user
+from core.vanna_custom import normalize_customer_id
 
 # 💡 引入数据库引擎
 from core.db import get_db
@@ -78,6 +79,74 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
     print(f"[安全防御] 拦截到无限制查询，已自动追加 LIMIT {max_limit}")
     return f"{clean_sql} LIMIT {max_limit}"
 
+
+def _extract_table_refs_for_isolation(sql: str) -> list[str]:
+    """提取 FROM/JOIN 里的表引用或别名，用于补齐 t.CustomerId 过滤。"""
+    refs = []
+    keywords = {
+        "on", "where", "join", "left", "right", "inner", "outer", "full",
+        "group", "order", "limit", "having", "union"
+    }
+    pattern = re.compile(
+        r'(?is)\b(?:FROM|JOIN)\s+([`"\[\]\w\.]+)(?:\s+(?:AS\s+)?([`"\[\]\w]+))?'
+    )
+
+    for m in pattern.finditer(sql):
+        table_name = (m.group(1) or "").strip()
+        alias = (m.group(2) or "").strip()
+        alias_lower = alias.lower().strip('`"[]') if alias else ""
+        if alias and alias_lower not in keywords:
+            refs.append(alias)
+        else:
+            # 使用表名最后一段（去掉 schema. 前缀）作为引用
+            refs.append(table_name.split(".")[-1])
+
+    # 保持顺序去重
+    seen = set()
+    ordered = []
+    for r in refs:
+        key = r.lower()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(r)
+    return ordered
+
+
+def enforce_customer_isolation(sql: str, customer_id: str, field_name: str = "CustomerId") -> str:
+    """在 SQL 缺失隔离条件时自动补齐，尽量覆盖主表和 JOIN 表。"""
+    if not customer_id:
+        return sql
+
+    clean_sql = sql.strip().rstrip(";")
+    if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE):
+        return sql
+
+    escaped_customer_id = str(customer_id).replace("'", "''")
+    table_refs = _extract_table_refs_for_isolation(clean_sql)
+
+    if table_refs:
+        conditions = [f"{ref}.{field_name} = '{escaped_customer_id}'" for ref in table_refs]
+    else:
+        conditions = [f"{field_name} = '{escaped_customer_id}'"]
+
+    isolation_clause = " AND ".join(conditions)
+
+    if re.search(r'\bWHERE\b', clean_sql, re.IGNORECASE):
+        # 直接在已有 WHERE 后面补上隔离条件
+        return re.sub(
+            r'(?is)\bWHERE\b',
+            f"WHERE {isolation_clause} AND ",
+            clean_sql,
+            count=1,
+        )
+
+    # 无 WHERE：插到 GROUP BY / ORDER BY / HAVING / LIMIT / UNION 之前
+    m = re.search(r'(?is)\b(GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION)\b', clean_sql)
+    if m:
+        return f"{clean_sql[:m.start()].rstrip()} WHERE {isolation_clause} {clean_sql[m.start():].lstrip()}"
+
+    return f"{clean_sql} WHERE {isolation_clause}"
+
 @router.post("/api/ask")
 def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
@@ -104,6 +173,15 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         tenant_vn.client = new_client
         tenant_vn.model = target_llm["model"]
         tenant_vn.config['model'] = target_llm["model"]
+        
+        # 💡 强约束：隔离值始终与 Tenant ID 对齐
+        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        if normalized_customer_id:
+            tenant_vn.config['isolation_customer_id'] = normalized_customer_id
+            tenant_vn.isolation_customer_id = normalized_customer_id
+            tenant_vn.config['isolation_field_name'] = 'CustomerId'
+            tenant_vn.isolation_field_name = 'CustomerId'
+            print(f"[数据隔离] 已为租户 {tenant_id} 注入隔离条件：CustomerId = {normalized_customer_id}")
 
         context_lines = []
         for m in request.history[-tenant_settings.get("context_len", 4):]:
@@ -194,17 +272,27 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         if not tenant_vn.is_sql_safe(clean_sql): 
             return {"message": clean_sql, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
 
-        # TODO  
-        # if tenant_id not in clean_sql:
-        #     print(f"[🚨 严重安全警报] 越权查询拦截！AI 漏写了隔离条件。恶意 SQL: {clean_sql}")
-        #     return {
-        #         "title": "数据安全拦截", 
-        #         "message": "系统检测到本次查询可能涉及跨企业越权风险，为保护数据安全，底层安全网关已物理拦截本次查询！请尝试在提问中限定范围，或重试。",
-        #         "sql": clean_sql, 
-        #         "data": [], 
-        #         "chart_suggestion": "text_only", 
-        #         "suggestions": []
-        #     }
+        # 【数据隔离强制验证】确保 SQL 包含正确的 CustomerId 过滤条件
+        if normalized_customer_id:
+            if not tenant_vn.validate_isolation(clean_sql):
+                auto_fixed_sql = enforce_customer_isolation(clean_sql, normalized_customer_id, field_name="CustomerId")
+                if tenant_vn.validate_isolation(auto_fixed_sql):
+                    print("[安全网关] 发现 SQL 漏写隔离条件，已自动补齐 CustomerId 过滤。")
+                    print(f"原始 SQL: {clean_sql}")
+                    print(f"修正 SQL: {auto_fixed_sql}")
+                    clean_sql = auto_fixed_sql
+                else:
+                    print(f"[🚨 严重安全警报] 越权查询拦截！AI 漏写了隔离条件。")
+                    print(f"期望条件: CustomerId = {normalized_customer_id}")
+                    print(f"生成的 SQL: {clean_sql}")
+                    return {
+                        "title": "🔒 数据安全拦截", 
+                        "message": f"系统检测到本次查询未包含必要的数据隔离条件（CustomerId = '{normalized_customer_id}'）。为保护数据安全，后端安全网关已物理拦截本次查询！\n\n**建议：**\n1. 确保您的问题包含客户范围的隐含信息。\n2. 或者尝试重新提问时明确指出要查询的范围。\n3. 如问题仍未解决，请联系系统管理员。",
+                        "sql": clean_sql, 
+                        "data": [], 
+                        "chart_suggestion": "text_only", 
+                        "suggestions": []
+                    }
         
         try:
             safe_sql = enforce_sql_limit(clean_sql, max_limit=tenant_settings.get("max_limit", 500))
@@ -323,12 +411,37 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
 
 @router.post("/api/run_sql")
-def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_current_user)):
+def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"] 
     try:
-        if not app_state.get_vn(tenant_id).is_sql_safe(request.sql):
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        tenant_vn = app_state.get_vn(tenant_id)
+        
+        # 注入隔离条件
+        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        if normalized_customer_id:
+            tenant_vn.config['isolation_customer_id'] = normalized_customer_id
+            tenant_vn.isolation_customer_id = normalized_customer_id
+            tenant_vn.config['isolation_field_name'] = 'CustomerId'
+            tenant_vn.isolation_field_name = 'CustomerId'
+        
+        if not tenant_vn.is_sql_safe(request.sql):
             raise HTTPException(status_code=400, detail="禁止执行包含修改或删除指令的 SQL。")
-        df = app_state.get_vn(tenant_id).run_sql(request.sql)
+        
+        # 验证隔离条件
+        if normalized_customer_id:
+            if not tenant_vn.validate_isolation(request.sql):
+                auto_fixed_sql = enforce_customer_isolation(request.sql, normalized_customer_id, field_name="CustomerId")
+                if tenant_vn.validate_isolation(auto_fixed_sql):
+                    print("[安全网关] 直接执行 SQL 漏写隔离条件，已自动补齐 CustomerId 过滤。")
+                    request.sql = auto_fixed_sql
+                else:
+                    raise HTTPException(
+                        status_code=403, 
+                        detail=f"❌ 安全拦截：您的 SQL 必须包含数据隔离条件 CustomerId = '{normalized_customer_id}'。\n\n这是为了保护数据安全，所有查询都必须明确限定在当前租户范围内。"
+                    )
+        
+        df = tenant_vn.run_sql(request.sql)
         df = df.replace({float('nan'): None})
         json_data = df.to_dict(orient='records')
         chart_suggestion = 'text_only' if len(df) == 1 and len(df.columns) == 1 else 'bar'

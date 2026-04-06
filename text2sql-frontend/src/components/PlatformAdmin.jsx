@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col } from 'antd';
-import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined } from '@ant-design/icons';
+import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col, Popconfirm } from 'antd';
+import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined, EditOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import API_BASE from '../config';
 
@@ -11,7 +11,10 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
   const [tenants, setTenants] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isModalVisible, setIsModalVisible] = useState(false);
+  const [isEditModalVisible, setIsEditModalVisible] = useState(false);
+  const [editingTenant, setEditingTenant] = useState(null);
   const [form] = Form.useForm();
+  const [editForm] = Form.useForm();
 
   const fetchTenants = async () => {
     setIsLoading(true);
@@ -41,6 +44,58 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     }
   };
 
+  const handleOpenEdit = (record) => {
+    setEditingTenant(record);
+    editForm.setFieldsValue({
+      name: record.name || '',
+      root_username: record.root_user || '',
+      root_password: ''
+    });
+    setIsEditModalVisible(true);
+  };
+
+  const handleUpdateTenant = async (values) => {
+    if (!editingTenant) return;
+    try {
+      const payload = {
+        name: values.name,
+        root_username: values.root_username,
+      };
+      if (values.root_password && values.root_password.trim()) {
+        payload.root_password = values.root_password;
+      }
+
+      const res = await axios.put(`${API_BASE}/api/platform/tenants/${editingTenant.tenant_id}`, payload);
+      message.success(res.data.message || '企业信息更新成功');
+      setIsEditModalVisible(false);
+      setEditingTenant(null);
+      editForm.resetFields();
+      fetchTenants();
+    } catch (error) {
+      message.error(error.response?.data?.detail || '更新失败');
+    }
+  };
+
+  const handleDeleteTenant = async (tenantId) => {
+    try {
+      const res = await axios.delete(`${API_BASE}/api/platform/tenants/${tenantId}`);
+      message.success(res.data.message || '企业已停用');
+      fetchTenants();
+    } catch (error) {
+      message.error(error.response?.data?.detail || '停用失败');
+    }
+  };
+
+  const handleRestoreTenant = async (tenantId) => {
+    try {
+      const res = await axios.post(`${API_BASE}/api/platform/tenants/${tenantId}/restore`);
+      message.success(res.data.message || '企业已恢复');
+      fetchTenants();
+    } catch (error) {
+      message.error(error.response?.data?.detail || '恢复失败');
+    }
+  };
+
   return (
     <Layout style={{ minHeight: '100vh', background: '#f0f2f5' }}>
       <Header style={{ background: '#001529', padding: '0 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -58,7 +113,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
         <Row gutter={24} style={{ marginBottom: 24 }}>
           <Col span={8}>
             <Card bordered={false} style={{ borderRadius: 12, boxShadow: '0 2px 8px rgba(0,0,0,0.05)' }}>
-              <Statistic title="已入驻企业 (Tenants)" value={tenants.length} prefix={<GlobalOutlined style={{ color: '#1677ff' }} />} />
+              <Statistic title="已入驻企业 (Tenants)" value={tenants.filter(t => !t.is_deleted).length} prefix={<GlobalOutlined style={{ color: '#1677ff' }} />} />
             </Card>
           </Col>
           <Col span={8}>
@@ -81,9 +136,40 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
             pagination={{ pageSize: 10 }}
             columns={[
               { title: '企业隔离标识 (Tenant ID)', dataIndex: 'tenant_id', render: t => <strong style={{ fontFamily: 'monospace', color: '#1677ff' }}>{t}</strong> },
+              { title: '企业名称', dataIndex: 'name', render: t => t || <span style={{ color: '#999' }}>未设置</span> },
               { title: '企业超管账号', dataIndex: 'root_user', render: t => <Tag color="red">{t}</Tag> },
               { title: '员工规模', dataIndex: 'user_count', render: c => <span>{c} 人</span> },
               { title: 'AI 引擎状态', dataIndex: 'llm_configured', render: isReady => isReady ? <Tag color="success">已配置</Tag> : <Tag color="warning">未配置</Tag> },
+              { title: '租户状态', dataIndex: 'is_deleted', render: (v, r) => v ? <Tag color="error">已停用{r.deleted_at ? ` (${r.deleted_at.slice(0, 19).replace('T', ' ')})` : ''}</Tag> : <Tag color="success">正常</Tag> },
+              {
+                title: '操作',
+                key: 'actions',
+                render: (_, record) => (
+                  <Space>
+                    <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEdit(record)} disabled={record.is_deleted}>
+                      编辑
+                    </Button>
+                    {record.is_deleted ? (
+                      <Button size="small" type="primary" icon={<ReloadOutlined />} onClick={() => handleRestoreTenant(record.tenant_id)}>
+                        恢复
+                      </Button>
+                    ) : (
+                      <Popconfirm
+                        title="确认停用该企业？"
+                        description={`停用后该企业将无法登录，但数据会保留：${record.tenant_id}`}
+                        okText="确认停用"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => handleDeleteTenant(record.tenant_id)}
+                      >
+                        <Button size="small" danger icon={<DeleteOutlined />}>
+                          停用
+                        </Button>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                )
+              },
             ]}
           />
         </Card>
@@ -98,6 +184,30 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
           <Form.Item label="交付给客户的超管账号 (如 admin_bytedance)" name="root_username" rules={[{ required: true }]}><Input size="large" /></Form.Item>
           <Form.Item label="初始密码" name="root_password" rules={[{ required: true }]}><Input.Password size="large" /></Form.Item>
           <Button type="primary" htmlType="submit" block size="large" style={{ background: '#faad14', borderColor: '#faad14', color: '#000', fontWeight: 'bold' }}>开通新企业</Button>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`编辑企业客户：${editingTenant?.tenant_id || ''}`}
+        open={isEditModalVisible}
+        onCancel={() => {
+          setIsEditModalVisible(false);
+          setEditingTenant(null);
+          editForm.resetFields();
+        }}
+        footer={null}
+      >
+        <Form form={editForm} layout="vertical" onFinish={handleUpdateTenant}>
+          <Form.Item label="企业名称" name="name">
+            <Input size="large" placeholder="选填" />
+          </Form.Item>
+          <Form.Item label="企业超管账号" name="root_username" rules={[{ required: true, message: '请输入超管账号' }]}>
+            <Input size="large" />
+          </Form.Item>
+          <Form.Item label="重置超管密码（留空则不修改）" name="root_password">
+            <Input.Password size="large" placeholder="留空表示保持原密码" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" block size="large">保存修改</Button>
         </Form>
       </Modal>
     </Layout>
