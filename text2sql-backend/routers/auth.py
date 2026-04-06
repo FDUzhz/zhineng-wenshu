@@ -20,11 +20,12 @@ def _tenant_deleted_meta(tenant: Tenant):
 
 @router.post("/api/login")
 async def system_login(req: LoginRequest, db: Session = Depends(get_db)):
-    # 平台管理员免填企业标识；其他用户必须传 tenant_id
-    if req.username == "xiaofeng_admin" and not req.tenant_id:
+    # 平台管理员账号允许填写或留空 tenant_id，统一按 SYSTEM 租户鉴权
+    if req.username == "xiaofeng_admin":
         user = db.query(User).filter(
             User.username == req.username,
-            User.role == "platform_admin"
+            User.role == "platform_admin",
+            User.tenant_id == "SYSTEM"
         ).first()
     else:
         if not req.tenant_id:

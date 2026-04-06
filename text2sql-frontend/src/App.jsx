@@ -379,7 +379,12 @@ export default function App() {
 
   const handleLogin = async (values) => {
     try {
-      const response = await axios.post(`${API_BASE}/api/login`, values);
+      const payload = { ...values };
+      if (payload.username === 'xiaofeng_admin') {
+        delete payload.tenant_id;
+      }
+
+      const response = await axios.post(`${API_BASE}/api/login`, payload);
       const userObj = { 
         username: response.data.username, 
         role: response.data.role,
