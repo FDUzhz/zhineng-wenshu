@@ -135,6 +135,9 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"{db_type}: {source.get('database')}"
         app_state.active_db_types[tenant_id] = db_type
+    except HTTPException:
+        # 保留业务层显式抛出的状态码（如 400 参数错误），避免被统一包装成 500
+        raise
     except Exception as e:
         if vector_db_path and os.path.exists(vector_db_path):
             shutil.rmtree(vector_db_path, ignore_errors=True)

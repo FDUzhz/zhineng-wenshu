@@ -181,7 +181,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
         </div>
         <Form form={form} layout="vertical" onFinish={handleCreateTenant}>
           <Form.Item label="新企业唯一标识" name="new_tenant_id" rules={[{ required: true }]}><Input size="large" /></Form.Item>
-          <Form.Item label="交付给客户的超管账号 (如 admin_bytedance)" name="root_username" rules={[{ required: true }]}><Input size="large" /></Form.Item>
+          <Form.Item label="交付给客户的超管账号 (如 admin)" name="root_username" rules={[{ required: true }]}><Input size="large" /></Form.Item>
           <Form.Item label="初始密码" name="root_password" rules={[{ required: true }]}><Input.Password size="large" /></Form.Item>
           <Button type="primary" htmlType="submit" block size="large" style={{ background: '#faad14', borderColor: '#faad14', color: '#000', fontWeight: 'bold' }}>开通新企业</Button>
         </Form>

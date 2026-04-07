@@ -21,10 +21,6 @@ suggestions_cache_*.json
 *.pem
 *.key
 
-# 本地运行数据库（含租户 AI 配置/密钥）
-text2sql-backend/saas_production.db
-text2sql-backend/saas_production.db-*
-saas_production.db.backup
 
 # ==========================================
 # 3. Python 运行时与缓存

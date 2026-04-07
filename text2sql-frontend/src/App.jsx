@@ -681,7 +681,9 @@ export default function App() {
           openAssetManager(newDbNameStr);
         }
       }, 500);
-    } catch (error) { message.error(`配置失败`); }
+    } catch (error) {
+      message.error(error.response?.data?.detail || `配置失败`);
+    }
     finally { setIsConnectingDB(false); }
   };
 

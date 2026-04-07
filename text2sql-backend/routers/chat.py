@@ -122,6 +122,19 @@ def enforce_customer_isolation(sql: str, customer_id: str, field_name: str = "Cu
         return sql
 
     escaped_customer_id = str(customer_id).replace("'", "''")
+
+    # 若 SQL 已包含 CustomerId 条件（包括 = ? / = %s / = :param 等占位符），
+    # 直接统一替换成当前租户值，避免重复注入 "AND CustomerId = ?"。
+    existing_filter_pattern = re.compile(
+        rf"(?is)((?:\b[`\"\[\]\w]+\.)?{re.escape(field_name)}\s*=\s*)(?:'[^']*'|\"[^\"]*\"|\?|%s|:\w+|@\w+|\d+)"
+    )
+    normalized_sql, replaced_count = existing_filter_pattern.subn(
+        rf"\1'{escaped_customer_id}'",
+        clean_sql,
+    )
+    if replaced_count > 0:
+        return normalized_sql
+
     table_refs = _extract_table_refs_for_isolation(clean_sql)
 
     if table_refs:
