@@ -3,7 +3,7 @@ import { Layout, Menu, Button, Typography, Space, Popover, Radio,
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
   Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd'; 
 import { 
-  MessageOutlined, DashboardOutlined, PlusOutlined, CrownOutlined, 
+  MessageOutlined, DashboardOutlined, PlusOutlined, 
   SettingOutlined, UserOutlined, DatabaseOutlined, BookOutlined,
   MoreOutlined, EditOutlined, DeleteOutlined, PushpinOutlined, BulbOutlined, 
   ClearOutlined, LockOutlined, SafetyCertificateOutlined, ApiOutlined,
@@ -12,13 +12,14 @@ import {
 import axios from 'axios';
 import MainWorkspace from './components/MainWorkspace';
 import Dashboard from './components/Dashboard';
-import PlatformAdmin from './components/PlatformAdmin';
+import PlatformAdmin from './components/PlatformAdmin'; 
 
 const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
 
 import API_BASE from './config';
 
+// Axios 拦截器设置
 axios.interceptors.request.use((config) => {
   const token = localStorage.getItem('accessToken');
   if (token) {
@@ -29,21 +30,15 @@ axios.interceptors.request.use((config) => {
   return Promise.reject(error);
 });
 
-// 如果后端返回 401 (Token失效)，自动踢出登录
 axios.interceptors.response.use(response => response, error => {
   if (error.response && error.response.status === 401) {
     localStorage.removeItem('currentUser');
     localStorage.removeItem('accessToken');
-    window.location.reload(); // 强制刷新回登录页
+    window.location.reload(); 
   }
   return Promise.reject(error);
 });
 
-
-// 智能折叠与内部滚动组件
-// ==========================================
-// 辅助组件：智能折叠长文本
-// ==========================================
 const ExpandableContent = ({ text }) => {
   const [expanded, setExpanded] = useState(false);
   const contentRef = useRef(null);
@@ -83,9 +78,6 @@ const ExpandableContent = ({ text }) => {
 };
 
 export default function App() {
-  // ==========================================
-  // 1. 认证与权限体系 (Auth & RBAC)
-  // ==========================================
   const [currentUser, setCurrentUser] = useState(() => {
     const saved = localStorage.getItem('currentUser');
     return saved ? JSON.parse(saved) : null; 
@@ -109,24 +101,18 @@ export default function App() {
   const canTrainKB = canTrainPersonalKB || canTrainGlobalKB || canTrainSqlKB;
   const canConfigLLM = checkPermission('config_llm');
   const canSwitchLlm = checkPermission('switch_llm');
-  // super admin 控制状态与表单实例
-  const [isPlatformModalVisible, setIsPlatformModalVisible] = useState(false);
-  const [platformForm] = Form.useForm();
 
-  // ==========================================
-  // 2. 核心业务状态 (Core Business State)
-  // ==========================================
-
-  // 视图与数据库状态
   const [currentView, setCurrentView] = useState('chat');
   const [currentDb, setCurrentDb] = useState('');
   const [currentDbType, setCurrentDbType] = useState('sqlite');
-  const [sessions, setSessions] = useState([{ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }]);
+  
+  // 云端同步所需的状态
+  const [isCloudLoading, setIsCloudLoading] = useState(false);
+  const [sessions, setSessions] = useState([{ id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }]);
   const [activeSessionId, setActiveSessionId] = useState(sessions[0]?.id);
-  const [dashboards, setDashboards] = useState([{ id: 'db_1', name: '全局大盘', items: [] }]);
+  const [dashboards, setDashboards] = useState([{ id: `db_${Date.now()}`, name: '全局大盘', items: [] }]);
   const [targetMsgId, setTargetMsgId] = useState(null);
 
-  // 大模型池状态
   const [savedLlms, setSavedLlms] = useState([]);
   const [defaultLlmId, setDefaultLlmId] = useState('');
   const [myLlmId, setMyLlmId] = useState('');
@@ -134,7 +120,6 @@ export default function App() {
   const [contextLen, setContextLen] = useState(4);
   const effectiveLlmId = canSwitchLlm ? (myLlmId || defaultLlmId) : defaultLlmId;
 
-  // 数据资产状态
   const [availableTables, setAvailableTables] = useState([]);
   const [selectedTables, setSelectedTables] = useState([]);
   const [assetSearchText, setAssetSearchText] = useState(''); 
@@ -142,7 +127,6 @@ export default function App() {
   const [savedDataSources, setSavedDataSources] = useState([]);
   const [defaultDataSourceId, setDefaultDataSourceId] = useState('');
 
-  // 知识库状态
   const [kbData, setKbData] = useState([]);
   const [searchSqlResults, setSearchSqlResults] = useState(null);
   const [ruleText, setRuleText] = useState('');
@@ -157,11 +141,6 @@ export default function App() {
   const [userSearchText, setUserSearchText] = useState('');
   const [editingItem, setEditingItem] = useState(null);
 
-  // ==========================================
-  // 3. 弹窗控制与表单实例 (Modals & Forms)
-  // ==========================================
-
-  // 弹窗可见性控制
   const [isWelcomeModalVisible, setIsWelcomeModalVisible] = useState(false);
   const [isConfigModalVisible, setIsConfigModalVisible] = useState(false);
   const [isAssetModalVisible, setIsAssetModalVisible] = useState(false);
@@ -170,13 +149,10 @@ export default function App() {
   const [isKBModalVisible, setIsKBModalVisible] = useState(false);
   const [isAddKBModalVisible, setIsAddKBModalVisible] = useState(false);
   const [isEditKBModalVisible, setIsEditKBModalVisible] = useState(false);
-  const [isUserManageModalVisible, setIsUserManageModalVisible] = useState(false);
 
-  // 异步加载状态控制
   const [isConnectingDB, setIsConnectingDB] = useState(false);
   const [isAssetLoading, setIsAssetLoading] = useState(false);
   const [isTrainingAssets, setIsTrainingAssets] = useState(false);
-  const [isConfiguringLLM, setIsConfiguringLLM] = useState(false);
   const [isLoadingKB, setIsLoadingKB] = useState(false);
   const [isAddingKB, setIsAddingKB] = useState(false);
   const [isEditingKB, setIsEditingKB] = useState(false);
@@ -188,16 +164,11 @@ export default function App() {
   const [llmForm] = Form.useForm();
   const [addLlmForm] = Form.useForm();
 
-  // 安全防线表单实例
   const [securityForm] = Form.useForm();
   const [addUserForm] = Form.useForm();
   const [addKBForm] = Form.useForm();
   const [editKBForm] = Form.useForm();
   const selectedConnectDbType = Form.useWatch('db_type', configForm) || 'mysql';
-
-  // ==========================================
-  // 4. 数据初始化与生命周期 (Initialization)
-  // ==========================================
 
   const fetchSystemSettings = async () => {
     try {
@@ -269,10 +240,7 @@ export default function App() {
       
       if (fetchedLlms.length === 0) {
         if (userObj?.role === 'admin') {
-          message.warning({
-            content: "检测到系统未配置大模型密钥，请先完成初始化！",
-            key: "init_llm_warning",
-            duration: 5});
+          message.warning({ content: "检测到系统未配置大模型密钥，请先完成初始化！", key: "init_llm_warning", duration: 5});
           fetchSystemUsers();
           setIsLlmModalVisible(true);
         } else {
@@ -286,55 +254,80 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (currentUser) loadUserData(currentUser);
+    if (currentUser && currentUser.role !== 'platform_admin') {
+      loadUserData(currentUser);
+    }
   }, [currentUser?.username]);
 
-  // 监听身份或模型池变化，重置专属模型
-  useEffect(() => {
-    if (currentUser?.username && savedLlms.length > 0) {
-      const savedMyLlm = localStorage.getItem(`my_llm_${currentUser.username}`);
-      if (savedMyLlm && savedLlms.some(l => l.id === savedMyLlm)) {
-        setMyLlmId(savedMyLlm);
-      } else {
-        setMyLlmId(defaultLlmId);
-      }
-    }
-  }, [currentUser?.username, defaultLlmId, savedLlms.length]);
+  // =====================================================================
+  // 💡 云端数据同步架构 (彻底抛弃 localStorage)
+  // =====================================================================
 
-  // 切换数据库时，刷新缓存记录
+  // 1. 初次连接数据库时，从云端拉取该库的会话与看板
   useEffect(() => {
-    if (currentUser && currentDb) {
-      const dbKey = `chatSessions_${currentUser.username}_${currentDb}`;
-      const savedSessions = localStorage.getItem(dbKey);
-      let targetSessionId;
-      if (savedSessions) {
-        const parsed = JSON.parse(savedSessions);
-        setSessions(parsed);
-        targetSessionId = parsed[0]?.id;
-      } else {
-        const initSession = [{ id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }];
-        setSessions(initSession);
-        targetSessionId = initSession[0].id;
-      }
-      setActiveSessionId(targetSessionId);
-      setCurrentView('chat');
+    const fetchCloudData = async () => {
+      if (currentUser && currentDb && currentUser.role !== 'platform_admin') {
+        setIsCloudLoading(true);
+        try {
+          // 拉取对话
+          const resSessions = await axios.get(`${API_BASE}/api/sessions?db_name=${encodeURIComponent(currentDb)}`);
+          let loadedSessions = resSessions.data;
+          if (!loadedSessions || loadedSessions.length === 0) {
+            loadedSessions = [{ id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }];
+          }
+          setSessions(loadedSessions);
+          setActiveSessionId(loadedSessions[0]?.id);
+          setCurrentView('chat');
 
-      const dashKey = `dashboards_${currentUser.username}_${currentDb}`;
-      const savedDashboards = localStorage.getItem(dashKey);
-      setDashboards(savedDashboards ? JSON.parse(savedDashboards) : [{ id: 'db_1', name: `${currentDb.split(':')[0]} 分析大盘`, items: [] }]);
-    }
+          // 拉取看板
+          const resDashboards = await axios.get(`${API_BASE}/api/dashboards?db_name=${encodeURIComponent(currentDb)}`);
+          let loadedDashboards = resDashboards.data;
+          if (!loadedDashboards || loadedDashboards.length === 0) {
+            loadedDashboards = [{ id: `db_${Date.now()}`, name: `${currentDb.split(':')[0]} 分析大盘`, items: [] }];
+          }
+          setDashboards(loadedDashboards);
+        } catch (e) {
+          console.error("加载云端数据失败", e);
+          message.error("获取云端历史记录失败");
+        } finally {
+          setIsCloudLoading(false);
+        }
+      }
+    };
+    fetchCloudData();
   }, [currentDb, currentUser]);
 
-  // 数据变动本地持久化
+  // 2. 看板防抖同步：当看板数据发生变化时，延迟 1 秒同步到云端
   useEffect(() => {
-    if (currentUser && currentDb) {
-      localStorage.setItem(`chatSessions_${currentUser.username}_${currentDb}`, JSON.stringify(sessions));
-      localStorage.setItem(`dashboards_${currentUser.username}_${currentDb}`, JSON.stringify(dashboards));
-      localStorage.setItem(`currentDb_${currentUser.username}`, currentDb);
-    }
-  }, [sessions, dashboards, currentDb, currentUser]);
+    if (isCloudLoading || dashboards.length === 0 || !currentDb || !currentUser || currentUser.role === 'platform_admin') return;
+    
+    const timer = setTimeout(() => {
+      // 为前端的每一个看板对象动态注入后端必填的 db_name 字段
+      const syncPayload = dashboards.map(d => ({ 
+        ...d, 
+        db_name: currentDb 
+      }));
 
-  // 看板图表孤儿拦截引擎
+      axios.post(`${API_BASE}/api/dashboards/sync?db_name=${encodeURIComponent(currentDb)}`, syncPayload)
+        .catch(e => console.error("看板同步云端失败", e));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [dashboards, currentDb, currentUser, isCloudLoading]);
+
+  // 3. 对话精准同步封装函数
+  const syncSessionToCloud = async (sessionToSync) => {
+    if (!currentDb || !currentUser || currentUser.role === 'platform_admin') return;
+    try {
+      await axios.post(`${API_BASE}/api/sessions/sync`, {
+        id: sessionToSync.id,
+        title: sessionToSync.title || '新探索',
+        db_name: currentDb,
+        messages: sessionToSync.messages || []
+      });
+    } catch(e) { console.error("同步对话失败", e); }
+  };
+
+  // 4. 当对话框发生跨会话关联变化时，处理图表孤儿状态
   useEffect(() => {
     setDashboards(prevDashboards => {
       let hasChanges = false;
@@ -351,7 +344,6 @@ export default function App() {
             }
             return item;
           }
-
           if (item.isSynced === false) return item;
 
           const msg = session.messages.find(m => m.id === item.source.msgId);
@@ -373,9 +365,8 @@ export default function App() {
     });
   }, [sessions]);
 
-  // ==========================================
-  // 5. 业务操作处理函数 (Action Handlers)
-  // ==========================================
+  // =====================================================================
+
 
   const handleLogin = async (values) => {
     try {
@@ -392,11 +383,13 @@ export default function App() {
       };
 
       localStorage.setItem('accessToken', response.data.access_token);
-
       setCurrentUser(userObj);
       localStorage.setItem('currentUser', JSON.stringify(userObj));
       message.success(`欢迎回来，${userObj.username}！`);
-      loadUserData(userObj);
+      
+      if (userObj.role !== 'platform_admin') {
+        loadUserData(userObj);
+      }
     } catch (error) {
       message.error(error.response?.data?.detail || "登录失败");
     }
@@ -436,7 +429,7 @@ export default function App() {
       const tenantId = currentUser?.tenant_id || 'default_tenant';
       await axios.post(`${API_BASE}/api/users`, { 
         ...values, 
-        tenant_id: tenantId // 创建时打上企业烙印
+        tenant_id: tenantId 
       });
       message.success(`成功创建用户`);
       addUserForm.resetFields();
@@ -456,7 +449,7 @@ export default function App() {
   const handleSaveSettings = async (values) => {
     try {
       const tenantId = currentUser?.tenant_id || 'default_tenant';
-      const payload = { ...values, tenant_id: tenantId }; // 注入企业标识
+      const payload = { ...values, tenant_id: tenantId }; 
 
       if (!payload.api_key) delete payload.api_key;
       if (!payload.base_url) delete payload.base_url;
@@ -484,7 +477,7 @@ export default function App() {
       const tenantId = currentUser?.tenant_id || 'default_tenant';
       await axios.post(`${API_BASE}/api/system_settings`, { 
         default_llm_id: targetId,
-        tenant_id: tenantId // 注入企业标识
+        tenant_id: tenantId 
       });
       setDefaultLlmId(targetId);
       message.success("已更新全局默认模型");
@@ -518,7 +511,7 @@ export default function App() {
       const updatedLlms = savedLlms.filter(llm => llm.id !== targetId);
       await axios.post(`${API_BASE}/api/system_settings`, { 
         saved_llms: updatedLlms,
-        tenant_id: tenantId // 注入企业标识 
+        tenant_id: tenantId 
       });
       setSavedLlms(updatedLlms);
       message.success("模型已安全移除");
@@ -562,23 +555,11 @@ export default function App() {
       configForm.setFieldsValue({ port: 8123 });
     } else if (dbType === 'sqlite_file') {
       configForm.setFieldsValue({
-        host: '',
-        port: undefined,
-        username: '',
-        password: '',
-        database: '',
-        sqlite_path: ''
+        host: '', port: undefined, username: '', password: '', database: '', sqlite_path: ''
       });
     } else if (dbType === 'csv_file') {
       configForm.setFieldsValue({
-        host: '',
-        port: undefined,
-        username: '',
-        password: '',
-        database: '',
-        sqlite_path: '',
-        csv_path: '',
-        csv_table_name: ''
+        host: '', port: undefined, username: '', password: '', database: '', sqlite_path: '', csv_path: '', csv_table_name: ''
       });
     }
   };
@@ -587,31 +568,11 @@ export default function App() {
     const source = savedDataSources.find(s => s.id === sourceId);
     if (!source) return;
     configForm.setFieldsValue({
-      db_type: source.db_type,
-      host: source.host,
-      port: source.port,
-      username: source.username,
-      database: source.database,
-      sqlite_path: source.sqlite_path,
-      csv_path: source.csv_path,
-      csv_table_name: source.csv_table_name,
-      source_name: source.name,
-      save_source: true
+      db_type: source.db_type, host: source.host, port: source.port, username: source.username,
+      database: source.database, sqlite_path: source.sqlite_path, csv_path: source.csv_path,
+      csv_table_name: source.csv_table_name, source_name: source.name, save_source: true
     });
     message.info(`已将数据源 [${source.name}] 填充到连接表单`);
-  };
-
-  const promptAssetSyncAfterSwitch = (targetDbName) => {
-    if (!canManageAsset) return;
-    if (!targetDbName || String(targetDbName).includes('示例')) return;
-
-    Modal.confirm({
-      title: '数据源切换成功',
-      content: '是否立即打开【数据资产管家】同步该数据源的表结构？',
-      okText: '立即同步',
-      cancelText: '稍后再说',
-      onOk: () => openAssetManager(targetDbName)
-    });
   };
 
   const handleSwitchDataSource = async (sourceId) => {
@@ -622,14 +583,40 @@ export default function App() {
       setCurrentDb(res.data.active_db);
       setDefaultDataSourceId(sourceId);
 
+      setKbData([]);
+      setSearchSqlResults(null);
+
       const switchedSource = savedDataSources.find(s => s.id === sourceId);
       if (switchedSource) setCurrentDbType(switchedSource.db_type);
 
       message.success(res.data.message || '数据源切换成功');
       setIsConfigModalVisible(false);
-      setTimeout(() => {
-        promptAssetSyncAfterSwitch(res.data.active_db);
-      }, 250);
+      
+      setTimeout(async () => {
+        if (canManageAsset && !res.data.active_db.includes('示例')) {
+          try {
+            const tableRes = await axios.get(`${API_BASE}/api/tables`);
+            if (tableRes.data.trained_tables && tableRes.data.trained_tables.length === 0) {
+              Modal.confirm({
+                title: '发现新数据源',
+                content: '当前数据库尚未在【数据资产管家】中挂载核心表，AI 无法精准分析。是否立即挂载以生成推荐问题？',
+                okText: '立即挂载',
+                cancelText: '稍后再说',
+                onOk: () => {
+                  setAssetSearchText('');
+                  setIsAssetModalVisible(true);
+                  setAvailableTables(tableRes.data.tables || []);
+                  setSelectedTables([]);
+                }
+              });
+            } 
+            // else {
+            //   axios.post(`${API_BASE}/api/refresh_suggestions`, { llm_id: effectiveLlmId });
+            // }
+          } catch (e) {}
+        }
+      }, 500);
+
     } catch (error) {
       message.error(error.response?.data?.detail || '切换数据源失败');
     } finally {
@@ -637,24 +624,10 @@ export default function App() {
     }
   };
 
-  const handleDeleteDataSource = async (sourceId) => {
-    try {
-      await axios.delete(`${API_BASE}/api/data_sources/${sourceId}`);
-      message.success('数据源已删除');
-      const latest = await fetchDataSources();
-      if (defaultDataSourceId === sourceId && latest.length > 0) {
-        setDefaultDataSourceId(latest[0].id);
-      }
-    } catch (error) {
-      message.error(error.response?.data?.detail || '删除数据源失败');
-    }
-  };
-
   const handleConnectRealDB = async (values) => {
     setIsConnectingDB(true);
     try {
-        const url = `${API_BASE}/api/connect_db`;
-        console.log(url);
+      const url = `${API_BASE}/api/connect_db`;
       await axios.post(url, values);
       const newDbNameStr = values.db_type === 'sqlite_file'
         ? `sqlite: ${(values.sqlite_path || '').split('/').pop() || 'local.db'}`
@@ -663,6 +636,12 @@ export default function App() {
           : `${values.db_type}: ${values.database}`;
       setCurrentDb(newDbNameStr);
       setCurrentDbType(values.db_type === 'sqlite_file' ? 'sqlite' : values.db_type === 'csv_file' ? 'csv' : values.db_type);
+      
+      setKbData([]);
+      setSearchSqlResults(null);
+      
+      await fetchDataSources();
+
       await fetchDataSources();
       message.success(
         values.db_type === 'sqlite_file'
@@ -673,12 +652,21 @@ export default function App() {
       );
       setIsConfigModalVisible(false);
       
-      setTimeout(() => {
-        const connectFlagKey = `has_connected_before_${currentUser?.username}_${newDbNameStr}`;
-        const hasConnectedBefore = localStorage.getItem(connectFlagKey);
-        if (!hasConnectedBefore) {
-          localStorage.setItem(connectFlagKey, 'true');
-          openAssetManager(newDbNameStr);
+      setTimeout(async () => {
+        if (canManageAsset && !newDbNameStr.includes('示例')) {
+          try {
+            const tableRes = await axios.get(`${API_BASE}/api/tables`);
+            if (tableRes.data.trained_tables && tableRes.data.trained_tables.length === 0) {
+              setAssetSearchText('');
+              setIsAssetModalVisible(true);
+              setAvailableTables(tableRes.data.tables || []);
+              setSelectedTables([]);
+              message.info({ content: "这是一个全新数据库！请勾选核心表同步，以便 AI 精准分析并生成推荐问题！", duration: 6 });
+            } 
+            // else {
+            //   axios.post(`${API_BASE}/api/refresh_suggestions`, { llm_id: effectiveLlmId });
+            // }
+          } catch (e) {}
         }
       }, 500);
     } catch (error) {
@@ -698,7 +686,6 @@ export default function App() {
       setIsConfigModalVisible(false);
       setIsWelcomeModalVisible(false);
     } catch (error) {
-      console.error("切换示例库完整报错:", error);
       message.error(`切换失败: ${error.response?.data?.detail || error.message}`);
     }
     finally { setIsConnectingDB(false); }
@@ -734,11 +721,10 @@ export default function App() {
     setIsTrainingAssets(true);
     try {
       await axios.post(`${API_BASE}/api/train_tables`, { tables: selectedTables });
-      localStorage.setItem(`synced_tables_${currentUser.username}_${currentDb}`, JSON.stringify(selectedTables));
       setIsTrainingAssets(false); 
       setIsAssetModalVisible(false);
       
-      message.loading({ content: '资产挂载成功！正在重新生成推荐问题...', key: 'refreshSugg', duration: 0 });
+      message.loading({ content: '资产挂载成功！AI 正在为您阅读表结构并生成专属推荐问题，请稍候...', key: 'refreshSugg', duration: 0 });
       try {
         await axios.post(`${API_BASE}/api/refresh_suggestions`, {});
         message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 });
@@ -805,7 +791,6 @@ export default function App() {
   const handleOpenEditKB = (record, type) => {
     setEditingItem({ ...record, type });
     if (type === 'doc') {
-      const cleanText = (record.content || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '');
       editKBForm.setFieldsValue({ content: record.content });
     }
     else editKBForm.setFieldsValue({ question: record.question, sql: record.content });
@@ -843,24 +828,94 @@ export default function App() {
     catch (error) { message.error(`移除失败`); }
   };
 
-  const handleCreateTenant = async (values) => {
-    try {
-      const res = await axios.post(`${API_BASE}/api/platform/create_tenant`, values);
-      message.success(res.data.message);
-      setIsPlatformModalVisible(false);
-      platformForm.resetFields();
-    } catch (error) {
-      message.error(error.response?.data?.detail || "开通失败");
-    }
+
+  // 💡 会话管理 - 云端联动版
+  const handleNewChat = () => { 
+    const newSession = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }; 
+    setSessions([newSession, ...sessions]); 
+    setActiveSessionId(newSession.id); 
+    setCurrentView('chat'); 
+    syncSessionToCloud(newSession); // 同步到云端
   };
 
-  // 会话与控制视图逻辑
-  const handleNewChat = () => { const newSession = { id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }; setSessions([newSession, ...sessions]); setActiveSessionId(newSession.id); setCurrentView('chat'); };
-  const updateActiveSession = (newMessages) => { setSessions(prev => prev.map(s => { if (s.id === activeSessionId) { let newTitle = s.title; if (s.title === '新对话' && newMessages.length >= 2) { const firstSys = newMessages.find(m => m.role === 'system' && m.title); if (firstSys) newTitle = firstSys.title; } return { ...s, messages: newMessages, title: newTitle, timestamp: Date.now() }; } return s; })); };
-  const handleJumpToChat = (sessionId, msgId) => { setCurrentView('chat'); setActiveSessionId(sessionId); setTargetMsgId(msgId); };
-  const handleClearAllSessions = () => { Modal.confirm({ title: '确认清空？', okType: 'danger', onOk: () => { const newSession = { id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }; setSessions([newSession]); setActiveSessionId(newSession.id); setCurrentView('chat'); }}); };
-  const handleDeleteSession = (sessionId) => { Modal.confirm({ title: '确认删除？', onOk: () => { const newSessions = sessions.filter(s => s.id !== sessionId); if (newSessions.length === 0) newSessions.push({ id: `session_${Date.now()}`, title: '新对话', messages: [], timestamp: Date.now() }); setSessions(newSessions); if (activeSessionId === sessionId) setActiveSessionId(newSessions[0].id); }}); };
-  const handleRenameSession = (session) => { let newName = session.title; Modal.confirm({ title: '重命名', content: <Input defaultValue={session.title} onChange={e => newName = e.target.value} />, onOk: () => { if (newName.trim()) setSessions(prev => prev.map(s => s.id === session.id ? { ...s, title: newName.trim() } : s)); }}); };
+  const updateActiveSession = (newMessages) => { 
+    setSessions(prev => prev.map(s => { 
+      if (s.id === activeSessionId) { 
+        let newTitle = s.title; 
+        if ((s.title === '新对话' || s.title === '新探索') && newMessages.length >= 2) { 
+          const firstSys = newMessages.find(m => m.role === 'system' && m.title); 
+          if (firstSys) newTitle = firstSys.title; 
+        } 
+        const updatedSession = { ...s, messages: newMessages, title: newTitle, timestamp: Date.now() };
+        syncSessionToCloud(updatedSession); // 同步到云端
+        return updatedSession; 
+      } 
+      return s; 
+    })); 
+  };
+
+  const handleJumpToChat = (sessionId, msgId) => { 
+    setCurrentView('chat'); 
+    setActiveSessionId(sessionId); 
+    setTargetMsgId(msgId); 
+  };
+
+  const handleClearAllSessions = () => { 
+    Modal.confirm({ 
+      title: '确认清空？', 
+      content: '这将在云端永久删除当前数据源的所有对话记录！',
+      okType: 'danger', 
+      onOk: () => { 
+        // 删云端历史
+        sessions.forEach(s => {
+          axios.delete(`${API_BASE}/api/sessions/${s.id}`).catch(()=>{});
+        });
+        const newSession = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }; 
+        setSessions([newSession]); 
+        setActiveSessionId(newSession.id); 
+        setCurrentView('chat'); 
+        syncSessionToCloud(newSession);
+      }
+    }); 
+  };
+
+  const handleDeleteSession = (sessionId) => { 
+    Modal.confirm({ 
+      title: '确认删除？', 
+      onOk: async () => { 
+        try { await axios.delete(`${API_BASE}/api/sessions/${sessionId}`); } catch(e){}
+        const newSessions = sessions.filter(s => s.id !== sessionId); 
+        if (newSessions.length === 0) {
+          const newS = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() };
+          newSessions.push(newS);
+          syncSessionToCloud(newS);
+        }
+        setSessions(newSessions); 
+        if (activeSessionId === sessionId) setActiveSessionId(newSessions[0].id); 
+      }
+    }); 
+  };
+
+  const handleRenameSession = (session) => { 
+    let newName = session.title; 
+    Modal.confirm({ 
+      title: '重命名', 
+      content: <Input defaultValue={session.title} onChange={e => newName = e.target.value} />, 
+      onOk: () => { 
+        if (newName.trim()) {
+          setSessions(prev => prev.map(s => {
+            if (s.id === session.id) {
+              const updated = { ...s, title: newName.trim() };
+              syncSessionToCloud(updated);
+              return updated;
+            }
+            return s;
+          })); 
+        }
+      }
+    }); 
+  };
+
   const handleTogglePinSession = (sessionId) => { setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, isPinned: !s.isPinned } : s)); };
   const handleOpenKBModal = () => { setIsKBModalVisible(true); fetchKBData(); };
 
@@ -868,7 +923,6 @@ export default function App() {
     const newSessionId = `session_${Date.now()}`;
     const newMsgId = Date.now() + 1;
 
-    //
     const snapCacheKey = `widget_${widget.id}`;
     const syncCacheKey = `msg_${newMsgId}`;
     if (window.__CHART_ZOOM_CACHE__?.[snapCacheKey]) {
@@ -895,6 +949,8 @@ export default function App() {
       ]
     };
     setSessions([newSession, ...sessions]);
+    syncSessionToCloud(newSession); // 同步到云端
+
     setDashboards(prev => prev.map(db => ({
       ...db,
       items: db.items.map(item => item.id === widget.id
@@ -945,11 +1001,10 @@ export default function App() {
     const isDoc = item.training_data_type === 'documentation' || (!item.question && item.content);
     if (!isDoc) return false;
     
-    // 物理隔离：只展示全局的，和自己专属的，隐藏别人的规则
     const currentUserName = currentUser?.username.toUpperCase();
     if (contentStr.startsWith('[GLOBAL]')) return true;
     if (contentStr.startsWith(`[USER:${currentUserName}]`)) return true;
-    if (!contentStr.startsWith('[USER:')) return true; // 兼容旧系统的未标记数据
+    if (!contentStr.startsWith('[USER:')) return true; 
     return false;
   });
 
@@ -961,10 +1016,6 @@ export default function App() {
     ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: openRemoteConnection }] : []),
     ...(canTrainKB ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
     ...(canConfigLLM ? [{ key: 'admin_center', style: menuItemStyle, icon: <SettingOutlined style={{ color: '#d4380d' }}/>, label: '系统中央控制台', onClick: () => { fetchSystemSettings(); fetchSystemUsers(); setIsLlmModalVisible(true); } }] : []),
-    ...(currentUser?.role === 'platform_admin' ? [
-        { type: 'divider' },
-        { key: 'platform_ops', style: menuItemStyle, icon: <CrownOutlined style={{ color: '#faad14', fontSize: '16px' }}/>, label: 'SaaS 平台运营中心', onClick: () => setIsPlatformModalVisible(true) }
-    ] : []),
     ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
     { key: 'logout', style: menuItemStyle, danger: true, label: '安全退出登录', onClick: handleLogout }
   ];
@@ -994,11 +1045,12 @@ export default function App() {
     );
   }
 
-  const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0];
-
+  // 只有平台管理员，直接被物理劫持渲染专属后台
   if (currentUser && currentUser.role === 'platform_admin') {
     return <PlatformAdmin currentUser={currentUser} onLogout={handleLogout} />;
   }
+
+  const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0];
   
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
@@ -1214,20 +1266,15 @@ export default function App() {
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典</div>} 
         open={isKBModalVisible} onCancel={() => setIsKBModalVisible(false)} footer={null} width={900} bodyStyle={{ padding: 0 }}
       >
-        {/* 动态设置默认选中的 Tab */}
         <Tabs defaultActiveKey={(canTrainPersonalKB || canTrainGlobalKB) ? "docs" : "sqls"} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
           
-          {/* 只有具备个人或全局业务规则权限，才渲染【业务规则与术语】Tab */}
           {(canTrainPersonalKB || canTrainGlobalKB) && (
             <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
               <div style={{ padding: '24px' }}>
-                
-                {/* 只有拥有任一权限的人，才能看到上面的录入框 */}
                 <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
                   <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
                   <div style={{ marginBottom: 12 }}>
                      <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
-                       {/* 动态渲染单选框选项 */}
                        {canTrainPersonalKB && <Radio value="personal">个人专属 (仅对您自己生效)</Radio>}
                        {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
                      </Radio.Group>
@@ -1255,7 +1302,6 @@ export default function App() {
                         { text: '全局共享', value: 'global' },
                         { text: '未标记 (旧数据)', value: 'unmarked' }
                       ],
-                      // 拦截过滤逻辑
                       onFilter: (value, record) => {
                         const content = record.content || '';
                         if (value === 'global') return content.startsWith('[GLOBAL]');
@@ -1273,7 +1319,6 @@ export default function App() {
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
-                        // 如果是全局规则，检查全局权限；如果是个人规则，检查个人权限
                         const isGlobal = (r.content || '').startsWith('[GLOBAL]');
                         const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
                         
@@ -1292,7 +1337,6 @@ export default function App() {
             </Tabs.TabPane>
           )}
 
-          {/* 只有具备标准 SQL 权限，才渲染【标准 SQL 经验库】Tab */}
           {canTrainSqlKB && (
             <Tabs.TabPane tab={<span>标准 SQL 经验库</span>} key="sqls">
               <div style={{ padding: '24px' }}>
@@ -1300,7 +1344,6 @@ export default function App() {
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对提高准确率。</span>
                   <Space>
                     <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
-                    {/* 检查 canTrainSqlKB 权限 */}
                     <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
                   </Space>
                 </div>
@@ -1314,7 +1357,6 @@ export default function App() {
                         return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
                       }
                       
-                      {/* 拦截越权操作，为了保险起见，保留判定： */}
                       if (!canTrainSqlKB) {
                         return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;
                       }
@@ -1374,7 +1416,13 @@ export default function App() {
           <Input.Search placeholder="搜索表名 (如: user) 或业务说明注释..." allowClear enterButton size="large" value={assetSearchText} onChange={(e) => setAssetSearchText(e.target.value)} />
         </div>
         <Table 
-          size="small" dataSource={availableTables.filter(t => t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase())))} rowKey="name" pagination={{ pageSize: 8 }} rowSelection={{ selectedRowKeys: selectedTables, onChange: setSelectedTables }}
+          size="small" 
+          dataSource={availableTables.filter(t => t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase())))} 
+          rowKey="name" 
+          pagination={{ pageSize: 8 }} 
+          rowSelection={{ selectedRowKeys: selectedTables, onChange: setSelectedTables }}
+          loading={isAssetLoading}
+          locale={{ emptyText: isAssetLoading ? '正在嗅探底层成百上千张表及视图，这可能需要几十秒，请耐心等待...' : '未找到相关表数据' }}
           columns={[
             { title: '资产名称', dataIndex: 'name', width: '40%', render: t => <strong style={{ fontFamily: 'monospace', fontSize: '14px' }}>{t}</strong> },
             { title: '资产类型', dataIndex: 'type', width: '20%', render: type => (type === 'view' ? <Tag color="purple">数据视图</Tag> : <Tag color="cyan">实体表</Tag>) },
@@ -1489,7 +1537,6 @@ export default function App() {
                   </Col>
                 </Row>
 
-                {/* 结合 Row 和 Col，将输入框和按钮保持在同一水平线 */}
                 <Row gutter={16} align="bottom">
                   <Col span={8}>
                     <Form.Item label="会话上下文轮数" name="context_len" tooltip="携带历史记录数量" style={{ marginBottom: 0 }}>
@@ -1563,32 +1610,6 @@ export default function App() {
             </div>
           </Tabs.TabPane>
         </Tabs>
-      </Modal>
-
-      <Modal
-        title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><CrownOutlined style={{ color: '#faad14' }} /> 平台控制台 - 开通新企业</div>}
-        open={isPlatformModalVisible} onCancel={() => setIsPlatformModalVisible(false)} footer={null} width={500}
-      >
-        <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#fffbe6', padding: '12px', borderRadius: '8px', border: '1px solid #ffe58f' }}>
-          ⚠️ 警告：这是平台级最高权限操作。新开通的企业将拥有完全独立的物理数据隔离区。
-        </div>
-        <Form form={platformForm} layout="vertical" onFinish={handleCreateTenant}>
-          <Form.Item label="平台最高授权码" name="platform_secret_key" rules={[{ required: true }]}>
-            <Input.Password placeholder="请输入平台 Super Secret Key" />
-          </Form.Item>
-          <Form.Item label="新企业唯一标识 (Tenant ID)" name="new_tenant_id" rules={[{ required: true }]}>
-            <Input placeholder="例如：tenant_xiaofeng" />
-          </Form.Item>
-          <Form.Item label="交付给客户的超管账号" name="root_username" rules={[{ required: true }]}>
-            <Input placeholder="例如：admin_xiaofeng" />
-          </Form.Item>
-          <Form.Item label="初始密码" name="root_password" rules={[{ required: true }]}>
-            <Input.Password placeholder="例如：888888" />
-          </Form.Item>
-          <Button type="primary" htmlType="submit" block size="large" style={{ background: '#faad14', borderColor: '#faad14', fontWeight: 'bold' }}>
-            立即开通
-          </Button>
-        </Form>
       </Modal>
     </Layout>
   );

@@ -104,7 +104,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
           <Title level={4} style={{ color: '#fff', margin: 0, letterSpacing: '1px' }}>SaaS 平台运营总控室</Title>
         </div>
         <Space size="large">
-          <span style={{ color: '#fff' }}>欢迎，上帝权限 ({currentUser.username})</span>
+          <span style={{ color: '#fff' }}>欢迎，平台管理员 ({currentUser.username})</span>
           <Button type="primary" danger icon={<LogoutOutlined />} onClick={onLogout}>安全退出</Button>
         </Space>
       </Header>
