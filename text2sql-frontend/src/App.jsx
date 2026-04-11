@@ -168,6 +168,7 @@ export default function App() {
   const [addUserForm] = Form.useForm();
   const [addKBForm] = Form.useForm();
   const [editKBForm] = Form.useForm();
+  const [showOnlySelected, setShowOnlySelected] = useState(false);
   const selectedConnectDbType = Form.useWatch('db_type', configForm) || 'mysql';
 
   const fetchSystemSettings = async () => {
@@ -604,6 +605,7 @@ export default function App() {
                 cancelText: '稍后再说',
                 onOk: () => {
                   setAssetSearchText('');
+                  setShowOnlySelected(false);
                   setIsAssetModalVisible(true);
                   setAvailableTables(tableRes.data.tables || []);
                   setSelectedTables([]);
@@ -615,7 +617,7 @@ export default function App() {
             // }
           } catch (e) {}
         }
-      }, 500);
+      }, 800);
 
     } catch (error) {
       message.error(error.response?.data?.detail || '切换数据源失败');
@@ -668,7 +670,7 @@ export default function App() {
             // }
           } catch (e) {}
         }
-      }, 500);
+      }, 800);
     } catch (error) {
       message.error(error.response?.data?.detail || `配置失败`);
     }
@@ -1019,6 +1021,48 @@ export default function App() {
     ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
     { key: 'logout', style: menuItemStyle, danger: true, label: '安全退出登录', onClick: handleLogout }
   ];
+
+  const processedTables = React.useMemo(() => {
+    // 文本搜索过滤
+    let result = availableTables.filter(t => 
+      t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || 
+      (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase()))
+    );
+
+    // “仅看已选”过滤
+    if (showOnlySelected) {
+      result = result.filter(t => selectedTables.includes(t.name));
+    }
+
+    // 排序逻辑：将已勾选的表强行浮动到最上方置顶
+    result.sort((a, b) => {
+      const aSelected = selectedTables.includes(a.name);
+      const bSelected = selectedTables.includes(b.name);
+      if (aSelected && !bSelected) return -1;
+      if (!aSelected && bSelected) return 1;
+      return 0; // 维持原相对顺序
+    });
+
+    return result;
+  }, [availableTables, assetSearchText, showOnlySelected, selectedTables]);
+
+  // 自定义跨页全选（当前搜索结果）
+  const handleSelectAllFiltered = () => {
+    const filteredKeys = processedTables.map(t => t.name);
+    // 使用 Set 去重合并，防止把已经选中的其他表洗掉
+    const newSelected = Array.from(new Set([...selectedTables, ...filteredKeys]));
+    setSelectedTables(newSelected);
+    message.success(`已跨页全选当前列表下的 ${filteredKeys.length} 张表`);
+  };
+
+  // 自定义取消全选（当前搜索结果）
+  const handleDeselectAllFiltered = () => {
+    const filteredKeys = processedTables.map(t => t.name);
+    // 从已选列表中剔除当前可见的表
+    const newSelected = selectedTables.filter(key => !filteredKeys.includes(key));
+    setSelectedTables(newSelected);
+    message.info('已取消当前列表的选中状态');
+  };
 
   if (!currentUser) {
     return (
@@ -1412,15 +1456,29 @@ export default function App() {
         <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#e6f4ff', padding: '12px', borderRadius: '8px' }}>
           💡 <b>架构提示</b>：请手动勾选您业务中最核心的实体表或视图，AI 将只针对勾选项进行深度学习。
         </div>
-        <div style={{ marginBottom: 16 }}>
-          <Input.Search placeholder="搜索表名 (如: user) 或业务说明注释..." allowClear enterButton size="large" value={assetSearchText} onChange={(e) => setAssetSearchText(e.target.value)} />
+        <div style={{ marginBottom: 16, display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap', background: '#fafafa', padding: '12px', borderRadius: '8px', border: '1px solid #f0f0f0' }}>
+          <Input.Search 
+            placeholder="搜索表名或说明..." 
+            allowClear 
+            value={assetSearchText} 
+            onChange={(e) => setAssetSearchText(e.target.value)} 
+            style={{ width: 240 }}
+          />
+          <Checkbox checked={showOnlySelected} onChange={e => setShowOnlySelected(e.target.checked)}>
+            仅看已同步
+          </Checkbox>
+          <div style={{ flex: 1 }} />
+          <Space>
+            <Button onClick={handleSelectAllFiltered} size="small" type="primary" ghost>全选 (跨页)</Button>
+            <Button onClick={handleDeselectAllFiltered} size="small" danger>取消全选</Button>
+          </Space>
         </div>
         <Table 
           size="small" 
-          dataSource={availableTables.filter(t => t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase())))} 
+          dataSource={processedTables} 
           rowKey="name" 
           pagination={{ pageSize: 8 }} 
-          rowSelection={{ selectedRowKeys: selectedTables, onChange: setSelectedTables }}
+          rowSelection={{ selectedRowKeys: selectedTables, onChange: setSelectedTables, preserveSelectedRowKeys: true }}
           loading={isAssetLoading}
           locale={{ emptyText: isAssetLoading ? '正在嗅探底层成百上千张表及视图，这可能需要几十秒，请耐心等待...' : '未找到相关表数据' }}
           columns={[

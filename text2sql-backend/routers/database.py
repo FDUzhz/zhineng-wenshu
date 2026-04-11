@@ -14,7 +14,7 @@ from core.state import app_state
 from core.vanna_custom import CustomizedVanna, normalize_customer_id
 from core.security import get_current_user
 
-# 💡 引入数据库引擎
+# 引入数据库引擎
 from core.db import get_db
 from core.models import Tenant
 from core.config import get_default_tenant_settings, DATA_DIR
@@ -136,7 +136,6 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         app_state.active_db_names[tenant_id] = f"{db_type}: {source.get('database')}"
         app_state.active_db_types[tenant_id] = db_type
     except HTTPException:
-        # 保留业务层显式抛出的状态码（如 400 参数错误），避免被统一包装成 500
         raise
     except Exception as e:
         if vector_db_path and os.path.exists(vector_db_path):
@@ -294,6 +293,7 @@ async def delete_data_source(source_id: str, current_user: dict = Depends(get_cu
     
     return {"status": "success", "message": "数据源已删除"}
 
+
 @router.get("/api/tables")
 async def get_database_tables(current_user: dict = Depends(get_current_user)):
     tenant_id = current_user["tenant_id"]
@@ -330,10 +330,12 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
                 if 'training_data_type' in td.columns:
                     ddl_df = td[td['training_data_type'] == 'ddl']
                     for ddl in ddl_df['content'].tolist():
-                        # 放宽正则，允许匹配带点、横杠甚至中文的表/视图名
-                        match = re.search(r"CREATE\s+TABLE\s+[\`\"'\[]?([^\s\(\)\`\"'\]]+)", ddl, re.IGNORECASE)
+                        # 匹配 `CREATE TABLE 任何非(的字符 (`
+                        # 防止表名带有特殊字符、下划线甚至空格被误伤过滤
+                        match = re.search(r"CREATE\s+TABLE\s+([^\(]+?)\s*\(", ddl, re.IGNORECASE)
                         if match:
-                            trained_tables.append(match.group(1))
+                            t_name = match.group(1).strip(" `\"'[]\n\r\t")
+                            trained_tables.append(t_name)
         except Exception as e:
             pass
 
@@ -344,12 +346,11 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
 
 # 训练接口
 @router.post("/api/train_tables")
-async def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     try:
         tenant_vn = app_state.get_vn(tenant_id) 
         
-        # --- 1. 从数据库读取该企业真实的 LLM 配置，并注入大脑！ ---
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         if not tenant:
             raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
@@ -369,7 +370,6 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         tenant_vn.client = real_client
         tenant_vn.config['model'] = target_llm["model"]
         
-        # 💡 注入数据隔离条件
         normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
@@ -392,9 +392,12 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         active_db_name = app_state.active_db_names.get(tenant_id, "")
         db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
         table_list_str = "'" + "','".join(req.tables) + "'"
-        table_dict = {}
+        
+        # 预先初始化字典，并忽略大小写匹配
+        # 防止视图失效或无权限导致查不到字段，表名会显示未选中
+        actual_tables_map = {t.lower(): t for t in req.tables}
+        table_dict = {t: [] for t in req.tables}
 
-        # --- 2. 修复 SQLite 的 Bug (移除提前 return) ---
         if dialect == 'sqlite':
             for table_name in req.tables:
                 df_pragma = tenant_vn.run_sql(f"PRAGMA table_info('{table_name}')")
@@ -426,38 +429,30 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
                 c_comment = str(row.iloc[3]) if pd.notna(row.iloc[3]) else ""
                 if c_comment.lower() in ["nan", "none", "null"]: c_comment = ""
                 comment_str = f" -- {c_comment}" if c_comment else ""
-                if t not in table_dict: table_dict[t] = []
-                table_dict[t].append(f"{c_name} {c_type}{comment_str}")
+                
+                # 兼容大小写差异
+                target_t = t
+                if t not in table_dict:
+                    if t.lower() in actual_tables_map:
+                        target_t = actual_tables_map[t.lower()]
+                    else:
+                        table_dict[target_t] = []
+                
+                table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
 
         trained_count = 0
-        schema_for_prompt = "" 
         for t_name, cols in table_dict.items():
-            ddl_str = f"CREATE TABLE {t_name} (\n  " + ",\n  ".join(cols) + "\n);"
+            # 如果是无权访问或底表被删的视图，MySQL 返回的字段为空。
+            # 为了保证用户勾选的表不丢失，强行注入占位符字段
+            if not cols:
+                cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
+                
+            # 使用反引号紧密包裹，防止表名带空格或关键字
+            ddl_str = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + "\n);"
             tenant_vn.train(ddl=ddl_str) 
-            schema_for_prompt += ddl_str + "\n\n"
             trained_count += 1
-        return {"status": "success", "message": f"成功同步了 {trained_count} 张表！"}
-
-        # # --- 3. 修复大模型生成推荐问题的逻辑（使用真实客户端） ---
-        # try:
-        #     safe_db_name = active_db_name.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
-        #     cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{tenant_id}_{safe_db_name}.json") 
-        #     prompt = f"你是一个资深数据分析师。当前表结构：\n{schema_for_prompt[:4000]}\n请推测12个业务分析问题。要求包含icon(Emoji), title, desc。输出严格JSON数组。"
             
-        #     # 强制使用真实的 real_client 发送请求
-        #     response = real_client.chat.completions.create(
-        #         model=target_llm["model"], 
-        #         messages=[{"role": "user", "content": prompt}], 
-        #         temperature=0.8
-        #     )
-        #     json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
-        #     if json_str:
-        #         with open(cache_file, "w", encoding="utf-8") as f:
-        #             json.dump(json.loads(json_str.group()), f, ensure_ascii=False, indent=2)
-        # except Exception as cache_err:
-        #     print(f"⚠️ 推荐问题自动生成失败（不影响训练主流程）: {str(cache_err)}")
-
-        # return {"status": "success", "message": f"成功同步了 {trained_count} 张表，并为您生成了专属题库！"}
+        return {"status": "success", "message": f"成功同步了 {trained_count} 张表！"}
     except Exception as e:
         import traceback
         traceback.print_exc()
