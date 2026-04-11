@@ -7,7 +7,7 @@ from core.config import DEFAULT_MODEL_NAME, DATA_DIR
 # 1. 你的 JSON 文件路径
 JSON_FILE_PATH = '../test/business_rules.json'
 
-# 2. 目标数据库的配置 (必须与你当前系统连接的库保持绝对一致！)
+# 2. 目标数据库的配置
 TENANT_ID = "42"  # 租户账号
 DB_TYPE = "mysql"             # 数据库类型 (如 mysql, postgresql, sqlite)
 DB_NAME = "fengling20191112"  # 替换为你正在使用的真实数据库名
