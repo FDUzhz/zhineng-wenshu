@@ -497,13 +497,14 @@ async def update_system_settings(req: SystemSettingsRequest, current_user: dict 
         if tenant_id in app_state.vn_instances:
             del app_state.vn_instances[tenant_id]
 
-        if active_name:
-            tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-            if tenant and tenant.settings:
-                sources = tenant.settings.get("saved_data_sources", [])
-                current_source = next((s for s in sources if s.get("name") == active_name or s.get("id") in active_name), None)
-                if current_source:
-                    _connect_with_source_config(current_source, tenant_id)
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        if tenant and tenant.settings:
+            default_source_id = tenant.settings.get("default_data_source_id")
+            sources = tenant.settings.get("saved_data_sources", [])
+            current_source = next((s for s in sources if s.get("id") == default_source_id), None)
+            
+            if current_source:
+                _connect_with_source_config(current_source, tenant_id)
             
         return {"status": "success", "message": "系统全局配置已生效！"}
     except Exception as e:

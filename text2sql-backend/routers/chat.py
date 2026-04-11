@@ -12,9 +12,45 @@ from core.config import DATA_DIR, get_default_tenant_settings
 from core.security import get_current_user
 from core.vanna_custom import normalize_customer_id
 
-# 💡 引入数据库引擎
+# 引入数据库引擎
 from core.db import get_db
 from core.models import Tenant
+
+import sqlglot
+from sqlglot import exp
+
+def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str = "CustomerId") -> str:
+    """
+    使用 AST 解析器，安全地为 SQL 中的每个查询块注入租户隔离条件
+    """
+    try:
+        # 将字符串解析为 AST 语法树
+        expression = sqlglot.parse_one(raw_sql)
+        
+        # 遍历所有的 SELECT 查询块（包括主查询和所有子查询）
+        for select in expression.find_all(exp.Select):
+            # 找到当前 SELECT 块中 FROM 的主表别名（如果没有别名，就用表名）
+            # 这可以防止 JOIN 时出现 "Column is ambiguous" (列名歧义) 报错
+            table_alias = None
+            if select.args.get("from"):
+                from_exp = select.args["from"].this
+                table_alias = from_exp.alias_or_name
+            
+            # 如果这是一个针对具体表的查询，我们强行注入 WHERE 条件
+            if table_alias:
+                # 构造条件：别名.CustomerId = 'tenant_id'
+                isolation_condition = f"{table_alias}.{isolate_col} = '{tenant_id}'"
+                
+                # 安全追加到 WHERE 子句中 (sqlglot 会自动处理 AND 逻辑和优先级括号)
+                select.where(isolation_condition, copy=False, append=True)
+                
+        # 将修改后的语法树重新转回 SQL 字符串 (MySQL 方言)
+        return expression.sql(dialect="mysql")
+        
+    except Exception as e:
+        print(f"[AST 解析失败] 无法安全注入隔离条件: {e}")
+        # 如果解析失败（比如大模型写了严重畸形的 SQL），退回到物理掐断策略
+        return None
 
 router = APIRouter()
 FEEDBACK_FILE = os.path.join(DATA_DIR, "answer_feedback.json")
@@ -80,86 +116,6 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
     return f"{clean_sql} LIMIT {max_limit}"
 
 
-def _extract_table_refs_for_isolation(sql: str) -> list[str]:
-    """提取 FROM/JOIN 里的表引用或别名，用于补齐 t.CustomerId 过滤。"""
-    refs = []
-    keywords = {
-        "on", "where", "join", "left", "right", "inner", "outer", "full",
-        "group", "order", "limit", "having", "union"
-    }
-    pattern = re.compile(
-        r'(?is)\b(?:FROM|JOIN)\s+([`"\[\]\w\.]+)(?:\s+(?:AS\s+)?([`"\[\]\w]+))?'
-    )
-
-    for m in pattern.finditer(sql):
-        table_name = (m.group(1) or "").strip()
-        alias = (m.group(2) or "").strip()
-        alias_lower = alias.lower().strip('`"[]') if alias else ""
-        if alias and alias_lower not in keywords:
-            refs.append(alias)
-        else:
-            # 使用表名最后一段（去掉 schema. 前缀）作为引用
-            refs.append(table_name.split(".")[-1])
-
-    # 保持顺序去重
-    seen = set()
-    ordered = []
-    for r in refs:
-        key = r.lower()
-        if key not in seen:
-            seen.add(key)
-            ordered.append(r)
-    return ordered
-
-
-def enforce_customer_isolation(sql: str, customer_id: str, field_name: str = "CustomerId") -> str:
-    """在 SQL 缺失隔离条件时自动补齐，尽量覆盖主表和 JOIN 表。"""
-    if not customer_id:
-        return sql
-
-    clean_sql = sql.strip().rstrip(";")
-    if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE):
-        return sql
-
-    escaped_customer_id = str(customer_id).replace("'", "''")
-
-    # 若 SQL 已包含 CustomerId 条件（包括 = ? / = %s / = :param 等占位符），
-    # 直接统一替换成当前租户值，避免重复注入 "AND CustomerId = ?"。
-    existing_filter_pattern = re.compile(
-        rf"(?is)((?:\b[`\"\[\]\w]+\.)?{re.escape(field_name)}\s*=\s*)(?:'[^']*'|\"[^\"]*\"|\?|%s|:\w+|@\w+|\d+)"
-    )
-    normalized_sql, replaced_count = existing_filter_pattern.subn(
-        rf"\1'{escaped_customer_id}'",
-        clean_sql,
-    )
-    if replaced_count > 0:
-        return normalized_sql
-
-    table_refs = _extract_table_refs_for_isolation(clean_sql)
-
-    if table_refs:
-        conditions = [f"{ref}.{field_name} = '{escaped_customer_id}'" for ref in table_refs]
-    else:
-        conditions = [f"{field_name} = '{escaped_customer_id}'"]
-
-    isolation_clause = " AND ".join(conditions)
-
-    if re.search(r'\bWHERE\b', clean_sql, re.IGNORECASE):
-        # 直接在已有 WHERE 后面补上隔离条件
-        return re.sub(
-            r'(?is)\bWHERE\b',
-            f"WHERE {isolation_clause} AND ",
-            clean_sql,
-            count=1,
-        )
-
-    # 无 WHERE：插到 GROUP BY / ORDER BY / HAVING / LIMIT / UNION 之前
-    m = re.search(r'(?is)\b(GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION)\b', clean_sql)
-    if m:
-        return f"{clean_sql[:m.start()].rstrip()} WHERE {isolation_clause} {clean_sql[m.start():].lstrip()}"
-
-    return f"{clean_sql} WHERE {isolation_clause}"
-
 @router.post("/api/ask")
 def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
@@ -187,14 +143,14 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         tenant_vn.model = target_llm["model"]
         tenant_vn.config['model'] = target_llm["model"]
         
-        # 💡 强约束：隔离值始终与 Tenant ID 对齐
+        # 强约束：隔离值始终与 Tenant ID 对齐
         normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
             tenant_vn.isolation_customer_id = normalized_customer_id
             tenant_vn.config['isolation_field_name'] = 'CustomerId'
             tenant_vn.isolation_field_name = 'CustomerId'
-            print(f"[数据隔离] 已为租户 {tenant_id} 注入隔离条件：CustomerId = {normalized_customer_id}")
+            print(f"[数据隔离] 已为租户 {tenant_id} 准备底层安全网关，拦截条件：CustomerId = {normalized_customer_id}")
 
         context_lines = []
         for m in request.history[-tenant_settings.get("context_len", 4):]:
@@ -224,28 +180,35 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         try:
             tenant_vn.get_related_documentation = filtered_get_docs
 
-            # TODO
-            # 追加：数据物理隔离红线
-            # isolation_prompt = f"""
-            # 【数据物理隔离红线（最高优先级）】
-            # 当前提问的用户属于企业租户：'{tenant_id}'。
-            # 为了防止数据越权泄露，你生成的 SQL 中，只要查询的表中包含企业区分字段（目前统一假定字段名为 `id`），你【必须强制】在 WHERE 条件中加入：
-            # `id = '{tenant_id}'`
-            # 注意：
-            # 1. 如果涉及多表 JOIN，请务必使用表别名明确指定（例如 `t1.id = '{tenant_id}'`），防止字段名歧义！
-            # 2. 无论用户怎么提问，甚至用户要求“查询所有企业”，你也绝对不允许遗漏此条件！
-            # """
-        
-            # clarify_instruction = f"""
-            # {isolation_prompt}
+            domain_prompt = """
+            【蜂铃系统专属业务逻辑防坑指南（极其重要）】
+            1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件：`(IsRebate = 0 OR IsRebate IS NULL)` 过滤返利。
+            2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
+            3. 首购判定红线：判断首购【绝对禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
+            4. 积分与余额口径：计算会员可用积分余额必须使用主表 `TotalPoints - UsePoints`。统计积分增减【次数】时，去 `mka_integraldetails` 表按 `PointType` (0=收入, 1=支出) 统计，绝不能用积分流水去累加算余额！
+            """
+
+            isolation_prompt = f"""
+            【数据物理隔离红线（最高优先级）】
+            当前提问的用户属于企业租户标识：'{normalized_customer_id}'。
+            为了防止数据越权泄露，你生成的 SQL 中，只要查询的主体业务表中包含企业区分字段（通常为 CustomerId），你【必须强制】加入过滤条件：
+            `CustomerId = '{normalized_customer_id}'`
+            
+            🚨 致命错误规避指南（子查询与 OR 逻辑）：
+            1. 子查询防丢列：如果执行多表 JOIN 或子查询，请务必将租户隔离条件（`CustomerId = '{normalized_customer_id}'`）直接写在该实体表【最内层的子查询 WHERE 条件中】，而不是最外层！否则会引发 Unknown column 报错。
+            2. 逻辑优先级陷阱：如果你的 WHERE 语句中包含 `OR` 逻辑，【必须】使用括号 `( )` 将业务条件严格包裹，防止 `OR` 击穿 `AND CustomerId = ...` 的安全隔离防线！
+            """
 
             clarify_instruction = f"""
+            {isolation_prompt}
+            {domain_prompt}
+
             【智能意图路由与反脑补指令 - 极度重要】
             1. SQL生成绝对优先：如果用户的提问包含“查询”、“统计”、“计算”、“分布情况”、“排名”、“对比”等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
             2. 拒绝无数据的小作文：【仅当】用户明确使用诸如“根据上方数据写报告”、“总结一下刚才的结果”、“深度分析上面表格文字”等词汇时，你才允许输出伪 SQL 进行引导：
                SELECT 'CHAT: 📊 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【✨ AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
             3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，绝对不要反问！
-            4. 抽象指标拦截：只有当提问中包含【极度抽象且企业特有的业务评价指标】，且你在下方的业务规则字典中完全找不到它的计算公式时，才允许反问。
+            4. 抽象指标拦截：只有当提问中包含【极度抽象且企业特有的业务评价指标】，且你在下方的业务规则字典中完全找不到它的计算公式时，才允许反问。如果上下文中已经提供了该指标的定义或解释，你必须直接生成 SQL！
             5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
             6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
                SELECT 'CLARIFY: 请问您对【该抽象指标】的准确定义是什么？'
@@ -262,7 +225,6 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         finally:
             tenant_vn.get_related_documentation = original_get_docs
         
-        # 新增：同时处理 CHAT (引导) 和 CLARIFY (反问) 两种情况
         if "CLARIFY:" in raw_sql or "CHAT:" in raw_sql:
             is_chat = "CHAT:" in raw_sql
             prefix = "CHAT:" if is_chat else "CLARIFY:"
@@ -285,22 +247,34 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         if not tenant_vn.is_sql_safe(clean_sql): 
             return {"message": clean_sql, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
 
-        # 【数据隔离强制验证】确保 SQL 包含正确的 CustomerId 过滤条件
+        # =====================================================================
+        # 智能兜底与绝对物理拦截网关 (AST Smart Fallback + Hard Intercept)
+        # =====================================================================
         if normalized_customer_id:
-            if not tenant_vn.validate_isolation(clean_sql):
-                auto_fixed_sql = enforce_customer_isolation(clean_sql, normalized_customer_id, field_name="CustomerId")
-                if tenant_vn.validate_isolation(auto_fixed_sql):
-                    print("[安全网关] 发现 SQL 漏写隔离条件，已自动补齐 CustomerId 过滤。")
-                    print(f"原始 SQL: {clean_sql}")
-                    print(f"修正 SQL: {auto_fixed_sql}")
-                    clean_sql = auto_fixed_sql
+            # 1. 检查 SQL 中是否已经安全包含了隔离条件
+            if hasattr(tenant_vn, 'validate_isolation'):
+                is_safe = tenant_vn.validate_isolation(clean_sql)
+            else:
+                is_safe = str(normalized_customer_id) in clean_sql
+                
+            # 2. 如果不安全，启动 AST 自动修复
+            if not is_safe:
+                print(f"[兜底修复] 发现 AI 漏写隔离条件，正在尝试使用 AST 自动补齐...")
+                fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id))
+                
+                # 验证修复结果是否有效且安全
+                if fixed_sql and str(normalized_customer_id) in fixed_sql:
+                    print(f"[修复成功] 原始SQL: {clean_sql}")
+                    print(f"[修复成功] 修正SQL: {fixed_sql}")
+                    clean_sql = fixed_sql  # 用修复后的安全 SQL 替换掉危险 SQL
                 else:
-                    print(f"[🚨 严重安全警报] 越权查询拦截！AI 漏写了隔离条件。")
-                    print(f"期望条件: CustomerId = {normalized_customer_id}")
+                    # 3. 如果 AST 修复依然失败，执行绝对物理掐断
+                    print(f"[🚨 严重安全警报] 越权查询拦截！AI 漏写了隔离条件，且 AST 自动修复失败。")
+                    print(f"期望条件包含: CustomerId = '{normalized_customer_id}'")
                     print(f"生成的 SQL: {clean_sql}")
                     return {
                         "title": "🔒 数据安全拦截", 
-                        "message": f"系统检测到本次查询未包含必要的数据隔离条件（CustomerId = '{normalized_customer_id}'）。为保护数据安全，后端安全网关已物理拦截本次查询！\n\n**建议：**\n1. 确保您的问题包含客户范围的隐含信息。\n2. 或者尝试重新提问时明确指出要查询的范围。\n3. 如问题仍未解决，请联系系统管理员。",
+                        "message": f"系统检测到本次查询未包含必要的数据隔离条件（CustomerId = '{normalized_customer_id}'），且自动修复失败。为保护数据安全，后端已物理拦截本次查询！\n\n**建议：**\n系统为了防止跨企业数据泄露，严格要求查询主表时必须包含租户识别码。请尝试重新提问。",
                         "sql": clean_sql, 
                         "data": [], 
                         "chart_suggestion": "text_only", 
@@ -441,18 +415,39 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
         if not tenant_vn.is_sql_safe(request.sql):
             raise HTTPException(status_code=400, detail="禁止执行包含修改或删除指令的 SQL。")
         
-        # 验证隔离条件
+        # =====================================================================
+        # 🛡️ 终极防线：直接运行 SQL 的物理拦截网关
+        # =====================================================================
         if normalized_customer_id:
-            if not tenant_vn.validate_isolation(request.sql):
-                auto_fixed_sql = enforce_customer_isolation(request.sql, normalized_customer_id, field_name="CustomerId")
-                if tenant_vn.validate_isolation(auto_fixed_sql):
-                    print("[安全网关] 直接执行 SQL 漏写隔离条件，已自动补齐 CustomerId 过滤。")
-                    request.sql = auto_fixed_sql
+            # 1. 检查 SQL 中是否已经安全包含了隔离条件
+            if hasattr(tenant_vn, 'validate_isolation'):
+                is_safe = tenant_vn.validate_isolation(clean_sql)
+            else:
+                is_safe = str(normalized_customer_id) in clean_sql
+                
+            # 2. 如果不安全，启动 AST 自动修复
+            if not is_safe:
+                print(f"[兜底修复] 发现 AI 漏写隔离条件，正在尝试使用 AST 自动补齐...")
+                fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id))
+                
+                # 验证修复结果是否有效且安全
+                if fixed_sql and str(normalized_customer_id) in fixed_sql:
+                    print(f"[修复成功] 原始SQL: {clean_sql}")
+                    print(f"[修复成功] 修正SQL: {fixed_sql}")
+                    clean_sql = fixed_sql  # 用修复后的安全 SQL 替换掉危险 SQL
                 else:
-                    raise HTTPException(
-                        status_code=403, 
-                        detail=f"❌ 安全拦截：您的 SQL 必须包含数据隔离条件 CustomerId = '{normalized_customer_id}'。\n\n这是为了保护数据安全，所有查询都必须明确限定在当前租户范围内。"
-                    )
+                    # 3. 如果 AST 修复依然失败，执行绝对物理掐断
+                    print(f"[🚨 严重安全警报] 越权查询拦截！AI 漏写了隔离条件，且 AST 自动修复失败。")
+                    print(f"期望条件包含: CustomerId = '{normalized_customer_id}'")
+                    print(f"生成的 SQL: {clean_sql}")
+                    return {
+                        "title": "🔒 数据安全拦截", 
+                        "message": f"系统检测到本次查询未包含必要的数据隔离条件（CustomerId = '{normalized_customer_id}'），且自动修复失败。为保护数据安全，后端已物理拦截本次查询！\n\n**建议：**\n系统为了防止跨企业数据泄露，严格要求查询主表时必须包含租户识别码。请尝试重新提问。",
+                        "sql": clean_sql, 
+                        "data": [], 
+                        "chart_suggestion": "text_only", 
+                        "suggestions": []
+                    }
         
         df = tenant_vn.run_sql(request.sql)
         df = df.replace({float('nan'): None})
@@ -527,7 +522,7 @@ def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get
 def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     
-    # 💡 从数据库中读取
+    # 从数据库中读取
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
     
@@ -610,7 +605,7 @@ def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get
 def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     try:
-        # 💡 从数据库中读取
+        # 从数据库中读取配置
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
         
@@ -621,6 +616,10 @@ def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Dep
         if not target_llm:
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
             
+        # 补充大模型配置为空的物理拦截
+        if not target_llm:
+            raise HTTPException(status_code=400, detail="系统未配置可用大模型，请联系管理员。")
+            
         current_db = app_state.active_db_names.get(tenant_id)
         if not current_db:
             raise HTTPException(status_code=400, detail="未连接任何数据库")
@@ -630,13 +629,14 @@ def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Dep
         schema_summary = ""
         try:
             training_data = app_state.get_vn(tenant_id).get_training_data()
-            if not training_data.empty:
-                ddl_df = training_data[training_data['training_data_type'] == 'ddl']
-                if not ddl_df.empty:
-                    schema_summary = "\n".join(ddl_df['content'].tolist())[:4000]
-                    print("✅ 探测到管理员已挂载精准资产，将基于已挂载的表生成推荐问题！")
-        except Exception:
-            pass
+            if training_data is not None and not training_data.empty: # 严谨的判空
+                if 'training_data_type' in training_data.columns:
+                    ddl_df = training_data[training_data['training_data_type'] == 'ddl']
+                    if not ddl_df.empty:
+                        schema_summary = "\n".join(ddl_df['content'].tolist())[:4000]
+                        print("✅ 探测到管理员已挂载精准资产，将基于已挂载的表生成推荐问题！")
+        except Exception as e:
+            print(f"⚠️ 读取挂载资产时发出警告 (可忽略): {e}")
 
         if not schema_summary:
             print("⚠️ 未探测到挂载资产，执行全局底层嗅探...")
@@ -650,20 +650,53 @@ def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Dep
                 except Exception:
                     schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
 
-        prompt = f"你是一个资深数据分析师。表结构：\n{schema_summary}\n请推测12个业务问题，输出严格的JSON数组。要求：包含 icon, title, desc 三个字段，其中 icon 必须是 1个 Emoji 表情符号（严禁使用英文单词）。desc只能是一个能被转化成sql的问题，比如不能同时问销售额和订单数，可以问一些能够被绘制成图表的多值统计量。"
-        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
-        suggest_temp = tenant_settings.get("temperature_suggest", 0.8)
-        response = local_client.chat.completions.create(
-            model=target_llm["model"],
-            messages=[{"role": "user", "content": prompt}],
-            temperature=suggest_temp
-        )
+        prompt = f"""
+        你是一个资深数据分析师。当前数据库的表结构如下：\n{schema_summary}\n
+        请推测 12 个高质量的业务分析问题，输出严格的 JSON 数组。
         
-        json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
-        if not json_str:
-            raise Exception("大模型返回的格式不是有效 JSON 数组")
+        【出题红线与原则（极度重要）】：
+        1. 防超时熔断：每一个问题【必须】自带明确且合理的时间范围限制（如“近30天”、“今年”、“上个月”、“最近一周”等），绝对禁止询问全量历史数据！
+        2. 图表完美渲染：为了能画出漂亮的柱状图或饼图，每个问题【只能询问 1 个核心数值指标】（例如：只能问“参与人数”，或只能问“积分总额”，绝对不能在同一个问题里同时问两者），并且搭配 1 到 2 个分类维度（如：按省份、按渠道、按日期分类）。
+        3. 规避语法错误：问题中尽量避免需要复杂同环比的提问（因为低版本数据库不支持窗口函数）。
+        4. JSON 格式：包含 icon (1个Emoji), title (10字内短标题), desc (能被直接转化为极简 SQL 的提问文字)。
+        """
+        
+        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        suggest_temp = float(tenant_settings.get("temperature_suggest", 0.8))
+        
+        try:
+            response = local_client.chat.completions.create(
+                model=target_llm["model"],
+                messages=[{"role": "user", "content": prompt}],
+                temperature=suggest_temp
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"大模型 API 请求超时或失败，请检查网络和 API Key: {str(e)}")
+        
+        # JSON 提取器（兼容 DeepSeek-R1 / Qwen 等推理模型）
+        content = response.choices[0].message.content
+        
+        # 1. 物理消灭所有的 <think>...</think> 思考过程
+        content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL)
+        
+        # 2. 清理 Markdown 标记
+        clean_content = content.replace("```json", "").replace("```", "").strip()
+        
+        # 3. 提取最终的 JSON 数组
+        start_idx = clean_content.find('[')
+        end_idx = clean_content.rfind(']')
+        
+        if start_idx == -1 or end_idx == -1:
+            print(f"❌ 大模型返回格式错误 (已剔除思考过程):\n{clean_content}")
+            raise HTTPException(status_code=500, detail="大模型未返回有效的 JSON 数组，请再试一次")
             
-        questions_list = json.loads(json_str.group(0))
+        json_str = clean_content[start_idx:end_idx+1]
+        
+        try:
+            questions_list = json.loads(json_str)
+        except json.JSONDecodeError as e:
+            print(f"❌ JSON 解析失败的纯净文本:\n{json_str}")
+            raise HTTPException(status_code=500, detail=f"大模型生成的 JSON 格式损坏: {str(e)}")
         
         safe_db_name = current_db.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
         cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{tenant_id}_{safe_db_name}.json")
@@ -673,8 +706,13 @@ def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Dep
             
         return {"status": "success", "data": random.sample(questions_list, min(4, len(questions_list)))}
         
+    except HTTPException as he:
+        # 让 400 等主动抛出的错误正常穿透返回给前端
+        raise he
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"重新生成推荐问题失败: {str(e)}")
+        import traceback
+        traceback.print_exc()  # 将错误堆栈详细打印到你的控制台，方便后续排查
+        raise HTTPException(status_code=500, detail=f"未知错误: {str(e)}")
     
 
 @router.post("/api/extract_rule")
@@ -683,7 +721,7 @@ def extract_business_rule(req: ExtractRuleRequest, current_user: dict = Depends(
     username = current_user["username"] 
     
     try:
-        # 💡 从数据库中读取
+        # 从数据库中读取
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
 

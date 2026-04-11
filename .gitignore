@@ -5,6 +5,8 @@
 data/
 *.db
 experience/
+*.json
+report/
 
 # 防止遗留在根目录的 AI 记忆数据被误提交
 chroma.sqlite3
