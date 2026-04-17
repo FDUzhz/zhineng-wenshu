@@ -179,7 +179,7 @@ export default function MainWorkspace({
     setRagOffset(0);
   }, [activeSessionId]);
 
-  const handleSend = async (text = null, historyOverride = null) => {
+  const handleSend = async (text = null, historyOverride = null, isForced = false) => {
     const query = text || inputValue;
     if (!query.trim()) return;
 
