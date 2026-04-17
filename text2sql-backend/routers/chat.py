@@ -351,16 +351,35 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             last_failure_reason = ""
             used_cache_strategy = "llm_task"
 
-            # 一级命中：完全相同问题，直接复用缓存 SQL（跳过大模型）
-            cached_sql = get_cached_exact_sql(question_cache_key)
-            if cached_sql:
-                clean_sql = strip_sql_fence(cached_sql)
-                used_cache_strategy = "exact_cache_hit"
-                print("[缓存命中] 完全相同问题命中 SQL 缓存，跳过大模型生成")
+            # 拦截前端传来的强制刷新指令
+            if getattr(request, 'force_refresh', False):
+                print("🔄 [强制刷新] 接收到重试指令，无视内存精确缓存，触发深度思考！")
+                cached_sql = None
+                used_cache_strategy = "force_refresh"
+                
+                # 在重新生成前，先把 ChromaDB 里这个问题的旧向量删掉，防止数据重复/冲突
+                try:
+                    training_data = tenant_vn.get_training_data()
+                    if training_data is not None and not training_data.empty:
+                        sql_docs = training_data[training_data['training_data_type'] == 'sql']
+                        for index, row in sql_docs.iterrows():
+                            # 如果向量库里已经存在这个问题的 SQL 就删除
+                            if request.query in row['question']:
+                                tenant_vn.remove_training_data(id=row['id'])
+                    print(f"🧹 [强制刷新清创] 已清空该问题 '{request.query}' 对应的历史向量。")
+                except Exception as e:
+                    pass
+            else:
+                # 一级命中：完全相同问题，直接复用缓存 SQL（跳过大模型）
+                cached_sql = get_cached_exact_sql(question_cache_key)
+                if cached_sql:
+                    clean_sql = strip_sql_fence(cached_sql)
+                    used_cache_strategy = "exact_cache_hit"
+                    print("[缓存命中] 完全相同问题命中 SQL 缓存，跳过大模型生成")
 
             # 二级命中：RAG 相似问题召回，完全相同优先直接复用 SQL
             similar_sql_hint = ""
-            if not clean_sql:
+            if not clean_sql and not getattr(request, 'force_refresh', False):
                 similar_items = get_cached_rag_similar(question_cache_key)
                 if similar_items is None:
                     try:
@@ -703,13 +722,42 @@ def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get
             records = records[-3000:]
         save_feedback_records(records)
 
-    if feedback_type == "like" and req.sql and req.query:
+    tenant_vn = app_state.get_vn(tenant_id)
+    if feedback_type in ["like", "up"] and req.sql and req.query:
         try:
-            app_state.get_vn(tenant_id).train(question=req.query, sql=req.sql)
+            tenant_vn.train(question=req.query, sql=req.sql)
         except Exception as e:
             print(f"点赞自动学习写入 SQL 经验库失败: {e}")
+            
+    elif feedback_type in ["dislike", "down"] and req.query:
+        # 1. 清理内存缓存 (包含精确缓存 exact_sql_cache 和 相似缓存 rag_similar_cache)
+        normalized_q = normalize_question_text(req.query)
+        with cache_lock:
+            # 删除命中精确匹配的 key
+            exact_keys_to_delete = [k for k in exact_sql_cache.keys() if normalized_q in k]
+            for k in exact_keys_to_delete:
+                exact_sql_cache.pop(k, None)
+            # 删除命中相似度匹配的 key
+            rag_keys_to_delete = [k for k in rag_similar_cache.keys() if normalized_q in k]
+            for k in rag_keys_to_delete:
+                rag_similar_cache.pop(k, None)
+                
+        # 2. 清理 ChromaDB 向量库中的错误 SQL 经验
+        try:
+            training_data = tenant_vn.get_training_data()
+            if training_data is not None and not training_data.empty:
+                sql_docs = training_data[training_data['training_data_type'] == 'sql']
+                for index, row in sql_docs.iterrows():
+                    # 如果向量库里的 question 包含了用户当前点踩的问题，则将其遗忘
+                    if req.query in row['question']:
+                        tenant_vn.remove_training_data(id=row['id'])
+            print(f"🧹 [清理缓存] 收到点踩，已从内存与向量库中抹除问题: {req.query}")
+        except Exception as e:
+            print(f"清理向量库失败: {e}")
 
-    return {"status": "success", "message": "反馈已记录，后续回答会参考您的偏好"}
+    # 动态提示词
+    msg = "感谢点赞！系统已记录该正确逻辑。" if feedback_type in ["like", "up"] else "已收到反馈！错误的系统记忆已被即时抹除。"
+    return {"status": "success", "message": msg}
 
 @router.get("/api/suggestions")
 def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):

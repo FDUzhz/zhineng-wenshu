@@ -28,7 +28,7 @@ class AskRequest(BaseModel):
     db_id: Optional[str] = None
     history: list = []
     llm_id: Optional[str] = None
-    # username 和 tenant_id 已被 JWT Token 接管，从入参中剔除！
+    force_refresh: bool = False # 告诉后端是否跳过缓存
 
 class RunSQLRequest(BaseModel):
     sql: str

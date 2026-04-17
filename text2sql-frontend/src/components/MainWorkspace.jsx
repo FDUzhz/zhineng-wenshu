@@ -36,16 +36,28 @@ export default function MainWorkspace({
         try {
           const currentTenant = currentUser?.tenant_id || 'default_tenant';
           const res = await axios.get(`${API_BASE}/api/suggestions?llm_id=${myLlmId}&tenant_id=${currentTenant}`);
-          setDynamicSuggestions(res.data);
+          
+          // 兼容后端返回 `{ status: "success", data: [...] }` 或直接返回数组
+          let remoteData = [];
+          if (Array.isArray(res.data)) {
+            remoteData = res.data;
+          } else if (res.data && Array.isArray(res.data.data)) {
+            remoteData = res.data.data;
+          }
+          setDynamicSuggestions(remoteData);
         } catch (error) {
           console.error("无法获取动态推荐", error);
+          setDynamicSuggestions([]);
         } finally {
           setLoadingSuggestions(false);
         }
       };
       fetchSuggestions();
+    } else if (messages.length > 0) {
+      // 切到有消息的会话时，主动清空推荐，防止切回新会话时出现旧数据残留闪烁
+      setDynamicSuggestions([]);
     }
-  }, [messages.length, currentDb]);
+  }, [messages.length, currentDb, myLlmId, activeSessionId]);
 
   const [inputValue, setInputValue] = useState('');
   const [ragOffset, setRagOffset] = useState(0);
@@ -224,7 +236,8 @@ export default function MainWorkspace({
         history: currentHistory,
         llm_id: myLlmId, 
         username: currentUser?.username || 'default_user',
-        tenant_id: currentUser?.tenant_id || 'default_tenant'
+        tenant_id: currentUser?.tenant_id || 'default_tenant',
+        force_refresh: isForced
       }, {
         signal: abortControllerRef.current.signal 
       });
@@ -338,7 +351,7 @@ export default function MainWorkspace({
     const userMsg = messages[msgIndex - 1];
     if (userMsg.role !== 'user') return;
     const newHistory = messages.slice(0, msgIndex - 1);
-    handleSend(userMsg.content, newHistory);
+    handleSend(userMsg.content, newHistory, true);
   };
 
   const handleSaveToKB = async (systemMsgId) => {
@@ -490,7 +503,11 @@ export default function MainWorkspace({
         sql: systemMsg.sql || null,
         feedback_type: feedbackType
       });
-      message.success(feedbackType === 'like' ? '已点赞，AI 会学习您的偏好' : '已收到点踩反馈，后续会优化回答');
+      if (feedbackType === 'like') {
+        message.success('已点赞！系统将固化该正确逻辑。');
+      } else {
+        message.warning('已反馈！错误的记忆已被系统即时抹除。');
+      }
     } catch (error) {
       message.error(error.response?.data?.detail || '反馈提交失败，请稍后重试');
     }
@@ -653,7 +670,7 @@ export default function MainWorkspace({
                       <Spin size="large" style={{ marginBottom: '16px' }} />
                       <span>AI 正在阅读数据库表结构，为您生成专属推荐问题...</span>
                    </div>
-                ) : (!dynamicSuggestions || dynamicSuggestions.length === 0) && !isRefreshingSugg ? (
+                ) : (!Array.isArray(dynamicSuggestions) || dynamicSuggestions.length === 0) && !isRefreshingSugg ? (
                    <div style={{ padding: '40px', textAlign: 'center', background: '#fafafa', borderRadius: '12px', border: '1px dashed #d9d9d9' }}>
                      <div style={{ color: '#888', marginBottom: 16 }}>暂无推荐问题，可能是底层 AI 尚未准备好</div>
                      <Button type="primary" onClick={handleForceRefreshSuggestions} loading={isRefreshingSugg}>
