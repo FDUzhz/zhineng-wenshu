@@ -831,8 +831,15 @@ export default function App() {
   };
 
 
-  // 💡 会话管理 - 云端联动版
+  // 会话管理 - 云端联动版
   const handleNewChat = () => { 
+    const existingEmptySession = sessions.find(s => s.messages && s.messages.length === 0);
+    if (existingEmptySession) {
+      message.warning("当前已是全新的探索窗口！");
+      setActiveSessionId(existingEmptySession.id);
+      setCurrentView('chat');
+      return; // 拦截，不再创建
+    }
     const newSession = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }; 
     setSessions([newSession, ...sessions]); 
     setActiveSessionId(newSession.id); 
@@ -968,7 +975,13 @@ export default function App() {
 
   const getGroupedMenuItems = () => {
     const now = Date.now(); const pinned = []; const today = []; const recent = []; const older = [];
-    sessions.forEach(s => {
+    const sortedSessions = [...sessions].sort((a, b) => {
+      const timeA = a.timestamp || 0;
+      const timeB = b.timestamp || 0;
+      return timeB - timeA;
+    });
+
+    sortedSessions.forEach(s => {
       const diffDays = (now - (s.timestamp || now)) / (1000 * 3600 * 24);
       const sessionMenu = { items: [ { key: 'pin', icon: <PushpinOutlined />, label: s.isPinned ? '取消置顶' : '置顶', onClick: (e) => { e.domEvent.stopPropagation(); handleTogglePinSession(s.id); } }, { type: 'divider' }, { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: (e) => { e.domEvent.stopPropagation(); handleRenameSession(s); } }, { key: 'delete', icon: <DeleteOutlined />, label: '删除', danger: true, onClick: (e) => { e.domEvent.stopPropagation(); handleDeleteSession(s.id); } } ] };
       const menuItem = { 
@@ -1146,17 +1159,27 @@ export default function App() {
       </Header>
 
       <Layout>
-        <Sider width={260} theme="light" style={{ borderRight: '1px solid #f0f0f0', display: currentView === 'chat' ? 'block' : 'none', display: 'flex', flexDirection: 'column' }}>
-          <div style={{ padding: '16px' }}>
-            <Button type="dashed" block icon={<PlusOutlined />} onClick={handleNewChat} style={{ height: '40px', borderColor: '#1677ff', color: '#1677ff' }}>新建探索</Button>
-          </div>
-          <div style={{ flex: 1, overflowY: 'auto' }}>
-            <Menu mode="inline" selectedKeys={[activeSessionId]} onClick={(e) => setActiveSessionId(e.key)} style={{ borderRight: 'none' }} items={getGroupedMenuItems()} />
-          </div>
-          <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
-            <Button type="text" danger block icon={<ClearOutlined />} onClick={handleClearAllSessions} style={{ textAlign: 'left', color: '#ff4d4f' }}>
-              清空历史记录
-            </Button>
+        <Sider width={260} theme="light" style={{ borderRight: '1px solid #f0f0f0', display: currentView === 'chat' ? 'block' : 'none' }}>
+          {/* 在 Sider 内部单独包一层占满 100% 高度的 Flex 容器 */}
+          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            
+            {/* 头部按钮 */}
+            <div style={{ padding: '16px' }}>
+              <Button type="dashed" block icon={<PlusOutlined />} onClick={handleNewChat} style={{ height: '40px', borderColor: '#1677ff', color: '#1677ff' }}>新建探索</Button>
+            </div>
+            
+            {/* 中间历史列表 (此层负责滚动) */}
+            <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }}>
+              <Menu mode="inline" selectedKeys={[activeSessionId]} onClick={(e) => setActiveSessionId(e.key)} style={{ borderRight: 'none' }} items={getGroupedMenuItems()} />
+            </div>
+            
+            {/* 底部清空按钮 */}
+            <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
+              <Button type="text" danger block icon={<ClearOutlined />} onClick={handleClearAllSessions} style={{ textAlign: 'left', color: '#ff4d4f' }}>
+                清空历史记录
+              </Button>
+            </div>
+            
           </div>
         </Sider>
 
