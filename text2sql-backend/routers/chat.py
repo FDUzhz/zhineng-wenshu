@@ -56,6 +56,66 @@ router = APIRouter()
 FEEDBACK_FILE = os.path.join(DATA_DIR, "answer_feedback.json")
 feedback_lock = Lock()
 
+SQL_EXECUTOR_MAX_WORKERS = int(os.getenv("SQL_EXECUTOR_MAX_WORKERS", "24"))
+SQL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=SQL_EXECUTOR_MAX_WORKERS)
+
+SQL_EXACT_CACHE_TTL_SEC = int(os.getenv("SQL_EXACT_CACHE_TTL_SEC", "1800"))
+RAG_SIMILAR_CACHE_TTL_SEC = int(os.getenv("RAG_SIMILAR_CACHE_TTL_SEC", "300"))
+cache_lock = Lock()
+exact_sql_cache = {}
+rag_similar_cache = {}
+
+
+def normalize_question_text(text: str) -> str:
+    return " ".join((text or "").strip().lower().split())
+
+
+def build_question_cache_key(tenant_id: str, db_name: str, llm_id: str, question: str) -> str:
+    normalized_q = normalize_question_text(question)
+    return f"{tenant_id}::{db_name or ''}::{llm_id or ''}::{normalized_q}"
+
+
+def _prune_expired_cache(cache_map: dict, ttl_sec: int, now_ts: float):
+    expired_keys = [k for k, v in cache_map.items() if now_ts - v.get("ts", 0) > ttl_sec]
+    for k in expired_keys:
+        cache_map.pop(k, None)
+
+
+def get_cached_exact_sql(cache_key: str) -> str:
+    now_ts = time.time()
+    with cache_lock:
+        _prune_expired_cache(exact_sql_cache, SQL_EXACT_CACHE_TTL_SEC, now_ts)
+        hit = exact_sql_cache.get(cache_key)
+        if not hit:
+            return ""
+        hit["ts"] = now_ts
+        return hit.get("sql", "")
+
+
+def set_cached_exact_sql(cache_key: str, sql: str, source: str = "llm"):
+    if not sql:
+        return
+    now_ts = time.time()
+    with cache_lock:
+        exact_sql_cache[cache_key] = {"sql": sql, "source": source, "ts": now_ts}
+
+
+def get_cached_rag_similar(cache_key: str):
+    now_ts = time.time()
+    with cache_lock:
+        _prune_expired_cache(rag_similar_cache, RAG_SIMILAR_CACHE_TTL_SEC, now_ts)
+        hit = rag_similar_cache.get(cache_key)
+        if not hit:
+            return None
+        hit["ts"] = now_ts
+        return hit.get("items")
+
+
+def set_cached_rag_similar(cache_key: str, items: list):
+    now_ts = time.time()
+    with cache_lock:
+        rag_similar_cache[cache_key] = {"items": items or [], "ts": now_ts}
+
 def load_feedback_records():
     if not os.path.exists(FEEDBACK_FILE):
         return []
@@ -116,6 +176,60 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
     return f"{clean_sql} LIMIT {max_limit}"
 
 
+def strip_sql_fence(raw_sql: str) -> str:
+    if not raw_sql:
+        return ""
+    return re.sub(r'```sql\\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
+
+
+def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: str = "mysql") -> dict:
+    """由大模型进行 SQL 语法审查，必要时返回修正 SQL。"""
+    review_prompt = f"""
+你是资深 SQL 审查专家。请对以下 SQL 进行语法与可执行性审查。
+
+要求：
+1. 仅检查语法、字段引用合理性、括号/引号/别名等问题，不要改变业务语义。
+2. 如果 SQL 有问题，请在尽量不改业务语义前提下修复。
+3. 最终只输出 JSON，不要输出任何解释性文字。
+
+输出格式：
+{{
+  "passed": true/false,
+  "sql": "修正后的SQL或原SQL",
+  "reason": "简短原因"
+}}
+
+方言：{dialect}
+待审查 SQL：
+{sql}
+"""
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": review_prompt}],
+            temperature=0
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        json_match = re.search(r'\{.*\}', content, re.DOTALL)
+        if not json_match:
+            return {"passed": False, "sql": sql, "reason": "语法审查返回非 JSON"}
+
+        payload = json.loads(json_match.group())
+        reviewed_sql = strip_sql_fence(payload.get("sql") or sql)
+        if not reviewed_sql:
+            reviewed_sql = sql
+
+        passed = payload.get("passed", False)
+        if isinstance(passed, str):
+            passed = passed.strip().lower() in ["true", "1", "yes", "ok"]
+
+        reason = str(payload.get("reason") or "")
+        return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason}
+    except Exception as e:
+        return {"passed": False, "sql": sql, "reason": f"语法审查异常: {str(e)}"}
+
+
 @router.post("/api/ask")
 def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
@@ -151,6 +265,15 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             tenant_vn.config['isolation_field_name'] = 'CustomerId'
             tenant_vn.isolation_field_name = 'CustomerId'
             print(f"[数据隔离] 已为租户 {tenant_id} 准备底层安全网关，拦截条件：CustomerId = {normalized_customer_id}")
+
+        active_db_name = app_state.active_db_names.get(tenant_id, "")
+        selected_llm_id = request.llm_id or default_id or target_llm.get("id", "")
+        question_cache_key = build_question_cache_key(
+            tenant_id=tenant_id,
+            db_name=active_db_name,
+            llm_id=selected_llm_id,
+            question=request.query
+        )
 
         context_lines = []
         for m in request.history[-tenant_settings.get("context_len", 4):]:
@@ -220,100 +343,170 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             """
 
             final_query = f"{context_str}\n{feedback_instruction}\n\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
-            raw_sql = tenant_vn.generate_sql(question=final_query, allow_llm_to_see_data=True)
+
+            max_rounds = 3
+            df = None
+            safe_sql = None
+            clean_sql = None
+            last_failure_reason = ""
+            used_cache_strategy = "llm_task"
+
+            # 一级命中：完全相同问题，直接复用缓存 SQL（跳过大模型）
+            cached_sql = get_cached_exact_sql(question_cache_key)
+            if cached_sql:
+                clean_sql = strip_sql_fence(cached_sql)
+                used_cache_strategy = "exact_cache_hit"
+                print("[缓存命中] 完全相同问题命中 SQL 缓存，跳过大模型生成")
+
+            # 二级命中：RAG 相似问题召回，完全相同优先直接复用 SQL
+            similar_sql_hint = ""
+            if not clean_sql:
+                similar_items = get_cached_rag_similar(question_cache_key)
+                if similar_items is None:
+                    try:
+                        similar_items = tenant_vn.get_similar_question_sql(request.query) or []
+                    except Exception:
+                        similar_items = []
+                    set_cached_rag_similar(question_cache_key, similar_items)
+
+                normalized_current_q = normalize_question_text(request.query)
+                exact_rag_item = next(
+                    (
+                        item for item in similar_items
+                        if normalize_question_text(item.get("question", "")) == normalized_current_q and item.get("sql")
+                    ),
+                    None
+                )
+
+                if exact_rag_item:
+                    clean_sql = strip_sql_fence(exact_rag_item.get("sql", ""))
+                    used_cache_strategy = "rag_exact_question_hit"
+                    print("[RAG命中] 向量库命中完全相同问题，直接复用历史 SQL")
+                elif similar_items:
+                    top_item = similar_items[0]
+                    q_demo = (top_item.get("question") or "").strip()
+                    sql_demo = strip_sql_fence(top_item.get("sql") or "")
+                    if q_demo and sql_demo:
+                        similar_sql_hint = (
+                            "\n\n【RAG相似问题参考（优先借鉴其 SQL 结构）】\n"
+                            f"相似问题: {q_demo}\n"
+                            f"参考SQL:\n{sql_demo}\n"
+                            "请在保持当前用户问题语义准确的前提下，优先复用这条 SQL 的结构。"
+                        )
+
+            if clean_sql:
+                # 缓存直接命中时，不再走大模型语法检测和生成链路
+                max_rounds = 1
+
+            for round_no in range(1, max_rounds + 1):
+                round_hint = ""
+                if last_failure_reason:
+                    round_hint = (
+                        "\n\n【上一轮失败原因（请据此修复 SQL）】\n"
+                        f"{last_failure_reason}\n"
+                        "请输出一条可直接执行的 SQL（仅 SQL，不要解释）。"
+                    )
+
+                if clean_sql:
+                    raw_sql = clean_sql
+                else:
+                    task_query = final_query + similar_sql_hint + round_hint
+                    raw_sql = tenant_vn.generate_sql(question=task_query, allow_llm_to_see_data=True)
+
+                if "CLARIFY:" in raw_sql or "CHAT:" in raw_sql:
+                    is_chat = "CHAT:" in raw_sql
+                    prefix = "CHAT:" if is_chat else "CLARIFY:"
+                    match = re.search(fr"{prefix}\s*(.*?)('|\"|$)", raw_sql)
+                    msg = match.group(1).strip() if match else ""
+                    return {"message": msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
+
+                clean_sql = strip_sql_fence(raw_sql)
+                if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
+                    last_failure_reason = f"第 {round_no} 轮生成的 SQL 不可执行: {clean_sql[:200]}"
+                    continue
+
+                if not clean_sql or used_cache_strategy == "llm_task":
+                    syntax_review = review_sql_syntax_with_llm(
+                        client=new_client,
+                        model=target_llm["model"],
+                        sql=clean_sql,
+                        dialect=getattr(tenant_vn, "dialect", "mysql")
+                    )
+                    if not syntax_review.get("passed"):
+                        last_failure_reason = f"第 {round_no} 轮语法审查未通过: {syntax_review.get('reason', '未知原因')}"
+                        clean_sql = syntax_review.get("sql", clean_sql)
+                        continue
+
+                    clean_sql = syntax_review.get("sql", clean_sql)
+
+                if not tenant_vn.is_sql_safe(clean_sql):
+                    last_failure_reason = f"第 {round_no} 轮 SQL 触发安全规则（包含危险关键词）"
+                    continue
+
+                # =====================================================================
+                # 智能兜底与绝对物理拦截网关 (AST Smart Fallback + Hard Intercept)
+                # =====================================================================
+                if normalized_customer_id:
+                    if hasattr(tenant_vn, 'validate_isolation'):
+                        is_safe = tenant_vn.validate_isolation(clean_sql)
+                    else:
+                        is_safe = str(normalized_customer_id) in clean_sql
+
+                    if not is_safe:
+                        print(f"[兜底修复] 第 {round_no} 轮发现隔离条件缺失，尝试 AST 自动补齐...")
+                        fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id))
+
+                        if fixed_sql and str(normalized_customer_id) in fixed_sql:
+                            clean_sql = fixed_sql
+                        else:
+                            last_failure_reason = (
+                                f"第 {round_no} 轮越权风险：缺失 CustomerId = '{normalized_customer_id}'，"
+                                "且 AST 修复失败"
+                            )
+                            continue
+
+                try:
+                    safe_sql = enforce_sql_limit(clean_sql, max_limit=tenant_settings.get("max_limit", 500))
+                    timeout_sec = float(tenant_settings.get("timeout", 30))
+
+                    print(f"[任务执行器] 第 {round_no}/{max_rounds} 轮执行 SQL")
+                    print(f"[安全引擎] 当前物理熔断阈值: {timeout_sec} 秒")
+                    print(f"[执行 SQL] {safe_sql}")
+
+                    start_time = time.time()
+                    future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
+
+                    try:
+                        df = future.result(timeout=timeout_sec)
+                        elapsed_time = time.time() - start_time
+                        print(f"[性能探针] 第 {round_no} 轮执行成功，耗时: {elapsed_time:.4f} 秒")
+                        set_cached_exact_sql(question_cache_key, safe_sql, source=used_cache_strategy)
+                        break
+                    except concurrent.futures.TimeoutError:
+                        future.cancel()
+                        elapsed_time = time.time() - start_time
+                        last_failure_reason = (
+                            f"第 {round_no} 轮超时，{elapsed_time:.2f}s 超过阈值 {timeout_sec}s；"
+                            "请收敛查询范围或减少扫描数据量"
+                        )
+                        print(f"[安全引擎] 第 {round_no} 轮触发物理熔断")
+                        continue
+                except Exception as exec_err:
+                    last_failure_reason = f"第 {round_no} 轮执行失败: {str(exec_err)}"
+                    continue
+
+            if df is None:
+                return {
+                    "title": "SQL任务执行失败",
+                    "message": f"系统已按任务链自动重试 {max_rounds} 轮（生成->语法审查->执行），仍未成功。最后原因：{last_failure_reason}",
+                    "sql": safe_sql or clean_sql,
+                    "data": [],
+                    "chart_suggestion": "text_only",
+                    "suggestions": []
+                }
         
         finally:
             tenant_vn.get_related_documentation = original_get_docs
-        
-        if "CLARIFY:" in raw_sql or "CHAT:" in raw_sql:
-            is_chat = "CHAT:" in raw_sql
-            prefix = "CHAT:" if is_chat else "CLARIFY:"
-            match = re.search(fr"{prefix}\s*(.*?)('|\"|$)", raw_sql)
-            msg = match.group(1).strip() if match else ""
-            return {"message": msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
-            
-        clean_sql = re.sub(r'```sql\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
-        
-        if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
-            return {
-                "title": "AI 缺少判断依据", 
-                "message": clean_sql,
-                "sql": None, 
-                "data": [], 
-                "chart_suggestion": None, 
-                "suggestions": []
-            }
-            
-        if not tenant_vn.is_sql_safe(clean_sql): 
-            return {"message": clean_sql, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
-
-        # =====================================================================
-        # 智能兜底与绝对物理拦截网关 (AST Smart Fallback + Hard Intercept)
-        # =====================================================================
-        if normalized_customer_id:
-            # 1. 检查 SQL 中是否已经安全包含了隔离条件
-            if hasattr(tenant_vn, 'validate_isolation'):
-                is_safe = tenant_vn.validate_isolation(clean_sql)
-            else:
-                is_safe = str(normalized_customer_id) in clean_sql
-                
-            # 2. 如果不安全，启动 AST 自动修复
-            if not is_safe:
-                print(f"[兜底修复] 发现 AI 漏写隔离条件，正在尝试使用 AST 自动补齐...")
-                fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id))
-                
-                # 验证修复结果是否有效且安全
-                if fixed_sql and str(normalized_customer_id) in fixed_sql:
-                    print(f"[修复成功] 原始SQL: {clean_sql}")
-                    print(f"[修复成功] 修正SQL: {fixed_sql}")
-                    clean_sql = fixed_sql  # 用修复后的安全 SQL 替换掉危险 SQL
-                else:
-                    # 3. 如果 AST 修复依然失败，执行绝对物理掐断
-                    print(f"[🚨 严重安全警报] 越权查询拦截！AI 漏写了隔离条件，且 AST 自动修复失败。")
-                    print(f"期望条件包含: CustomerId = '{normalized_customer_id}'")
-                    print(f"生成的 SQL: {clean_sql}")
-                    return {
-                        "title": "🔒 数据安全拦截", 
-                        "message": f"系统检测到本次查询未包含必要的数据隔离条件（CustomerId = '{normalized_customer_id}'），且自动修复失败。为保护数据安全，后端已物理拦截本次查询！\n\n**建议：**\n系统为了防止跨企业数据泄露，严格要求查询主表时必须包含租户识别码。请尝试重新提问。",
-                        "sql": clean_sql, 
-                        "data": [], 
-                        "chart_suggestion": "text_only", 
-                        "suggestions": []
-                    }
-        
-        try:
-            safe_sql = enforce_sql_limit(clean_sql, max_limit=tenant_settings.get("max_limit", 500))
-            timeout_sec = float(tenant_settings.get("timeout", 30)) 
-            
-            print(f"[安全引擎] 准备连接数据库，当前设定的物理熔断阈值: {timeout_sec} 秒")
-            print(f"[执行 SQL] {safe_sql}")
-
-            start_time = time.time()
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            future = executor.submit(tenant_vn.run_sql, safe_sql)
-            
-            try:
-                df = future.result(timeout=timeout_sec)
-                executor.shutdown(wait=False) 
-                elapsed_time = time.time() - start_time
-                print(f"[性能探针] SQL 执行完毕，实际底层耗时: {elapsed_time:.4f} 秒")
-            except concurrent.futures.TimeoutError:
-                executor.shutdown(wait=False, cancel_futures=True) 
-                elapsed_time = time.time() - start_time
-                print(f"[安全引擎] 触发物理熔断，耗时到达 {elapsed_time:.4f} 秒，已被主线程强行拔网线")
-                return {
-                    "title": "安全系统强行熔断", 
-                    "message": f"当前 SQL 在底层数据库执行已超过设定的 **{timeout_sec} 秒** 安全阈值，为防止把数据库拖垮，小蜂已强行掐断了本次查询！\n\n**建议优化方案：**\n1. 在提问中增加更精确的时间范围（如：仅限最近3天）。\n2. 让 AI 避免查询全量明细，改为查询统计指标。", 
-                    "sql": safe_sql,
-                    "data": [], 
-                    "chart_suggestion": "text_only", 
-                    "suggestions": []
-                }
-        except Exception as e:
-            return {
-                "title": "SQL执行失败", "message": f"错误信息：{str(e)}", 
-                "sql": clean_sql, "data": [], "chart_suggestion": None, "suggestions": []
-            }
             
         df = df.replace({float('nan'): None})
         json_data = df.to_dict(orient='records')

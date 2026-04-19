@@ -31,6 +31,22 @@ pip install -r requirements.txt
 uvicorn main:app --reload --port 8080
 ```
 
+高并发压测或生产建议（多进程 + 线程池 + 缓存命中）：
+
+```bash
+cd text2sql-backend
+export SQL_EXECUTOR_MAX_WORKERS=24
+export SQL_EXACT_CACHE_TTL_SEC=1800
+export RAG_SIMILAR_CACHE_TTL_SEC=300
+uvicorn main:app --host 0.0.0.0 --port 8080 --workers 4
+```
+
+参数说明：
+* `SQL_EXECUTOR_MAX_WORKERS`：单进程内 SQL 执行线程池大小。
+* `SQL_EXACT_CACHE_TTL_SEC`：完全相同问题对应 SQL 的缓存时长（秒）。
+* `RAG_SIMILAR_CACHE_TTL_SEC`：相似问题召回结果缓存时长（秒）。
+* `--workers 4`：开启 4 个后端进程，提升多用户并发吞吐能力。
+
 *(注：首次启动时，系统会自动下载内置示例数据库（Chinook），并在根目录创建 `data/` 物理隔离仓用于存储 ChromaDB 向量数据与缓存。)*
 
 ### 3. 运行前端应用
