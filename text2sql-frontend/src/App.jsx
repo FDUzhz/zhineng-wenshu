@@ -129,6 +129,7 @@ export default function App() {
 
   const [kbData, setKbData] = useState([]);
   const [searchSqlResults, setSearchSqlResults] = useState(null);
+  const [searchDocResults, setSearchDocResults] = useState(null);
   const [ruleText, setRuleText] = useState('');
   const [ruleScope, setRuleScope] = useState('personal');
   const [systemUsers, setSystemUsers] = useState([]);
@@ -586,6 +587,7 @@ export default function App() {
 
       setKbData([]);
       setSearchSqlResults(null);
+      setSearchDocResults(null);
 
       const switchedSource = savedDataSources.find(s => s.id === sourceId);
       if (switchedSource) setCurrentDbType(switchedSource.db_type);
@@ -774,6 +776,21 @@ export default function App() {
       if (res.data.data.length === 0) message.info("暂无相似经验");
     } catch (e) { message.error("检索失败"); }
     finally { setIsLoadingKB(false); }
+  };
+
+  const handleSearchDoc = async (value) => {
+    if (!value.trim()) { setSearchDocResults(null); return; }
+    setIsLoadingKB(true);
+    try {
+      // 请求后端的文档专属搜索接口
+      const res = await axios.get(`${API_BASE}/api/search_doc?q=${encodeURIComponent(value)}`);
+      setSearchDocResults(res.data.data);
+      if (res.data.data.length === 0) message.info("暂无相似业务规则");
+    } catch (e) { 
+      message.error("检索失败"); 
+    } finally { 
+      setIsLoadingKB(false); 
+    }
   };
 
   const handleAddKBSubmit = async () => {
@@ -1361,8 +1378,19 @@ export default function App() {
                   </div>
                 </div>
 
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
+                  <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考以下规则来理解专有术语和指标公式。</span>
+                  <Input.Search 
+                    placeholder="语义检索 (如: 什么是高价值客户)" 
+                    allowClear 
+                    onSearch={handleSearchDoc} 
+                    style={{ width: 280 }} 
+                  />
+                </div>
+
                 <Table 
-                  dataSource={docKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
+                  dataSource={searchDocResults !== null ? searchDocResults : docKnowledge} 
+                  rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
                   columns={[
                     { title: '生效范围', 
                       width: '12%', 
@@ -1388,6 +1416,9 @@ export default function App() {
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
+                        if (searchDocResults !== null) {
+                          return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
+                        }  
                         const isGlobal = (r.content || '').startsWith('[GLOBAL]');
                         const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
                         

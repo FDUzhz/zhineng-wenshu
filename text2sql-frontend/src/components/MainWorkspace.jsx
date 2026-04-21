@@ -4,11 +4,56 @@ import { Input, Button, Spin, Modal, Checkbox,
 import { 
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
-  LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined } from '@ant-design/icons';
+  LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined,
+  CheckCircleOutlined, RightOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
 import ReactMarkdown from 'react-markdown';
 import API_BASE from '../config';
+
+const DeepThink = ({ thoughtText }) => {
+  const [expanded, setExpanded] = useState(false);
+
+  if (!thoughtText) return null;
+
+  return (
+    <div style={{ marginBottom: '12px' }}>
+      <div 
+        onClick={() => setExpanded(!expanded)}
+        style={{ 
+          display: 'inline-flex', alignItems: 'center', gap: '6px', 
+          cursor: 'pointer', userSelect: 'none', color: '#888', 
+          fontSize: '13px', padding: '4px 8px', borderRadius: '6px',
+          background: '#f9f9f9', transition: 'background 0.3s'
+        }}
+        onMouseEnter={(e) => e.currentTarget.style.background = '#f0f0f0'}
+        onMouseLeave={(e) => e.currentTarget.style.background = '#f9f9f9'}
+      >
+        <RightOutlined style={{ fontSize: '10px', transition: 'transform 0.3s', transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }} />
+        <span style={{ fontWeight: 500 }}>深度思考</span>
+        {expanded && <CheckCircleOutlined style={{ color: '#52c41a', marginLeft: '4px' }} />}
+      </div>
+
+      <div 
+        style={{ 
+          maxHeight: expanded ? '800px' : '0', 
+          overflowY: 'auto', overflowX: 'hidden',
+          transition: 'max-height 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+          opacity: expanded ? 1 : 0
+        }}
+      >
+        <div style={{ 
+          borderLeft: '2px solid #e5e7eb', paddingLeft: '12px', 
+          marginLeft: '4px', marginTop: '8px', marginBottom: '8px',
+          color: '#666', fontSize: '13px', lineHeight: '1.6',
+          whiteSpace: 'pre-wrap', fontFamily: 'system-ui'
+        }}>
+          {thoughtText}
+        </div>
+      </div>
+    </div>
+  );
+};
 
 export default function MainWorkspace({ 
   currentDb, 
@@ -259,7 +304,8 @@ export default function MainWorkspace({
         real_usage,
         total_elapsed_time,
         matched_rules,
-        sql_generation_prompt
+        sql_generation_prompt,
+        thought_process
       } = response.data;
       
       // 自动校准 Token 估算系数
@@ -297,7 +343,8 @@ export default function MainWorkspace({
         actual_model: actual_model,
         total_elapsed_time: total_elapsed_time,
         matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
-        sql_generation_prompt: sql_generation_prompt || ''
+        sql_generation_prompt: sql_generation_prompt || '',
+        thought_process: thought_process
       }]);
     } catch (error) {
       if (axios.isCancel(error)) {
@@ -760,6 +807,7 @@ export default function MainWorkspace({
                     ) : (
                       /* 核心修正：仅针对 AI 回答分支使用 ReactMarkdown 解析排版 */
                       <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
+                        {item.thought_process && <DeepThink thoughtText={item.thought_process} />}
                         <ReactMarkdown>
                           {item.message || item.content}
                         </ReactMarkdown>

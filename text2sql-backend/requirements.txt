@@ -4,26 +4,35 @@
 # ==========================================
 
 # --- 核心 Web 框架 ---
-fastapi>=0.100.0
-uvicorn>=0.23.0
-pydantic>=2.3.0
+fastapi>=0.135.1
+uvicorn>=0.41.0
+pydantic>=2.12.5
 
-# --- AI 与大模型生态 ---
-# 注意：代码中使用了 client.chat.completions.create，必须依赖 openai v1.x 版本
-openai>=1.10.0
-vanna<=1.0.0
-chromadb>=0.4.22
+# --- AI 与大模型交互 ---
+openai>=2.28.0
+vanna<=1.0.0            
+chromadb>=1.5.2
+
+# --- 向量检索与本地 Embedding 模型 (BAAI/bge-m3) ---
+# 必须显式引入以下库，否则 ChromaDB 或 Vanna 无法加载本地模型文件
+sentence-transformers>=5.4.1
+torch>=2.10.0
+transformers>=5.6.0
+huggingface_hub>=1.6.0
 
 # --- 数据处理与分析 ---
-pandas>=2.1.0
+pandas>=2.3.3
 
 # --- 数据库驱动 ---
 # 用于直连企业真实数据库 (SQLite 为 Python 内置，无需安装)
-PyMySQL>=1.1.0          # MySQL 驱动
-psycopg2-binary>=2.9.9  # PostgreSQL 驱动
-pymssql>=2.3.0          # SQL Server 驱动
-clickhouse-connect>=0.7.0  # ClickHouse 驱动
-SQLAlchemy>=2.0.0       # 通用 SQL 引擎适配
+PyMySQL>=1.1.2              # MySQL 驱动
+psycopg2-binary>=2.9.9      # PostgreSQL 驱动 (按需安装)
+pymssql>=2.3.0              # SQL Server 驱动 (按需安装)
+clickhouse-connect>=0.15.1  # ClickHouse 驱动
+SQLAlchemy>=2.0.48          # 通用 SQL 引擎适配
 
-# --- 工程化工具 ---
-python-dotenv>=1.0.0
+# --- 工程化与业务扩展工具 ---
+python-dotenv>=1.2.2
+sqlglot>=30.4.2             # 核心：底层 SQL AST 解析与租户隔离安全网关
+openpyxl>=3.1.5             # 测试：自动化测试脚本导出 Excel 报告
+requests>=2.32.5            # 测试：API 自动化测试请求

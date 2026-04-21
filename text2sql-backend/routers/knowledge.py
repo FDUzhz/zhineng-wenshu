@@ -122,3 +122,33 @@ async def search_knowledge_base(q: str, current_user: dict = Depends(get_current
         return {"data": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    
+@router.get("/api/search_doc")
+async def search_knowledge_documentation(q: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    业务规则与术语（Documentation）专属语义检索接口
+    """
+    tenant_id = current_user["tenant_id"]
+    if not q or not q.strip(): 
+        return {"status": "success", "data": []}
+        
+    try:
+        # 1. 唤醒带有当前租户隔离安全防线的 AI 大脑实例
+        real_vn = ensure_vn_instance(tenant_id, db)
+        
+        # 2. 调用 Vanna 专门检索文档集合 (documentation)
+        similar_docs = real_vn.get_related_documentation(question=q) or []
+        
+        # 3. 将返回的纯文本字符串列表，包装成前端 Table 可以渲染的统一 JSON 格式
+        results = []
+        for i, doc in enumerate(similar_docs):
+            results.append({
+                "id": f"search_doc_{i}",           # 临时伪造一个 ID 供表格 rowKey 使用
+                "content": doc,                    # 文档的实际内容
+                "training_data_type": "documentation"
+            })
+            
+        return {"status": "success", "data": results}
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"业务规则检索失败: {str(e)}")
