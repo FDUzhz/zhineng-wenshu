@@ -522,12 +522,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
 
         active_db_name = app_state.active_db_names.get(tenant_id, "")
         selected_llm_id = request.llm_id or default_id or target_llm.get("id", "")
-        question_cache_key = build_question_cache_key(
-            tenant_id=tenant_id,
-            db_name=active_db_name,
-            llm_id=selected_llm_id,
-            question=request.query
-        )
+        
 
         context_lines = []
         for m in request.history[-tenant_settings.get("context_len", 4):]:
@@ -539,6 +534,44 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
         
         feedback_instruction = build_feedback_instruction(username) 
+
+        # ======  新增：多轮对话大模型意图重写 (LLM Query Rewriting)  ======
+        actual_search_query = request.query
+        
+        if request.history:
+            rewrite_prompt = f"""
+            你是一个底层的搜索意图重写引擎。
+            请根据用户的【历史对话上下文】，判断用户的【最新提问】是否省略了主语、指标名称或前提条件。
+            - 如果省略了（例如只回答了时间、地点，或说了“那如果是今年呢”）：请结合上下文，把【最新提问】重写为一个完整、独立、可以直接去数据库检索的句子。
+            - 如果没有省略（即最新提问是一个全新的独立话题）：请直接原样输出【最新提问】。
+            
+            【历史对话上下文】
+            {context_str}
+            
+            【最新提问】：{request.query}
+            
+            要求：只输出最终重写后的一个句子，绝对不要包含任何解释、分析，不要带引号。
+            """
+            try:
+                # 强制 temperature=0 保证输出最确定的重写结果
+                rewrite_res = new_client.chat.completions.create(
+                    model=target_llm["model"],
+                    messages=[{"role": "user", "content": rewrite_prompt}],
+                    temperature=0.0
+                )
+                actual_search_query = rewrite_res.choices[0].message.content.strip()
+                print(f"🔄 [多轮对话大模型重写] 原提问: '{request.query}' -> 重写后: '{actual_search_query}'")
+            except Exception as e:
+                print(f"⚠️ [大模型重写意图失败] 降级使用原提问: {e}")
+                actual_search_query = request.query
+        # ======  插入结束  ======
+
+        question_cache_key = build_question_cache_key(
+            tenant_id=tenant_id,
+            db_name=active_db_name,
+            llm_id=selected_llm_id,
+            question=actual_search_query
+        )
         
         original_get_docs = tenant_vn.get_related_documentation
         keyword_docs_cache = None
@@ -567,7 +600,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         try:
             tenant_vn.get_related_documentation = filtered_get_docs
 
-            matched_rule_docs = tenant_vn.get_related_documentation(question=request.query) or []
+            matched_rule_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
             forced_table_candidates = set()
             if ENABLE_RULE_STRICT_TABLE_CHECK:
                 forced_table_candidates = extract_forced_table_candidates(matched_rule_docs)
@@ -629,16 +662,16 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                - 规则 B：【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），百分号的换算将由前端图表自动完成，若你在 SQL 中乘 100 会导致数据放大一百倍的严重错误！
             """
 
-            related_ddl = tenant_vn.get_related_ddl(request.query)
+            related_ddl = tenant_vn.get_related_ddl(actual_search_query)
             ddl_reminder = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
             final_query = (
-                f"{context_str}\n"
-                f"{feedback_instruction}\n"
+                f"{ddl_reminder}\n"
                 f"{matched_rules_prompt}\n"
-                f"{ddl_reminder}"
-                f"{clarify_instruction}\n\n"
-                f"基于上述信息，请回答当前最新问题: {request.query}"
+                f"{clarify_instruction}\n"
+                f"{feedback_instruction}\n\n"
+                f"{context_str}\n"
+                f"基于上述信息，请回答当前最新问题: {actual_search_query}"
             )
 
             max_rounds = 3
@@ -661,9 +694,9 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                         sql_docs = training_data[training_data['training_data_type'] == 'sql']
                         for index, row in sql_docs.iterrows():
                             # 如果向量库里已经存在这个问题的 SQL 就删除
-                            if request.query in row['question']:
+                            if actual_search_query in row['question']:
                                 tenant_vn.remove_training_data(id=row['id'])
-                    print(f"🧹 [强制刷新清创] 已清空该问题 '{request.query}' 对应的历史向量。")
+                    print(f"🧹 [强制刷新清创] 已清空该问题 '{actual_search_query}' 对应的历史向量。")
                 except Exception as e:
                     pass
             else:
@@ -686,7 +719,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 if similar_items is None:
                     try:
                         # 查底层 ChromaDB
-                        similar_items = tenant_vn.get_similar_question_sql(request.query) or []
+                        similar_items = tenant_vn.get_similar_question_sql(actual_search_query) or []
                     except Exception:
                         similar_items = []
                     # 将最新结果写回缓存
@@ -741,7 +774,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 else:
                     task_query = final_query + similar_sql_hint + round_hint
                     sql_generation_prompt = task_query
-                    similar_sqls = tenant_vn.get_similar_question_sql(question=request.query)
+                    similar_sqls = tenant_vn.get_similar_question_sql(question=actual_search_query)
                     print(f"🔍 [DEBUG] 向量库当前召回的相似 SQL 对数量: {len(similar_sqls)}")
                     for i, item in enumerate(similar_sqls):
                         print(f"   -> 候选 {i+1}: {item['question']}")
