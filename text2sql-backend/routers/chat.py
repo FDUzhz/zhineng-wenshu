@@ -19,13 +19,13 @@ from core.models import Tenant
 import sqlglot
 from sqlglot import exp
 
-def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str = "CustomerId") -> str:
+def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str = "CustomerId", dialect: str = "mysql") -> str:
     """
     使用 AST 解析器，安全地为 SQL 中的每个查询块注入租户隔离条件
     """
     try:
         # 将字符串解析为 AST 语法树
-        expression = sqlglot.parse_one(raw_sql)
+        expression = sqlglot.parse_one(raw_sql, read=dialect)
         
         # 遍历所有的 SELECT 查询块（包括主查询和所有子查询）
         for select in expression.find_all(exp.Select):
@@ -45,7 +45,7 @@ def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str 
                 select.where(isolation_condition, copy=False, append=True)
                 
         # 将修改后的语法树重新转回 SQL 字符串 (MySQL 方言)
-        return expression.sql(dialect="mysql")
+        return expression.sql(dialect=dialect, pretty=True)
         
     except Exception as e:
         print(f"[AST 解析失败] 无法安全注入隔离条件: {e}")
@@ -478,6 +478,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
     def add_total_elapsed(payload: dict):
         payload["total_elapsed_time"] = round(time.time() - request_start_time, 4)
         payload["matched_rules"] = matched_rule_docs
+        payload["matched_experiences"] = similar_items if 'similar_items' in locals() else []
         payload["sql_generation_prompt"] = sql_generation_prompt
         return payload
 
@@ -505,6 +506,10 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         tenant_vn.client = new_client
         tenant_vn.model = target_llm["model"]
         tenant_vn.config['model'] = target_llm["model"]
+
+        active_db_type = app_state.active_db_types.get(tenant_id, "mysql") 
+        tenant_vn.dialect = active_db_type
+        tenant_vn.config['dialect'] = active_db_type
         
         # 强约束：隔离值始终与 Tenant ID 对齐
         normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
@@ -610,17 +615,28 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
             6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
                SELECT 'CLARIFY: 请问您对【该抽象指标】的准确定义是什么？'
+            7. 【关键参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购会员数、流失会员数、留存率等），且参考规则中的 SQL 包含明确的时间过滤限制，但用户提问时【完全没有指定任何时间范围】（如没说“近一年”、“今年”等），为了防止全表扫描导致系统崩溃，你【绝对禁止】盲目生成 SQL 或直接保留 `?` 占位符！
+                你必须强制输出伪 SQL 进行反问引导：
+                SELECT 'CLARIFY: 📊 为了保证查询性能和数据准确性，请问您想查询哪个时间段的该指标？（例如：近一个月、今年、2023年，或是所有历史等）'
             
             【SQL 语法与图表渲染极度严格限制（防崩溃）】
             无论用户问什么，当你生成真实 SQL 时必须遵守：
             1. 如果当前使用的是 MySQL 数据库，请你【必须】假设其为低版本（MySQL 5.7）。【绝对禁止】使用 LAG、LEAD、OVER、PARTITION BY、RANK 等任何窗口函数！如果涉及同环比或排名，请务必使用传统的 LEFT JOIN 自身表或子查询来实现！
             2. 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
+            3. 【聚合嵌套红线（Aggregate Nesting Rule）】：当你需要统计**“满足某类聚合特征的对象总数”**（例如：“参与次数大于2的会员数”、“购买金额超千元的门店数”等）时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选出符合条件的对象集合，最外层主查询只负责对该集合进行 COUNT 总计。
+            4. 【全局衍生指标（占比/率）换算铁律】：如果用户的提问是查询“占比”、“比例”、“某某率”（如异常占比、退货率等），而参考业务规则中只提供了基础的次数/人数查询，你【必须】自己在 SQL 中进行除法运算！
+               - 规则 A：必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
+               - 规则 B：【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），百分号的换算将由前端图表自动完成，若你在 SQL 中乘 100 会导致数据放大一百倍的严重错误！
             """
+
+            related_ddl = tenant_vn.get_related_ddl(request.query)
+            ddl_reminder = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
             final_query = (
                 f"{context_str}\n"
                 f"{feedback_instruction}\n"
                 f"{matched_rules_prompt}\n"
+                f"{ddl_reminder}"
                 f"{clarify_instruction}\n\n"
                 f"基于上述信息，请回答当前最新问题: {request.query}"
             )
@@ -659,14 +675,21 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     print("[缓存命中] 完全相同问题命中 SQL 缓存，跳过大模型生成")
 
             # 二级命中：RAG 相似问题召回，完全相同优先直接复用 SQL
+            # 二级命中：RAG 相似问题召回，提供 Few-Shot 参考或直接复用
             similar_sql_hint = ""
-            if not clean_sql and not getattr(request, 'force_refresh', False):
-                similar_items = get_cached_rag_similar(question_cache_key)
+            if not clean_sql:
+                is_force_refresh = getattr(request, 'force_refresh', False)
+                
+                # 1. 强制刷新时跳过缓存，直接查库；非强制刷新时优先读缓存
+                similar_items = None if is_force_refresh else get_cached_rag_similar(question_cache_key)
+                
                 if similar_items is None:
                     try:
+                        # 查底层 ChromaDB
                         similar_items = tenant_vn.get_similar_question_sql(request.query) or []
                     except Exception:
                         similar_items = []
+                    # 将最新结果写回缓存
                     set_cached_rag_similar(question_cache_key, similar_items)
 
                 normalized_current_q = normalize_question_text(request.query)
@@ -678,14 +701,18 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     None
                 )
 
-                if exact_rag_item:
+                # 2. 核心逻辑分支：
+                if exact_rag_item and not is_force_refresh:
+                    # 分支 A：完全相同的问题，且【不是】强制刷新 -> 直接剥夺大模型的生成权，光速返回
                     clean_sql = strip_sql_fence(exact_rag_item.get("sql", ""))
                     used_cache_strategy = "rag_exact_question_hit"
-                    print("[RAG命中] 向量库命中完全相同问题，直接复用历史 SQL")
+                    print("[RAG命中] 向量库命中完全相同问题，直接复用历史 SQL，跳过大模型")
                 elif similar_items:
-                    top_item = similar_items[0]
+                    # 分支 B：相似问题，或者用户点击了【强制刷新】 -> 提取排名第一的 SQL 作为提示词喂给大模型
+                    top_item = exact_rag_item if exact_rag_item else similar_items[0]
                     q_demo = (top_item.get("question") or "").strip()
                     sql_demo = strip_sql_fence(top_item.get("sql") or "")
+                    
                     if q_demo and sql_demo:
                         similar_sql_hint = (
                             "\n\n【RAG相似问题参考（优先借鉴其 SQL 结构）】\n"
@@ -693,6 +720,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                             f"参考SQL:\n{sql_demo}\n"
                             "请在保持当前用户问题语义准确的前提下，优先复用这条 SQL 的结构。"
                         )
+                        if is_force_refresh:
+                            print("[强制刷新] 已绕过直接复用拦截，将命中规则转为 Prompt 参考。")
 
             if clean_sql:
                 # 缓存直接命中时，不再走大模型语法检测和生成链路
@@ -712,6 +741,10 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 else:
                     task_query = final_query + similar_sql_hint + round_hint
                     sql_generation_prompt = task_query
+                    similar_sqls = tenant_vn.get_similar_question_sql(question=request.query)
+                    print(f"🔍 [DEBUG] 向量库当前召回的相似 SQL 对数量: {len(similar_sqls)}")
+                    for i, item in enumerate(similar_sqls):
+                        print(f"   -> 候选 {i+1}: {item['question']}")
                     raw_sql = tenant_vn.generate_sql(question=task_query, allow_llm_to_see_data=True)
 
                 if not sql_generation_prompt and clean_sql:
@@ -725,7 +758,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     return add_total_elapsed({"message": msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []})
 
                 clean_sql = strip_sql_fence(raw_sql)
-                if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
+                sql_for_check = re.sub(r'--.*?\n|/\*.*?\*/', '', clean_sql, flags=re.DOTALL).strip()
+                if not re.match(r'^(SELECT|WITH)\b', sql_for_check, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
                     last_failure_reason = f"第 {round_no} 轮生成的 SQL 不可执行: {clean_sql[:200]}"
                     continue
 
@@ -761,23 +795,16 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 # 智能兜底与绝对物理拦截网关 (AST Smart Fallback + Hard Intercept)
                 # =====================================================================
                 if normalized_customer_id:
-                    if hasattr(tenant_vn, 'validate_isolation'):
-                        is_safe = tenant_vn.validate_isolation(clean_sql)
+                    print(f"[AST 安全网关] 第 {round_no} 轮正在为生成的 SQL 强制注入租户隔离条件...")
+                    # 彻底抛弃正则，只要大模型生成了 SQL，强制让 sqlglot 重写它的 WHERE 树
+                    current_dialect = getattr(tenant_vn, "dialect", "mysql")
+                    fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id), dialect=current_dialect)
+
+                    if fixed_sql and str(normalized_customer_id) in fixed_sql:
+                        clean_sql = fixed_sql
                     else:
-                        is_safe = str(normalized_customer_id) in clean_sql
-
-                    if not is_safe:
-                        print(f"[兜底修复] 第 {round_no} 轮发现隔离条件缺失，尝试 AST 自动补齐...")
-                        fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id))
-
-                        if fixed_sql and str(normalized_customer_id) in fixed_sql:
-                            clean_sql = fixed_sql
-                        else:
-                            last_failure_reason = (
-                                f"第 {round_no} 轮越权风险：缺失 CustomerId = '{normalized_customer_id}'，"
-                                "且 AST 修复失败"
-                            )
-                            continue
+                        last_failure_reason = f"第 {round_no} 轮越权风险：底层 AST 解析与隔离条件注入失败，已执行物理拦截。"
+                        continue
 
                 try:
                     safe_sql = enforce_sql_limit(clean_sql, max_limit=tenant_settings.get("max_limit", 500))
@@ -910,6 +937,7 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
     try:
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         tenant_vn = app_state.get_vn(tenant_id)
+        clean_sql = strip_sql_fence(request.sql)
         
         # 注入隔离条件
         normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
@@ -927,15 +955,16 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
         # =====================================================================
         if normalized_customer_id:
             # 1. 检查 SQL 中是否已经安全包含了隔离条件
-            if hasattr(tenant_vn, 'validate_isolation'):
-                is_safe = tenant_vn.validate_isolation(clean_sql)
-            else:
-                is_safe = str(normalized_customer_id) in clean_sql
+            # if hasattr(tenant_vn, 'validate_isolation'):
+            #     is_safe = tenant_vn.validate_isolation(clean_sql)
+            # else:
+            is_safe = str(normalized_customer_id) in clean_sql
                 
             # 2. 如果不安全，启动 AST 自动修复
             if not is_safe:
                 print(f"[兜底修复] 发现 AI 漏写隔离条件，正在尝试使用 AST 自动补齐...")
-                fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id))
+                current_dialect = getattr(tenant_vn, "dialect", "mysql")
+                fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id), current_dialect)
                 
                 # 验证修复结果是否有效且安全
                 if fixed_sql and str(normalized_customer_id) in fixed_sql:

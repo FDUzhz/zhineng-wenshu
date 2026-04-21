@@ -144,7 +144,7 @@ def _connect_with_source_config(source: dict, tenant_id: str):
 
 
 @router.get("/api/status")
-async def get_system_status(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_system_status(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     
@@ -162,7 +162,7 @@ async def get_system_status(current_user: dict = Depends(get_current_user), db: 
     }
 
 @router.post("/api/connect_sample_db")
-async def connect_sample_db(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def connect_sample_db(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     try:
         sample_source = {"id": "sample_chinook", "name": "示例音乐库 (Chinook)", "db_type": "sqlite_sample"}
@@ -190,7 +190,7 @@ async def connect_sample_db(current_user: dict = Depends(get_current_user), db: 
         raise HTTPException(status_code=500, detail=f"切换示例数据库失败: {str(e)}")
 
 @router.post("/api/connect_db")
-async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     if req.db_type == "sqlite_file":
         if not req.sqlite_path: raise HTTPException(status_code=400, detail="请选择 SQLite 文件路径")
@@ -236,7 +236,7 @@ async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_cur
     return {"status": "success", "message": f"成功挂载数据源: {source_name}", "source_id": source_id}
 
 @router.get("/api/data_sources")
-async def list_data_sources(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_data_sources(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     settings = tenant.settings if tenant and tenant.settings else {}
@@ -248,7 +248,7 @@ async def list_data_sources(current_user: dict = Depends(get_current_user), db: 
     }
 
 @router.post("/api/data_sources/switch")
-async def switch_data_source(req: DataSourceSwitchRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def switch_data_source(req: DataSourceSwitchRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     if not tenant:
@@ -270,7 +270,7 @@ async def switch_data_source(req: DataSourceSwitchRequest, current_user: dict = 
     return {"status": "success", "message": f"已切换到数据源: {source.get('name')}", "active_db": app_state.active_db_names.get(tenant_id, ""), "source_id": source.get("id")}
 
 @router.delete("/api/data_sources/{source_id}")
-async def delete_data_source(source_id: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def delete_data_source(source_id: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     
@@ -295,7 +295,7 @@ async def delete_data_source(source_id: str, current_user: dict = Depends(get_cu
 
 
 @router.get("/api/tables")
-async def get_database_tables(current_user: dict = Depends(get_current_user)):
+def get_database_tables(current_user: dict = Depends(get_current_user)):
     tenant_id = current_user["tenant_id"]
     try:
         tenant_vn = app_state.get_vn(tenant_id)
@@ -459,7 +459,7 @@ def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(
         raise HTTPException(status_code=500, detail=f"同步表结构失败: {str(e)}")
 
 @router.get("/api/system_settings")
-async def get_system_settings(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_system_settings(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     
@@ -471,7 +471,7 @@ async def get_system_settings(current_user: dict = Depends(get_current_user), db
     return settings
 
 @router.post("/api/system_settings")
-async def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     try:
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()

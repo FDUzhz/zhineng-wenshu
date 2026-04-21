@@ -1,6 +1,7 @@
 import re
 from vanna.openai import OpenAI_Chat
 from vanna.chromadb import ChromaDB_VectorStore
+from chromadb.utils import embedding_functions
 
 
 def normalize_customer_id(customer_id):
@@ -14,11 +15,28 @@ def normalize_customer_id(customer_id):
         return raw[5:]
     return raw
 
+print("🧠 正在全局预加载 BAAI/bge-m3 向量模型到内存...")
+GLOBAL_BGE_EF = embedding_functions.SentenceTransformerEmbeddingFunction(
+    model_name="BAAI/bge-m3"
+)
+print("✅ 全局向量模型加载完毕，随时待命！")
+
 class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
     def __init__(self, client=None, config=None):
+        if config is None:
+            config = {}
+            
+        # 初始化 BAAI/bge-m3 向量化模型
+        # 首次运行会自动从 HuggingFace/ModelScope 下载模型文件到本地 (~2.2GB)
+        # bge_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
+        #     model_name="BAAI/bge-m3"
+        # )
+        # 将自定义的 embedding function 塞入 config
+        config['embedding_function'] = GLOBAL_BGE_EF
+
         ChromaDB_VectorStore.__init__(self, config=config)
         OpenAI_Chat.__init__(self, client=client, config=config)
-        self.dialect = config.get('dialect', 'sqlite')
+        self.dialect = config.get('dialect', 'mysql')
         self.isolation_customer_id = normalize_customer_id(config.get('isolation_customer_id', None))  # 租户对应的 CustomerId
         self.isolation_field_name = config.get('isolation_field_name', 'CustomerId')  # 数据库中的隔离字段名
 
@@ -59,14 +77,3 @@ class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
         if pattern.search(sql): return False
         return True
     
-    def validate_isolation(self, sql: str) -> bool:
-        """验证 SQL 中是否包含正确的数据隔离条件"""
-        if not self.isolation_customer_id:
-            return True  # 如果没有配置隔离条件，则跳过验证
-        
-        # 检查 SQL 中是否包含隔离字段和客户 ID
-        pattern = re.compile(
-            rf"{self.isolation_field_name}\s*=\s*['\"]?{re.escape(self.isolation_customer_id)}['\"]?",
-            re.IGNORECASE
-        )
-        return bool(pattern.search(sql))

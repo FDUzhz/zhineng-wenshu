@@ -806,8 +806,10 @@ export default function App() {
       await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
       if (editingItem.type === 'doc') {
         const isGlobal = (editingItem.content || '').startsWith('[GLOBAL]');
+        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+)\]\s*/i, '');
+        
         await axios.post(`${API_BASE}/api/train_doc`, { 
-          content: values.content,
+          content: cleanContent,
           username: currentUser.username,
           scope: isGlobal ? 'global' : 'personal',
           tenant_id: currentUser.tenant_id
