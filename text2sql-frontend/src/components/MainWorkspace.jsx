@@ -75,6 +75,12 @@ export default function MainWorkspace({
   const [newDbName, setNewDbName] = useState('');
   const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
 
+  const formatElapsedTime = (seconds) => {
+    if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return '';
+    const value = Number(seconds);
+    return value >= 1 ? `${value.toFixed(2)}s` : `${Math.round(value * 1000)}ms`;
+  };
+
   const recentMessages = messages.slice(-contextLen);
   let activeContextText = '';
   recentMessages.forEach(m => {
@@ -242,7 +248,19 @@ export default function MainWorkspace({
         signal: abortControllerRef.current.signal 
       });
 
-      const { title, message: replyMsg, sql, data, chart_suggestion, suggestions, actual_model, real_usage } = response.data;
+      const {
+        title,
+        message: replyMsg,
+        sql,
+        data,
+        chart_suggestion,
+        suggestions,
+        actual_model,
+        real_usage,
+        total_elapsed_time,
+        matched_rules,
+        sql_generation_prompt
+      } = response.data;
       
       // 自动校准 Token 估算系数
       if (real_usage && sentTextLength > 0) {
@@ -276,7 +294,10 @@ export default function MainWorkspace({
         data: data, 
         chart_suggestion: chart_suggestion, 
         suggestions: suggestions,
-        actual_model: actual_model
+        actual_model: actual_model,
+        total_elapsed_time: total_elapsed_time,
+        matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
+        sql_generation_prompt: sql_generation_prompt || ''
       }]);
     } catch (error) {
       if (axios.isCancel(error)) {
@@ -790,6 +811,22 @@ export default function MainWorkspace({
 
                   {item.role === 'system' && (
                     <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                      <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                        <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
+                        <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '140px', overflowY: 'auto' }}>
+                          {Array.isArray(item.matched_rules) && item.matched_rules.length > 0
+                            ? item.matched_rules.join('\n')
+                            : '本次未命中业务规则'}
+                        </div>
+                      </div>
+
+                      <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                        <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
+                        <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '220px', overflowY: 'auto' }}>
+                          {item.sql_generation_prompt || '本次无 SQL 生成 Prompt'}
+                        </div>
+                      </div>
+
                       {/* 将 justifyContent 改为 space-between，让左边放按钮，右边放模型标签 */}
                       <div style={{ display: 'flex', gap: '16px', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px dashed #e5e7eb', paddingTop: '10px' }}>
                         
@@ -850,15 +887,28 @@ export default function MainWorkspace({
 
                         {/* 右侧新增的 AI 防伪标签 */}
                         {item.actual_model && (
-                          <Tooltip title="此名称由 AI 提供商服务器真实返回，不可篡改">
-                            <Tag 
-                              color="cyan" 
-                              style={{ border: 'none', background: '#e6fffc', color: '#08979c', fontSize: '12px', borderRadius: '4px', margin: 0 }}
-                            >
-                              <VerifiedOutlined style={{ marginRight: '4px' }} />
-                              {item.actual_model}
-                            </Tag>
-                          </Tooltip>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <Tooltip title="此名称由 AI 提供商服务器真实返回，不可篡改">
+                              <Tag 
+                                color="cyan" 
+                                style={{ border: 'none', background: '#e6fffc', color: '#08979c', fontSize: '12px', borderRadius: '4px', margin: 0 }}
+                              >
+                                <VerifiedOutlined style={{ marginRight: '4px' }} />
+                                {item.actual_model}
+                              </Tag>
+                            </Tooltip>
+
+                            {item.total_elapsed_time !== undefined && item.total_elapsed_time !== null && (
+                              <Tooltip title="从请求进入到答案返回的总耗时">
+                                <Tag 
+                                  color="geekblue" 
+                                  style={{ border: 'none', background: '#f0f5ff', color: '#2f54eb', fontSize: '12px', borderRadius: '4px', margin: 0 }}
+                                >
+                                  总耗时 {formatElapsedTime(item.total_elapsed_time)}
+                                </Tag>
+                              </Tooltip>
+                            )}
+                          </div>
                         )}
                         
                       </div>

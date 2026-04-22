@@ -59,6 +59,9 @@ feedback_lock = Lock()
 SQL_EXECUTOR_MAX_WORKERS = int(os.getenv("SQL_EXECUTOR_MAX_WORKERS", "24"))
 SQL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=SQL_EXECUTOR_MAX_WORKERS)
 
+# 是否启用“规则表名强校验”（默认关闭，避免误杀正常查询）
+ENABLE_RULE_STRICT_TABLE_CHECK = os.getenv("ENABLE_RULE_STRICT_TABLE_CHECK", "false").lower() == "true"
+
 SQL_EXACT_CACHE_TTL_SEC = int(os.getenv("SQL_EXACT_CACHE_TTL_SEC", "1800"))
 RAG_SIMILAR_CACHE_TTL_SEC = int(os.getenv("RAG_SIMILAR_CACHE_TTL_SEC", "300"))
 cache_lock = Lock()
@@ -225,13 +228,259 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
             passed = passed.strip().lower() in ["true", "1", "yes", "ok"]
 
         reason = str(payload.get("reason") or "")
+
+        # 兼容大模型“语法可通过但建议修正”的矛盾表达，避免误拦截可执行 SQL。
+        if not passed and reason and ("不影响语法通过" in reason or "语法通过" in reason):
+            passed = True
+
+        # 二次兜底：只要 SQL 能被解析器解析，则视为语法层通过。
+        if not passed:
+            try:
+                sqlglot.parse_one(reviewed_sql, read=dialect)
+                passed = True
+                if reason:
+                    reason = f"{reason}；本地解析器校验可通过"
+                else:
+                    reason = "本地解析器校验可通过"
+            except Exception:
+                pass
+
         return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason}
     except Exception as e:
         return {"passed": False, "sql": sql, "reason": f"语法审查异常: {str(e)}"}
 
 
+def extract_forced_table_candidates(docs: list[str]) -> set[str]:
+    """从命中的业务规则文档中提取“必须/只能使用”的表名候选。"""
+    if not docs:
+        return set()
+
+    forced_tables = set()
+    strong_rule_pattern = re.compile(r"(必须|只能|务必|一律|严禁|仅可|不得)")
+    table_token_pattern = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*)\s*表")
+
+    for raw_doc in docs:
+        doc = (raw_doc or "").strip()
+        if not doc:
+            continue
+
+        if not strong_rule_pattern.search(doc):
+            continue
+
+        for m in table_token_pattern.finditer(doc):
+            table_name = (m.group(1) or m.group(2) or "").strip()
+            if not table_name:
+                continue
+            # 过滤显然不是物理表名的中文词，优先保留字母/下划线风格库表名
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name):
+                continue
+            forced_tables.add(table_name.lower())
+
+    return forced_tables
+
+
+def extract_sql_table_names(sql: str) -> set[str]:
+    """从 SQL 中提取实际引用的表名（不含别名）。"""
+    names = set()
+    if not sql:
+        return names
+
+    try:
+        expression = sqlglot.parse_one(sql)
+        for table_exp in expression.find_all(exp.Table):
+            table_name = (table_exp.name or "").strip()
+            if table_name:
+                names.add(table_name.lower())
+        if names:
+            return names
+    except Exception:
+        pass
+
+    # AST 解析失败时降级：使用 FROM/JOIN 兜底提取
+    for m in re.finditer(r"\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)", sql, flags=re.IGNORECASE):
+        table_name = (m.group(1) or "").strip()
+        if table_name:
+            names.add(table_name.lower())
+    return names
+
+
+def _build_query_match_terms(query: str) -> set[str]:
+    """构造用于规则重排的查询关键词（中英文混合）。"""
+    text = (query or "").strip().lower()
+    if not text:
+        return set()
+
+    stop_terms = {
+        "请", "帮我", "帮忙", "查询", "统计", "分析", "当前", "现在", "一下", "一下子",
+        "数据", "情况", "是什么", "多少", "请问", "给我", "看看"
+    }
+
+    terms = set()
+
+    # 英文/数字词（含下划线）
+    for token in re.findall(r"[a-z0-9_]{2,}", text):
+        terms.add(token)
+
+    # 中文连续片段
+    for chunk in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        if chunk not in stop_terms:
+            terms.add(chunk)
+
+        # 追加 2~4 字短词，提升中文匹配召回
+        max_n = min(4, len(chunk))
+        for n in range(2, max_n + 1):
+            for i in range(0, len(chunk) - n + 1):
+                sub = chunk[i:i + n]
+                if sub not in stop_terms:
+                    terms.add(sub)
+
+    return terms
+
+
+def filter_rule_docs_by_relevance(query: str, docs: list[str], max_items: int = 6) -> list[str]:
+    """按问题相关性过滤业务规则，避免无关全局规则污染 SQL 生成。"""
+    if not docs:
+        return []
+
+    terms = _build_query_match_terms(query)
+    if not terms:
+        return docs[:max_items]
+
+    scored = []
+    for doc in docs:
+        raw_doc = (doc or "").strip()
+        if not raw_doc:
+            continue
+
+        normalized_doc = raw_doc.lower()
+        score = 0
+        for term in terms:
+            if term and term in normalized_doc:
+                score += len(term)
+
+        # 对“全局架构/泛规则”做轻微降权，减少无关大块文本挤占窗口
+        if "全局架构" in raw_doc:
+            score -= 2
+        if "数据表规则" in raw_doc:
+            score -= 1
+
+        scored.append((score, raw_doc))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    filtered = [doc for score, doc in scored if score >= 3][:max_items]
+
+    # 若全部低分，宁缺毋滥，避免将不相关规则误当作命中规则
+    return filtered
+
+
+def _keyword_score_doc(terms: set[str], doc: str) -> int:
+    if not terms or not doc:
+        return 0
+    normalized_doc = doc.lower()
+    score = 0
+    for term in terms:
+        if not term:
+            continue
+        hit_count = normalized_doc.count(term)
+        if hit_count > 0:
+            score += len(term) * hit_count
+    return score
+
+
+def _filter_rule_docs_by_scope(docs: list[str], username: str) -> list[str]:
+    valid_docs = []
+    for d in docs or []:
+        text = (d or "").strip()
+        if not text:
+            continue
+        if text.startswith(f"[USER:{username}]"):
+            valid_docs.append(text)
+        elif text.startswith("[GLOBAL]"):
+            valid_docs.append(text)
+        elif not text.startswith("[USER:"):
+            valid_docs.append(text)
+    return valid_docs
+
+
+def _load_keyword_docs_from_training_data(tenant_vn, username: str) -> list[str]:
+    """从训练库读取 documentation 文档，作为关键词召回候选池。"""
+    try:
+        td = tenant_vn.get_training_data()
+        if td is None or td.empty:
+            return []
+
+        if 'training_data_type' in td.columns:
+            td = td[td['training_data_type'] == 'documentation']
+        if td is None or td.empty or 'content' not in td.columns:
+            return []
+
+        raw_docs = [str(x).strip() for x in td['content'].tolist() if str(x).strip()]
+        return _filter_rule_docs_by_scope(raw_docs, username)
+    except Exception:
+        return []
+
+
+def hybrid_retrieve_rule_docs(
+    query: str,
+    vector_docs: list[str],
+    keyword_corpus_docs: list[str],
+    max_items: int = 8
+) -> list[str]:
+    """混合检索：向量召回 + 关键词召回，并统一重排序。"""
+    terms = _build_query_match_terms(query)
+
+    # 关键词召回候选（从完整文档池中选 top）
+    keyword_candidates_scored = []
+    for doc in keyword_corpus_docs or []:
+        score = _keyword_score_doc(terms, doc)
+        if score > 0:
+            keyword_candidates_scored.append((score, doc))
+    keyword_candidates_scored.sort(key=lambda x: x[0], reverse=True)
+    keyword_candidates = [d for _, d in keyword_candidates_scored[: max_items * 3]]
+
+    vector_set = set(vector_docs or [])
+    keyword_set = set(keyword_candidates)
+
+    merged_docs = []
+    seen = set()
+    for doc in (vector_docs or []) + keyword_candidates:
+        if doc not in seen:
+            seen.add(doc)
+            merged_docs.append(doc)
+
+    reranked = []
+    for doc in merged_docs:
+        lexical_score = _keyword_score_doc(terms, doc)
+        score = lexical_score
+        if doc in vector_set:
+            score += 8
+        if doc in keyword_set:
+            score += 4
+        if doc.startswith("[USER:"):
+            score += 2
+        if "全局架构" in doc:
+            score -= 2
+        if "数据表规则" in doc:
+            score -= 1
+        reranked.append((score, doc))
+
+    reranked.sort(key=lambda x: x[0], reverse=True)
+    filtered = [doc for score, doc in reranked if score >= 3][:max_items]
+    return filtered
+
+
 @router.post("/api/ask")
 def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    request_start_time = time.time()
+    matched_rule_docs = []
+    sql_generation_prompt = ""
+
+    def add_total_elapsed(payload: dict):
+        payload["total_elapsed_time"] = round(time.time() - request_start_time, 4)
+        payload["matched_rules"] = matched_rule_docs
+        payload["sql_generation_prompt"] = sql_generation_prompt
+        return payload
+
     tenant_id = current_user["tenant_id"]
     username = current_user["username"] 
     
@@ -287,21 +536,47 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         feedback_instruction = build_feedback_instruction(username) 
         
         original_get_docs = tenant_vn.get_related_documentation
+        keyword_docs_cache = None
         
         def filtered_get_docs(*args, **kwargs):
-            raw_docs = original_get_docs(*args, **kwargs)
-            valid_docs = []
-            for d in raw_docs:
-                if d.startswith(f"[USER:{username}]"):
-                    valid_docs.append(d) 
-                elif d.startswith("[GLOBAL]"):
-                    valid_docs.append(d) 
-                elif not d.startswith("[USER:"):
-                    valid_docs.append(d) 
-            return valid_docs
+            nonlocal keyword_docs_cache
+
+            raw_docs = original_get_docs(*args, **kwargs) or []
+            valid_vector_docs = _filter_rule_docs_by_scope(raw_docs, username)
+
+            question = kwargs.get("question")
+            if question is None and args:
+                question = args[0]
+
+            if keyword_docs_cache is None:
+                keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username)
+
+            filtered_docs = hybrid_retrieve_rule_docs(
+                query=question or "",
+                vector_docs=valid_vector_docs,
+                keyword_corpus_docs=keyword_docs_cache,
+                max_items=8
+            )
+            return filtered_docs
             
         try:
             tenant_vn.get_related_documentation = filtered_get_docs
+
+            matched_rule_docs = tenant_vn.get_related_documentation(question=request.query) or []
+            forced_table_candidates = set()
+            if ENABLE_RULE_STRICT_TABLE_CHECK:
+                forced_table_candidates = extract_forced_table_candidates(matched_rule_docs)
+                if forced_table_candidates:
+                    print(f"[规则约束] 命中强规则候选表: {sorted(forced_table_candidates)}")
+
+            matched_rules_prompt = ""
+            if matched_rule_docs:
+                top_prompt_rules = matched_rule_docs[:1]
+                rules_text = "\n".join([f"- {d}" for d in top_prompt_rules])
+                matched_rules_prompt = (
+                    "\n【命中业务规则（Top 1，按相关性重排，必须优先遵守）】\n"
+                    f"{rules_text}\n"
+                )
 
             domain_prompt = """
             【蜂铃系统专属业务逻辑防坑指南（极其重要）】
@@ -342,7 +617,13 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             2. 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
             """
 
-            final_query = f"{context_str}\n{feedback_instruction}\n\n{clarify_instruction}\n\n基于上述信息，请回答当前最新问题: {request.query}"
+            final_query = (
+                f"{context_str}\n"
+                f"{feedback_instruction}\n"
+                f"{matched_rules_prompt}\n"
+                f"{clarify_instruction}\n\n"
+                f"基于上述信息，请回答当前最新问题: {request.query}"
+            )
 
             max_rounds = 3
             df = None
@@ -430,14 +711,18 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     raw_sql = clean_sql
                 else:
                     task_query = final_query + similar_sql_hint + round_hint
+                    sql_generation_prompt = task_query
                     raw_sql = tenant_vn.generate_sql(question=task_query, allow_llm_to_see_data=True)
+
+                if not sql_generation_prompt and clean_sql:
+                    sql_generation_prompt = "[缓存命中] 本次直接复用缓存 SQL，未调用大模型生成 SQL。"
 
                 if "CLARIFY:" in raw_sql or "CHAT:" in raw_sql:
                     is_chat = "CHAT:" in raw_sql
                     prefix = "CHAT:" if is_chat else "CLARIFY:"
                     match = re.search(fr"{prefix}\s*(.*?)('|\"|$)", raw_sql)
                     msg = match.group(1).strip() if match else ""
-                    return {"message": msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []}
+                    return add_total_elapsed({"message": msg, "sql": None, "data": [], "chart_suggestion": None, "suggestions": []})
 
                 clean_sql = strip_sql_fence(raw_sql)
                 if not re.match(r'^(SELECT|WITH)\b', clean_sql, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
@@ -461,6 +746,16 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 if not tenant_vn.is_sql_safe(clean_sql):
                     last_failure_reason = f"第 {round_no} 轮 SQL 触发安全规则（包含危险关键词）"
                     continue
+
+                if ENABLE_RULE_STRICT_TABLE_CHECK and forced_table_candidates:
+                    sql_tables = extract_sql_table_names(clean_sql)
+                    if sql_tables and forced_table_candidates.isdisjoint(sql_tables):
+                        last_failure_reason = (
+                            f"第 {round_no} 轮违反业务规则：SQL 使用表 {sorted(sql_tables)}，"
+                            f"但命中规则要求优先使用 {sorted(forced_table_candidates)}"
+                        )
+                        print(f"[规则约束] {last_failure_reason}")
+                        continue
 
                 # =====================================================================
                 # 智能兜底与绝对物理拦截网关 (AST Smart Fallback + Hard Intercept)
@@ -515,14 +810,14 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     continue
 
             if df is None:
-                return {
+                return add_total_elapsed({
                     "title": "SQL任务执行失败",
                     "message": f"系统已按任务链自动重试 {max_rounds} 轮（生成->语法审查->执行），仍未成功。最后原因：{last_failure_reason}",
                     "sql": safe_sql or clean_sql,
                     "data": [],
                     "chart_suggestion": "text_only",
                     "suggestions": []
-                }
+                })
         
         finally:
             tenant_vn.get_related_documentation = original_get_docs
@@ -596,7 +891,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         except Exception as e: 
             print("AI生成总结和图表建议失败:", str(e)) 
 
-        return {
+        return add_total_elapsed({
             "title": title, 
             "message": message, 
             "sql": safe_sql, 
@@ -605,7 +900,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             "suggestions": suggestions,
             "actual_model": actual_model, 
             "real_usage": real_prompt_tokens
-        }
+        })
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
 
