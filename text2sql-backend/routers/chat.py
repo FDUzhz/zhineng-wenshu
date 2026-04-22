@@ -822,6 +822,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 #     if new_thought:
                 #         # 如果是多轮重试，可以将多次思考拼接，保留完整推导链路
                 #         thought_process = thought_process + f"\n\n[第 {round_no} 轮纠错思考]:\n{new_thought}" if thought_process else new_thought
+
                 #     # 提取完思考后，将 raw_sql 中的 think 标签删掉，以免干扰后续的 SQL 语法解析
                 #     raw_sql = re.sub(r'(?:/\*\s*)?<think>.*?</think>(?:\s*\*/)?', '', raw_sql, flags=re.DOTALL | re.IGNORECASE).strip()
                 # elif clean_sql and used_cache_strategy.startswith("exact_cache_hit") and not thought_process:
