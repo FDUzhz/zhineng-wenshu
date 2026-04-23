@@ -849,7 +849,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                             temperature=float(tenant_settings.get("temperature", 0.1)) # 完美继承前端设置的动态温度
                         )
                         raw_response = resp.choices[0].message.content
-                        print(f'-------- Raw response -------- \n {raw_response}\n')
+                        print(f'-------- Raw response --------')
+                        print(raw_response)
                         print('------------------------------')
                         
                         # 1. 提取原始思考过程
@@ -871,7 +872,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                             # 兜底：如果大模型忘了写 ``` 包裹，直接取剩下的文本
                             raw_sql = sql_content.replace('```', '').strip()
 
-                        print(f'-------- Extracted SQL -------- \n {raw_sql}\n')
+                        print(f'-------- Extracted SQL --------')
+                        print(raw_sql)
                         print('-------------------------------')
                             
                     except Exception as e:
