@@ -19,6 +19,74 @@ from core.models import Tenant
 import sqlglot
 from sqlglot import exp
 
+# =====================================================================
+# 审计日志引擎 (Audit Logger)
+import sqlite3
+import datetime
+
+QA_LOG_DB = os.path.join(DATA_DIR, "qa_audit_log.db")
+
+def init_audit_db():
+    """初始化日志文件，如果文件不存在会自动创建"""
+    with sqlite3.connect(QA_LOG_DB) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS qa_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT,
+                username TEXT,
+                query TEXT,
+                answer TEXT,
+                generated_sql TEXT,
+                used_tables TEXT,
+                elapsed_time REAL,
+                actual_model TEXT,
+                feedback TEXT,
+                created_at DATETIME
+            )
+        """)
+init_audit_db()
+
+def log_qa_record(tenant_id, username, query, answer, sql, tables, elapsed_time, model, enable=True):
+    if not enable:
+        return
+    """增量写入一条新的问答记录"""
+    tables_str = ",".join(tables) if tables else ""
+    created_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with sqlite3.connect(QA_LOG_DB) as conn:
+            conn.execute("""
+                INSERT INTO qa_logs 
+                (tenant_id, username, query, answer, generated_sql, used_tables, elapsed_time, actual_model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (tenant_id, username, query, answer, sql or "", tables_str, elapsed_time, model, created_at))
+    except Exception as e:
+        print(f"⚠️ [审计日志] 记录问答失败: {e}")
+
+def update_qa_feedback_log(tenant_id, username, query, feedback_type, enable=True):
+    if not enable:
+        return
+    """当用户点赞/踩时，精准更新该用户最近一次问的这个问题的反馈状态"""
+    try:
+        with sqlite3.connect(QA_LOG_DB) as conn:
+            conn.execute("""
+                UPDATE qa_logs 
+                SET feedback = ? 
+                WHERE id = (
+                    SELECT id FROM qa_logs 
+                    WHERE tenant_id = ? AND username = ? AND query = ? 
+                    ORDER BY created_at DESC 
+                    LIMIT 1
+                )
+            """, (feedback_type, tenant_id, username, query))
+            print(f"📝 [审计日志] 已将反馈 [{feedback_type}] 增量更新至日志文件中。")
+    except Exception as e:
+        print(f"⚠️ [审计日志] 更新反馈失败: {e}")
+# =====================================================================
+
+
+
+
+
 def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str = "CustomerId", dialect: str = "mysql") -> str:
     """
     使用 AST 解析器，安全地为 SQL 中的每个查询块注入租户隔离条件
@@ -1065,6 +1133,26 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         except Exception as e: 
             print("AI生成总结和图表建议失败:", str(e)) 
 
+        # 新增：在返回给前端之前，提取涉及的表名，并异步写入增量日志
+        try:
+            # 提取本轮生成的 SQL 中到底用到了哪些底表（复用你已经写好的函数）
+            used_tables = list(extract_sql_table_names(safe_sql or clean_sql)) if (safe_sql or clean_sql) else []
+            final_elapsed = round(time.time() - request_start_time, 4)
+            # 写入日志文件
+            log_qa_record(
+                tenant_id=tenant_id, 
+                username=username, 
+                query=request.query, 
+                answer=message, 
+                sql=safe_sql or clean_sql, 
+                tables=used_tables, 
+                elapsed_time=final_elapsed,
+                model=actual_model
+            )
+        except Exception as log_err:
+            print(f"日志记录流程异常: {log_err}")
+
+
         return add_total_elapsed({
             "title": title, 
             "message": message, 
@@ -1169,7 +1257,7 @@ def analyze_data(req: AnalyzeRequest, current_user: dict = Depends(get_current_u
         raise HTTPException(status_code=500, detail=f"洞察失败: {str(e)}")
 
 @router.post("/api/answer_feedback")
-def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get_current_user)):
+def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     username = current_user["username"] 
     
@@ -1177,6 +1265,10 @@ def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get
     if feedback_type not in ["like", "dislike"]:
         raise HTTPException(status_code=400, detail="feedback_type 仅支持 like 或 dislike")
 
+    # 1. 更新 SQLite 审计日志 (天然支持增量 Update，不受手抖影响)
+    update_qa_feedback_log(tenant_id, username, req.query, feedback_type)
+
+    # 2. 更新 JSON 文件记录 (去重逻辑，防止手抖导致日志膨胀)
     record = {
         "username": username,
         "query": req.query,
@@ -1189,41 +1281,81 @@ def answer_feedback(req: AnswerFeedbackRequest, current_user: dict = Depends(get
 
     with feedback_lock:
         records = load_feedback_records()
+        # 清除该用户对【同一问题】的历史反馈，保证 JSON 里的最终态是干净的
+        records = [r for r in records if not (r.get("username") == username and r.get("query") == req.query)]
         records.append(record)
         if len(records) > 3000:
             records = records[-3000:]
         save_feedback_records(records)
 
     tenant_vn = app_state.get_vn(tenant_id)
+    normalized_q = normalize_question_text(req.query)
+
     if feedback_type in ["like", "up"] and req.sql and req.query:
+        # ==========================================
+        # 处理点赞：防重复注入 + 覆盖旧错 + 恢复 L1 缓存
+        # ==========================================
         try:
-            tenant_vn.train(question=req.query, sql=req.sql)
+            training_data = tenant_vn.get_training_data()
+            exists = False
+            if training_data is not None and not training_data.empty:
+                if 'training_data_type' in training_data.columns:
+                    sql_docs = training_data[training_data['training_data_type'] == 'sql']
+                    for index, row in sql_docs.iterrows():
+                        # 使用完全相等匹配，防止误伤
+                        if req.query.strip() == str(row['question']).strip():
+                            if req.sql.strip() == str(row['content']).strip():
+                                exists = True  # 已经存在完全一致的经验，跳过，防止 ChromaDB 产生冗余
+                            else:
+                                # 如果存在相同问题但 SQL 不同，说明用户之前赞过错的，现在要覆盖，先删旧
+                                tenant_vn.remove_training_data(id=row['id'])
+            
+            if not exists:
+                tenant_vn.train(question=req.query, sql=req.sql)
+                print(f"🌟 [知识库] 点赞成功，已将该经验固化到向量库。")
+                
+            # 【核心修复】：恢复 L1 缓存 (应对用户 先踩 后赞 的手抖情况)
+            active_db_name = app_state.active_db_names.get(tenant_id, "")
+            tenant_record = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+            settings = tenant_record.settings if tenant_record and tenant_record.settings else get_default_tenant_settings()
+            default_llm_id = settings.get("default_llm_id", "")
+            
+            # 重建 Key，强行把刚刚点赞的正确 SQL 塞回一级缓存中！
+            cache_key = build_question_cache_key(tenant_id, active_db_name, default_llm_id, req.query)
+            set_cached_exact_sql(cache_key, req.sql, source="feedback_restore")
+            
         except Exception as e:
             print(f"点赞自动学习写入 SQL 经验库失败: {e}")
             
     elif feedback_type in ["dislike", "down"] and req.query:
-        # 1. 清理内存缓存 (包含精确缓存 exact_sql_cache 和 相似缓存 rag_similar_cache)
+        # 1. 清理内存缓存 (这里依然保留清理逻辑。因为大模型既然生成错了，清空 L1 缓存可以强迫它下一次重新去库里认真检索一次，打破错误的惯性)
         normalized_q = normalize_question_text(req.query)
         with cache_lock:
-            # 删除命中精确匹配的 key
             exact_keys_to_delete = [k for k in exact_sql_cache.keys() if normalized_q in k]
             for k in exact_keys_to_delete:
                 exact_sql_cache.pop(k, None)
-            # 删除命中相似度匹配的 key
+                
             rag_keys_to_delete = [k for k in rag_similar_cache.keys() if normalized_q in k]
             for k in rag_keys_to_delete:
                 rag_similar_cache.pop(k, None)
                 
-        # 2. 清理 ChromaDB 向量库中的错误 SQL 经验
+        # 2. 精准清理 ChromaDB (修复：增加 SQL 内容的双重比对，保护正确经验不被幻觉连累)
         try:
             training_data = tenant_vn.get_training_data()
+            deleted_count = 0
             if training_data is not None and not training_data.empty:
-                sql_docs = training_data[training_data['training_data_type'] == 'sql']
-                for index, row in sql_docs.iterrows():
-                    # 如果向量库里的 question 包含了用户当前点踩的问题，则将其遗忘
-                    if req.query in row['question']:
-                        tenant_vn.remove_training_data(id=row['id'])
-            print(f"🧹 [清理缓存] 收到点踩，已从内存与向量库中抹除问题: {req.query}")
+                if 'training_data_type' in training_data.columns:
+                    sql_docs = training_data[training_data['training_data_type'] == 'sql']
+                    for index, row in sql_docs.iterrows():
+                        # 【双重锁】：问题相同 且 被踩的SQL和库里存的SQL一模一样，才执行删除！
+                        if req.query.strip() == str(row['question']).strip() and req.sql.strip() == str(row['content']).strip():
+                            tenant_vn.remove_training_data(id=row['id'])
+                            deleted_count += 1
+                            
+            if deleted_count > 0:
+                print(f"🧹 [清理缓存] 收到点踩，已从向量库中彻底抹除 {deleted_count} 条错误经验。")
+            else:
+                print(f"🛡️ [数据保护] 收到点踩，但该错误 SQL 并非来自知识库，系统已完美拦截误杀，保护了底层正确经验！")
         except Exception as e:
             print(f"清理向量库失败: {e}")
 
