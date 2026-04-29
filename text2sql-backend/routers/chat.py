@@ -5,6 +5,7 @@ import concurrent.futures
 import time
 from threading import Lock
 from openai import OpenAI
+import tiktoken
 
 from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshSuggestionsRequest, ExtractRuleRequest, AnswerFeedbackRequest
 from core.state import app_state
@@ -25,6 +26,16 @@ import sqlite3
 import datetime
 
 QA_LOG_DB = os.path.join(DATA_DIR, "qa_audit_log.db")
+
+def get_token_count(text: str, model="gpt-3.5-turbo"):
+    """精确计算字符串的 token 数"""
+    if not text:
+        return 0
+    try:
+        encoding = tiktoken.encoding_for_model(model)
+    except KeyError:
+        encoding = tiktoken.get_encoding("cl100k_base")
+    return len(encoding.encode(str(text)))
 
 def init_audit_db():
     """初始化日志文件，如果文件不存在会自动创建"""
@@ -562,6 +573,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         default_id = tenant_settings.get("default_llm_id", "")
 
         target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
+        user_bubble_tokens = get_token_count(request.query, target_llm["model"])
         if not target_llm:
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
 
@@ -692,6 +704,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
             3. 首购判定红线：判断首购【绝对禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
             4. 积分与余额口径：计算会员可用积分余额必须使用主表 `TotalPoints - UsePoints`。统计积分增减【次数】时，去 `mka_integraldetails` 表按 `PointType` (0=收入, 1=支出) 统计，绝不能用积分流水去累加算余额！
+            5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表（如积分表和活动表）合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【绝对禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
             """
 
             isolation_prompt = f"""
@@ -962,13 +975,16 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     prefix = "CHAT:" if is_chat else "CLARIFY:"
                     match = re.search(fr"{prefix}\s*(.*?)('|\"|$)", raw_sql)
                     msg = match.group(1).strip() if match else ""
+                    ai_bubble_tokens = resp.usage.completion_tokens if 'resp' in locals() and hasattr(resp, 'usage') else get_token_count(msg, target_llm["model"])
                     return add_total_elapsed({
                         "message": msg, 
                         "sql": None, 
                         "data": [], 
+                        "error": f"⚠️ 触发 AI 拦截与反问: {msg}",
                         "chart_suggestion": None, 
                         "suggestions": [],
-                        "thought_process": thought_process
+                        "thought_process": thought_process,
+                        "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
                     })
 
                 clean_sql = strip_sql_fence(raw_sql)
@@ -1051,14 +1067,18 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     continue
 
             if df is None:
+                fail_msg = f"系统已按任务链自动重试 {max_rounds} 轮（生成->语法审查->执行），仍未成功。最后原因：{last_failure_reason}"
+                ai_bubble_tokens = get_token_count(fail_msg, target_llm["model"])
                 return add_total_elapsed({
                     "title": "SQL任务执行失败",
                     "message": f"系统已按任务链自动重试 {max_rounds} 轮（生成->语法审查->执行），仍未成功。最后原因：{last_failure_reason}",
                     "sql": safe_sql or clean_sql,
                     "data": [],
+                    "error": last_failure_reason,
                     "chart_suggestion": "text_only",
                     "suggestions": [],
-                    "thought_process": thought_process
+                    "thought_process": thought_process,
+                    "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
                 })
         
         finally:
@@ -1119,6 +1139,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             )
 
             real_prompt_tokens = response.usage.prompt_tokens
+            ai_bubble_tokens = response.usage.completion_tokens # 获取 AI 总结气泡的 token
             print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
 
             json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
@@ -1162,7 +1183,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             "suggestions": suggestions,
             "actual_model": actual_model, 
             "real_usage": real_prompt_tokens,
-            "thought_process": thought_process
+            "thought_process": thought_process,
+            "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
         })
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
@@ -1217,6 +1239,7 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
                         "message": f"系统检测到本次查询未包含必要的数据隔离条件（CustomerId = '{normalized_customer_id}'），且自动修复失败。为保护数据安全，后端已物理拦截本次查询！\n\n**建议：**\n系统为了防止跨企业数据泄露，严格要求查询主表时必须包含租户识别码。请尝试重新提问。",
                         "sql": clean_sql, 
                         "data": [], 
+                        "error": "🔒 触发最高级别数据安全拦截：AI 漏写隔离条件且无法修复",
                         "chart_suggestion": "text_only", 
                         "suggestions": []
                     }
@@ -1248,11 +1271,18 @@ def analyze_data(req: AnalyzeRequest, current_user: dict = Depends(get_current_u
         prompt = f"""你是一个资深的数据商业分析师。\n提问："{req.query}"\n数据：{json.dumps(req.data, ensure_ascii=False)}\n请写一段专业、深度的业务洞察报告。"""
         local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         analyze_temp = tenant_settings.get("temperature_analyze", 0.2)
+        user_bubble_tokens = get_token_count(req.query, target_llm["model"])
+        
         response = local_client.chat.completions.create(
             model=target_llm["model"], 
             messages=[{"role": "user", "content": prompt}], 
             temperature=analyze_temp)
-        return {"insight": response.choices[0].message.content}
+        
+        ai_bubble_tokens = response.usage.completion_tokens
+        return {
+            "insight": response.choices[0].message.content,
+            "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"洞察失败: {str(e)}")
 
@@ -1610,6 +1640,8 @@ def extract_business_rule(req: ExtractRuleRequest, current_user: dict = Depends(
         )
 
         result_text = response.choices[0].message.content.strip()
+        ai_tokens = response.usage.completion_tokens if hasattr(response, 'usage') and response.usage else get_text_token_count(result_text)
+        user_tokens = get_text_token_count(req.query)
         json_match = re.search(r'\[.*\]', result_text, re.DOTALL)
         if not json_match:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或 AI 输出格式异常。")

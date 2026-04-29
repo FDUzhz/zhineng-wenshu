@@ -2,88 +2,99 @@ import os
 import re
 import json
 import random
-from core.vanna_custom import CustomizedVanna
-from core.config import DEFAULT_MODEL_NAME
 
 # ================= 配置区域 =================
-# 向量数据库路径
-VECTOR_DB_PATH = os.path.join("./data", "chroma_db_42_mysql_fengling20191112")
-# 原始 MD 文件路径
 RULES_MD_PATH = os.path.join("../test/experience", "小蜂助手_平台指标定义_RAG版_v4_1.md")
-# 训练集比例 (0.8 表示 80% 的 SQL 存入经验库作为 Few-shot，20% 留作测试)
-TRAIN_RATIO = 0.8
-# 导出的测试用例文件
+TRAIN_RATIO = 0.7
+TRAIN_CASES_PATH = os.path.join("../test", "evaluation_train_cases.json")
 TEST_CASES_PATH = os.path.join("../test", "evaluation_test_cases.json")
 # ============================================
 
-def extract_sql_pairs_from_md(file_path):
+def parse_md_to_pairs(file_path):
     with open(file_path, 'r', encoding='utf-8') as f:
         content = f.read()
 
-    # 正则解释：
-    # 1. 匹配 ### 指标标题 
-    # 2. 匹配可能存在的 别名
-    # 3. 匹配中间任何内容
-    # 4. 匹配 ```sql ... ``` 块
-    pattern = re.compile(
-        r'###\s+([^\n]+).*?(?:\*\*别名\*\*: ([^\n]+))?.*?```sql\n(.*?)\n```', 
-        re.DOTALL | re.IGNORECASE
-    )
-    
-    matches = pattern.findall(content)
+    # 按照 markdown 的三级标题进行物理块切割
+    blocks = content.split('\n### ')
     pairs = []
     
-    for title, alias, sql in matches:
-        title = title.strip()
-        sql = sql.strip()
-        # 优先使用别名作为问题描述，如果没有则使用标题
-        question = alias.strip() if alias else title
-        # 清洗标题中的 ID (如 M-005) 
-        question = re.sub(r'^[A-Z]-\d{3}\s*·\s*', '', question)
+    for block in blocks[1:]:
+        lines = block.split('\n')
+        title = lines[0].strip()
+        
+        # 严格过滤废话章节，只保留类似于 M-001 或 K-008 这种正式指标定义
+        if not re.match(r'^[A-Z]-\d{3}', title):
+            continue
+            
+        # 提取 SQL 代码块内容 (保留原汁原味)
+        sql_match = re.search(r'```sql\n(.*?)\n```', block, re.DOTALL | re.IGNORECASE)
+        if not sql_match:
+            continue
+            
+        raw_sql = sql_match.group(1).strip()
+        
+        # 清洗主标题备用 (例如: "M-001 · 注册会员数" -> "注册会员数")
+        clean_title = re.sub(r'^[A-Z]-\d{3}\s*·\s*', '', title)
+        
+        # 提取别名
+        alias_match = re.search(r'\*\*别名\*\*:\s*([^\n]+)', block)
+        if alias_match:
+            alias_str = alias_match.group(1).strip()
+            # 💡 核心修复：按顿号、逗号、斜杠等分隔符将多个别名切开
+            aliases = re.split(r'[、,，/]', alias_str)
+            # 去除首尾空格并过滤掉空字符
+            aliases = [a.strip() for a in aliases if a.strip()]
+            
+            # 把主标题也加入候选池，让提问方式更丰富
+            candidates = aliases + [clean_title]
+            
+            # 随机挑选一种人类的说法
+            base_question = random.choice(candidates)
+        else:
+            base_question = clean_title
+        
+        # 组装问题（如果原句没有“查询”两字，则稍微润色一下加上，否则直接使用）
+        question = base_question if "查询" in base_question else f"查询{base_question}"
         
         pairs.append({
-            "question": f"查询{question}",
-            "sql": sql,
+            "question": question,
+            "sql": raw_sql,
             "indicator": title
         })
-    
+        
     return pairs
 
-def run_import():
-    print(f"正在分析文件: {RULES_MD_PATH}...")
-    all_pairs = extract_sql_pairs_from_md(RULES_MD_PATH)
-    print(f"✅ 总计提取到 {len(all_pairs)} 组标准 SQL 经验。")
-
-    # 随机打乱
+def run_export():
+    print(f"🚀 正在从 {RULES_MD_PATH} 原汁原味地提取数据...")
+    
+    # 设定随机种子保证切分稳定，但会让别名抽取也固定。
+    # 评测场景下，固定 seed 是好习惯，保证每次生成的测试集完全一致。
     random.seed(42)
+    
+    all_pairs = parse_md_to_pairs(RULES_MD_PATH)
+    
+    print(f"✅ 总计提取到 {len(all_pairs)} 组原始 SQL 经验。")
+
+    # 随机打乱以保证切分分布均匀
     random.shuffle(all_pairs)
 
-    # 切分数据集
+    # 按照 0.7 的比例极其纯粹地切分数据集
     split_idx = int(len(all_pairs) * TRAIN_RATIO)
     train_set = all_pairs[:split_idx]
     test_set = all_pairs[split_idx:]
+    
+    # 导出文件
+    os.makedirs(os.path.dirname(TRAIN_CASES_PATH), exist_ok=True)
+    
+    with open(TRAIN_CASES_PATH, 'w', encoding='utf-8') as f:
+        json.dump(train_set, f, ensure_ascii=False, indent=2)
 
-    print(f"📊 切分结果：训练集(经验库) {len(train_set)} 条，测试集 {len(test_set)} 条。")
-
-    # 初始化 Vanna
-    vn = CustomizedVanna(config={'model': DEFAULT_MODEL_NAME, 'path': VECTOR_DB_PATH})
-
-    # 1. 导入训练集到 SQL Pairs
-    print("\n🚀 正在将训练集打入 L2 经验库 (BAAI/bge-m3 向量化)...")
-    for item in train_set:
-        try:
-            # Vanna 的训练接口会将其存入专门的 SQL 向量集合中
-            vn.train(question=item['question'], sql=item['sql'])
-            print(f"  [已导入] {item['indicator']}")
-        except Exception as e:
-            print(f"  [失败] {item['indicator']}: {e}")
-
-    # 2. 导出测试集为 JSON，供后期 evaluate_llms.py 使用
-    print(f"\n📝 正在导出测试集到: {TEST_CASES_PATH}")
     with open(TEST_CASES_PATH, 'w', encoding='utf-8') as f:
         json.dump(test_set, f, ensure_ascii=False, indent=2)
 
-    print("\n🎉 经验库更新完成！你现在可以针对测试集进行准确率对比了。")
+    print(f"✅ 数据集切分完成！")
+    print(f"📊 训练集(经验源): {len(train_set)} 条 (占 {TRAIN_RATIO*100}%)")
+    print(f"📊 测试集(测试用): {len(test_set)} 条\n")
 
 if __name__ == "__main__":
-    run_import()
+    run_export()

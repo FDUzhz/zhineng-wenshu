@@ -305,7 +305,8 @@ export default function MainWorkspace({
         total_elapsed_time,
         matched_rules,
         sql_generation_prompt,
-        thought_process
+        thought_process,
+        token_usage
       } = response.data;
       
       // 自动校准 Token 估算系数
@@ -331,7 +332,11 @@ export default function MainWorkspace({
         // });
       }
 
-      setMessages([...newMessages, { 
+      const finalMessages = newMessages.map((m, index) => 
+        index === newMessages.length - 1 ? { ...m, tokens: token_usage?.user } : m
+      );
+
+      setMessages([...finalMessages, { 
         id: Date.now() + 1, 
         role: 'system', 
         title: title, 
@@ -344,7 +349,8 @@ export default function MainWorkspace({
         total_elapsed_time: total_elapsed_time,
         matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
         sql_generation_prompt: sql_generation_prompt || '',
-        thought_process: thought_process
+        thought_process: thought_process,
+        tokens: token_usage?.ai
       }]);
     } catch (error) {
       if (axios.isCancel(error)) {
@@ -455,7 +461,8 @@ export default function MainWorkspace({
     }
 
     const analysisQuery = "请结合业务背景，对上方的数据结果进行深度总结与分析。";
-    const newMessages = [...messages, { id: Date.now(), role: 'user', content: analysisQuery }];
+    const userMsgId = Date.now(); // 固定下 ID
+    const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
     setMessages(newMessages);
     setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
 
@@ -466,10 +473,14 @@ export default function MainWorkspace({
         llm_id: myLlmId
       });
 
-      setMessages([...newMessages, { 
+      const finalMessages = newMessages.map(m => 
+        m.id === userMsgId ? { ...m, tokens: response.data.token_usage?.user } : m
+      );
+      setMessages([...finalMessages, { 
         id: Date.now() + 1, 
         role: 'system', 
-        message: response.data.insight || response.data.message
+        message: response.data.insight || response.data.message,
+        tokens: response.data.token_usage?.ai // <--- 新增分析结果的 AI Token
       }]);
     } catch (error) {
       setMessages([...newMessages, { 
@@ -783,7 +794,18 @@ export default function MainWorkspace({
                 
                 <div className="message-content" style={{ maxWidth: '80%', display: 'flex', flexDirection: 'column', alignItems: item.role === 'user' ? 'flex-end' : 'flex-start' }}>
                   
-                  <div style={{ backgroundColor: item.role === 'user' ? '#1677ff' : '#f5f7fa', color: item.role === 'user' ? '#fff' : '#333', padding: '12px 16px', borderRadius: '12px', borderTopRightRadius: item.role === 'user' ? '2px' : '12px', borderTopLeftRadius: item.role === 'user' ? '12px' : '2px', fontSize: '15px', lineHeight: '1.6', boxShadow: '0 2px 6px rgba(0,0,0,0.05)' }}>
+                  <div style={{ 
+                    position: 'relative', // <--- 关键新增：为底部角标提供相对定位
+                    backgroundColor: item.role === 'user' ? '#1677ff' : '#f5f7fa', 
+                    color: item.role === 'user' ? '#fff' : '#333', 
+                    padding: item.tokens !== undefined ? '12px 16px 24px 16px' : '12px 16px', // <--- 关键新增：如果有 token，底部 padding 加大到 24px
+                    borderRadius: '12px', 
+                    borderTopRightRadius: item.role === 'user' ? '2px' : '12px', 
+                    borderTopLeftRadius: item.role === 'user' ? '12px' : '2px', 
+                    fontSize: '15px', 
+                    lineHeight: '1.6', 
+                    boxShadow: '0 2px 6px rgba(0,0,0,0.05)' 
+                  }}>
                     {item.role === 'user' ? (
                       editingMsgId === item.id ? (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '300px' }}>
@@ -800,17 +822,31 @@ export default function MainWorkspace({
                         </div>
                       ) : (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          {/* 核心修正：用户的提问退回使用普通文本展示，避免将其当做 Markdown 解析 */}
                           <span>{item.message || item.content}</span>
                         </div>
                       )
                     ) : (
-                      /* 核心修正：仅针对 AI 回答分支使用 ReactMarkdown 解析排版 */
                       <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
                         {item.thought_process && <DeepThink thoughtText={item.thought_process} />}
                         <ReactMarkdown>
                           {item.message || item.content}
                         </ReactMarkdown>
+                      </div>
+                    )}
+
+                    {/* 🌟 核心新增：Token 角标 UI */}
+                    {item.tokens !== undefined && (
+                      <div style={{
+                        position: 'absolute',
+                        bottom: '4px',
+                        right: '8px',
+                        fontSize: '11px',
+                        color: item.role === 'user' ? 'rgba(255,255,255,0.65)' : '#a3a3a3',
+                        userSelect: 'none',   // 防止框选复制时带入文字
+                        pointerEvents: 'none',
+                        fontFamily: 'Consolas, Monaco, monospace'
+                      }}>
+                        {item.tokens} tokens
                       </div>
                     )}
                   </div>
