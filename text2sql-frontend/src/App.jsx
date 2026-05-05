@@ -649,6 +649,32 @@ export default function App() {
     }
   };
 
+  const handleDeleteDataSource = async (sourceId) => {
+    if (!sourceId) return;
+    setIsConnectingDB(true);
+    try {
+      const res = await axios.delete(`${API_BASE}/api/data_sources/${sourceId}`);
+      await fetchDataSources();
+
+      if (res.data?.active_db !== undefined) {
+        setCurrentDb(res.data.active_db || '');
+      }
+      if (res.data?.active_db_type !== undefined) {
+        setCurrentDbType(res.data.active_db_type || 'sqlite');
+      }
+
+      message.success(res.data?.message || '数据源已删除');
+    } catch (error) {
+      Modal.error({
+        title: '删除失败',
+        content: error.response?.data?.detail || error.message || '删除数据源失败',
+        okText: '关闭'
+      });
+    } finally {
+      setIsConnectingDB(false);
+    }
+  };
+
   const handleConnectRealDB = async (values) => {
     setIsConnectingDB(true);
     try {
