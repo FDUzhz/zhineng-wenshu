@@ -393,7 +393,28 @@ export default function App() {
         loadUserData(userObj);
       }
     } catch (error) {
-      message.error(error.response?.data?.detail || "登录失败");
+      const statusCode = error.response?.status;
+      const detail = error.response?.data?.detail || "登录失败，请稍后重试";
+      
+      let title = "登录失败";
+      let content = detail;
+      
+      if (statusCode === 401) {
+        title = "账号或密码错误";
+        content = "用户名或密码不正确，请重新输入";
+      } else if (statusCode === 400) {
+        title = "信息不完整";
+        content = detail;
+      } else if (statusCode === 403) {
+        title = "登录被拒绝";
+        content = detail;
+      }
+      
+      Modal.error({
+        title: title,
+        content: content,
+        okText: "关闭"
+      });
     }
   };
 

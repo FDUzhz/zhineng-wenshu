@@ -1,4 +1,5 @@
 import re
+import os
 from vanna.openai import OpenAI_Chat
 from vanna.chromadb import ChromaDB_VectorStore
 from chromadb.utils import embedding_functions
@@ -15,11 +16,51 @@ def normalize_customer_id(customer_id):
         return raw[5:]
     return raw
 
-print("🧠 正在全局预加载 BAAI/bge-m3 向量模型到内存...")
-GLOBAL_BGE_EF = embedding_functions.SentenceTransformerEmbeddingFunction(
-    model_name="BAAI/bge-m3"
-)
-print("✅ 全局向量模型加载完毕，随时待命！")
+def _preload_global_bge_embedding():
+    """全局预加载 BAAI/bge-m3，优先国内镜像，失败后回退官方源。"""
+    print("🧠 正在全局预加载 BAAI/bge-m3 向量模型到内存...")
+
+    mirror_endpoint = os.getenv("BGE_M3_MIRROR_ENDPOINT", "https://hf-mirror.com").strip()
+    official_endpoint = os.getenv("BGE_M3_OFFICIAL_ENDPOINT", "https://huggingface.co").strip()
+    endpoint_candidates = []
+
+    if mirror_endpoint:
+        endpoint_candidates.append(("国内镜像", mirror_endpoint))
+    if official_endpoint and official_endpoint != mirror_endpoint:
+        endpoint_candidates.append(("官方源", official_endpoint))
+    if not endpoint_candidates:
+        endpoint_candidates.append(("默认源", ""))
+
+    original_hf_endpoint = os.environ.get("HF_ENDPOINT")
+    last_error = None
+
+    for source_name, endpoint in endpoint_candidates:
+        try:
+            if endpoint:
+                os.environ["HF_ENDPOINT"] = endpoint
+                print(f"🌐 尝试从{source_name}加载模型: {endpoint}")
+            else:
+                os.environ.pop("HF_ENDPOINT", None)
+                print(f"🌐 尝试从{source_name}加载模型")
+
+            global_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
+                model_name="BAAI/bge-m3"
+            )
+            print(f"✅ 全局向量模型加载完毕（来源：{source_name}）")
+            return global_ef
+        except Exception as e:
+            last_error = e
+            print(f"⚠️ {source_name}加载失败，将尝试下一个源: {e}")
+
+    if original_hf_endpoint:
+        os.environ["HF_ENDPOINT"] = original_hf_endpoint
+    else:
+        os.environ.pop("HF_ENDPOINT", None)
+
+    raise RuntimeError(f"BAAI/bge-m3 预加载失败: {last_error}")
+
+
+GLOBAL_BGE_EF = _preload_global_bge_embedding()
 
 class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
     def __init__(self, client=None, config=None):

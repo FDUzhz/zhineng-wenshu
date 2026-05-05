@@ -21,6 +21,13 @@
   ```
   *注：如果没有在 `.env` 中设置，也可在系统首屏的“中央控制台”弹出窗口中进行可视化配置。*
 
+*（可选）如果首次下载 `BAAI/bge-m3` 较慢，可在 `.env` 中配置国内镜像优先：*
+```bash
+BGE_M3_MIRROR_ENDPOINT=https://hf-mirror.com
+BGE_M3_OFFICIAL_ENDPOINT=https://huggingface.co
+```
+*注：系统会优先使用国内镜像加载向量模型，失败后自动回退官方源。*
+
 ### 2. 运行后端服务
 
 打开终端，进入后端目录，安装依赖并启动 FastAPI 服务：
