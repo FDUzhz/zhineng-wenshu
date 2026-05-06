@@ -1752,7 +1752,7 @@ def extract_business_rule(req: ExtractRuleRequest, current_user: dict = Depends(
 
         result_text = response.choices[0].message.content.strip()
         ai_tokens = response.usage.completion_tokens if hasattr(response, 'usage') and response.usage else get_token_count(result_text)
-        user_tokens = get_token_count(req.query)
+        user_tokens = get_token_count(prompt)
         json_match = re.search(r'\[.*\]', result_text, re.DOTALL)
         if not json_match:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或 AI 输出格式异常。")
