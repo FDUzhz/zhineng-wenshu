@@ -284,14 +284,28 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
     if len(new_sources) == len(saved_sources):
         raise HTTPException(status_code=404, detail="数据源不存在")
 
+    deleted_was_default = settings.get("default_data_source_id") == source_id
     settings["saved_data_sources"] = new_sources
-    if settings.get("default_data_source_id") == source_id:
-        settings["default_data_source_id"] = new_sources[0].get("id", "") if new_sources else ""
+    if deleted_was_default:
+        if new_sources:
+            fallback_source = new_sources[0]
+            settings["default_data_source_id"] = fallback_source.get("id", "")
+            _connect_with_source_config(fallback_source, tenant_id)
+        else:
+            settings["default_data_source_id"] = ""
+            app_state.active_db_names[tenant_id] = ""
+            app_state.active_db_types[tenant_id] = "sqlite"
 
     tenant.settings = settings
     db.commit()
     
-    return {"status": "success", "message": "数据源已删除"}
+    return {
+        "status": "success",
+        "message": "数据源已删除",
+        "active_db": app_state.active_db_names.get(tenant_id, ""),
+        "active_db_type": app_state.active_db_types.get(tenant_id, "sqlite"),
+        "default_data_source_id": settings.get("default_data_source_id", "")
+    }
 
 
 @router.get("/api/tables")
