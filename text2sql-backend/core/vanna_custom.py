@@ -1,3 +1,5 @@
+import os
+os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 import re
 from vanna.openai import OpenAI_Chat
 from vanna.chromadb import ChromaDB_VectorStore

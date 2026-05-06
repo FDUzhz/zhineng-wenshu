@@ -1,147 +1,105 @@
 import os
 import re
 import json
+import pandas as pd
 from core.vanna_custom import CustomizedVanna
 from core.config import DEFAULT_MODEL_NAME
 
 # ================= 脚本配置 =================
-# 向量数据库存储路径
+# 向量数据库存储路径 (按实际情况修改)
 VECTOR_DB_PATH = os.path.join("./data", "chroma_db_42_mysql_fengling20191112")
-# 中间产物：提取后的 JSON 文件路径
-OUTPUT_JSON_PATH = os.path.join("../test", "rules.json")
+OUTPUT_JSON_PATH = os.path.join("../test", "rules_v4.json")
 
-# Markdown 规则文件路径
-RULES_MD_PATH = os.path.join("../test/experience", "小蜂助手_平台指标定义_RAG版_v4_1.md")
-SCHEMA_PROMPT_PATH = os.path.join("../test/experience", "database-schema-ai-prompt.md")
-SCHEMA_V2_PATH = os.path.join("../test/experience", "database-schema-for-ai-v2.md")
+# 两个方言版本的 Markdown 文件路径
+MYSQL_MD_PATH = os.path.join("../test/experience", "小蜂助手_平台指标定义_RAG版_v4_1.md")
+CK_MD_PATH = os.path.join("../test/experience", "小蜂助手_平台指标定义_ClickHouse版_v4_1.md")
 # ============================================
 
-def process_rule_chunk(chunk_text: str) -> str:
-    """
-    (保留原函数，用于处理包含 SQL 的指标文档)
-    清洗规则：提取 SQL 块中的注释，剥离真实 SQL 语句，
-    并将注释与原业务说明无缝合并为一段纯文本。
-    """
-    sql_block_pattern = re.compile(r'```sql\n(.*?)\n```', re.DOTALL | re.IGNORECASE)
+def clear_rules():
+    """阶段 0: 清除向量库中所有的 documentation 规则，归零环境"""
+    print("🗑️  开始执行: 清空向量数据库中的历史规则...")
     
-    def replace_with_comments(match):
-        sql_code = match.group(1)
-        comments = re.findall(r'(?:--|#)\s*(.*)', sql_code)
-        if comments:
-            return "\n【计算逻辑补充说明】：\n- " + "\n- ".join(comments)
-        return ""
-        
-    processed_text = sql_block_pattern.sub(replace_with_comments, chunk_text)
-    processed_text = re.sub(r'\n{3,}', '\n\n', processed_text)
-    return processed_text.strip()
+    vn = CustomizedVanna(config={'model': DEFAULT_MODEL_NAME, 'path': VECTOR_DB_PATH})
+    vn.connect_to_sqlite(os.path.join(VECTOR_DB_PATH, "vanna.sqlite"))
+    
+    try:
+        df = vn.get_training_data()
+        if df is not None and not df.empty:
+            # 过滤出所有以 documentation 形式存入的规则
+            docs_to_delete = df[df['training_data_type'] == 'documentation']
+            if docs_to_delete.empty:
+                print("⚠️  当前向量库中没有发现 documentation 类型的规则。")
+                return
+                
+            print(f"🔎 发现 {len(docs_to_delete)} 条历史文档，正在逐条删除...")
+            for index, row in docs_to_delete.iterrows():
+                vn.remove_training_data(id=row['id'])
+            print("✅ 历史规则清空完毕，向量库现在是干净的！")
+        else:
+            print("⚠️  向量库为空，无需清空。")
+    except Exception as e:
+        print(f"❌ 清空规则时发生异常: {e}")
+
 
 def extract_rules():
-    """阶段 1: 从 Markdown 文件提取规则并导出到 JSON"""
-    print("🚀 开始执行: 提取并清洗 Markdown 规则...")
+    """阶段 1: 智能解析两份 Markdown，区分 MySQL 和 ClickHouse 导出到 JSON"""
+    print("🚀 开始执行: 提取双库引擎的业务规则...")
     valid_rules = []
 
-    # ==========================================================
-    # 🔴 文件 1：导入平台指标定义 (因已导入，现已屏蔽注释)
-    # ==========================================================
-    """
-    if os.path.exists(RULES_MD_PATH):
-        print(f"📖 正在解析文件: {RULES_MD_PATH}")
-        with open(RULES_MD_PATH, 'r', encoding='utf-8') as f:
+    def _parse_md_file(file_path, dialect_tag):
+        if not os.path.exists(file_path):
+            print(f"❌ 找不到文件: {file_path}")
+            return
+            
+        print(f"📖 正在解析 [{dialect_tag}] 文件: {os.path.pathsep.join(os.path.split(file_path))}")
+        with open(file_path, 'r', encoding='utf-8') as f:
             content = f.read()
+            
+        # --- 1. 提取文档顶部的全局规则 (通常在第一个 ### 之前) ---
         blocks = re.split(r'\n(?=###\s+[A-Z]-\d{3})', content)
-        for raw_chunk in blocks[1:]:
-            chunk = raw_chunk.strip()
-            if not chunk or len(chunk) < 20: continue
-            clean_rule_text = process_rule_chunk(chunk)
-            final_rule_text = f"[GLOBAL]\n{clean_rule_text}" if not clean_rule_text.startswith("[GLOBAL]") else clean_rule_text
-            valid_rules.append(final_rule_text)
-    """
+        head_content = blocks[0]
+        
+        # 使用正则将头部的“硬性规则/语法速查”抓出来
+        global_match = re.search(r'(## ⚠️ 全局硬性规则.*?|## ClickHouse vs MySQL 语法速查.*?)(?=\n---|###|$)', head_content, re.DOTALL)
+        if global_match:
+            global_text = global_match.group(1).strip()
+            valid_rules.append({
+                "tag": f"[GLOBAL 核心规范 - {dialect_tag}]",
+                "title": f"全局语法与约定 ({dialect_tag})",
+                "content": global_text
+            })
 
-    # ==========================================================
-    # 🟢 文件 2：导入 AI Prompt 上下文 (硬性规则与禁忌)
-    # ==========================================================
-    if os.path.exists(SCHEMA_PROMPT_PATH):
-        print(f"📖 正在精细解析文件: {SCHEMA_PROMPT_PATH}")
-        with open(SCHEMA_PROMPT_PATH, 'r', encoding='utf-8') as f:
-            content = f.read()
-        
-        # 按三级标题 (###) 进行原子级切块
-        blocks = re.split(r'\n(?=###\s+)', content)
-        
-        for chunk in blocks:
+        # --- 2. 提取原子化的指标块 ---
+        for chunk in blocks[1:]:
             chunk = chunk.strip()
-            title_match = re.match(r'###\s+(.*)', chunk)
-            if not title_match:
-                continue
+            if not chunk: continue
+            
+            title_match = re.match(r'###\s+([A-Z]-\d{3}.*)', chunk)
+            if not title_match: continue
                 
             title = title_match.group(1).strip()
-            
-            # ⛔ 核心过滤：剔除所有对 AI 的指令废话和宏观大纲
-            junk_titles = ["AI 使用说明", "硬性规则", "业务实体映射", "核心表速查", "常见误判与禁止事项", "推荐回答格式", "与完整文档的关系", "不要这样做"]
-            if any(junk in title for junk in junk_titles):
-                continue
-                
-            # 剥离标题，只保留纯净的业务内容
             content_body = re.sub(r'^###\s+.*\n', '', chunk).strip()
-            if len(content_body) < 10:
-                continue
-
-            valid_rules.append({
-                "tag": "[GLOBAL 核心设计原则]",
-                "title": title,
-                "content": content_body
-            })
-
-    # ==========================================================
-    # 🟢 文件 3：导入 V2 数据库结构 (表结构与状态码字典)
-    # ==========================================================
-    if os.path.exists(SCHEMA_V2_PATH):
-        print(f"📖 正在精细解析文件: {SCHEMA_V2_PATH}")
-        with open(SCHEMA_V2_PATH, 'r', encoding='utf-8') as f:
-            content = f.read()
             
-        # 按三级 (###) 或四级 (#### 表:) 标题进行原子级切块
-        blocks = re.split(r'\n(?=#{3,4}\s+)', content)
-        
-        for chunk in blocks:
-            chunk = chunk.strip()
-            title_match = re.match(r'#{3,4}\s+(.*)', chunk)
-            if not title_match:
-                continue
-                
-            title = title_match.group(1).strip()
-
-            # ⛔ 核心过滤：剔除文档导航、附录、模型说明等周边废话
-            junk_titles = ["文档导航", "核心业务概念", "表命名规范", "数据库关系ER图", "核心实体关系图", "会员积分流转关系", "总结", "核心表汇总", "关键特点", "AI Agent使用建议", "附录", "数据完整性说明", "重要修正说明", "结束语"]
-            if any(junk in title for junk in junk_titles):
-                continue
-
-            content_body = re.sub(r'^#{3,4}\s+.*\n', '', chunk).strip()
-            if len(content_body) < 10:
-                continue
-
-            # 智能打标签
-            if "状态码字典" in title or "关键字段说明" in title:
-                tag = "[GLOBAL 状态码枚举字典]"
-            else:
-                tag = "[SCHEMA 表结构定义]"
-
+            # 剥离多余的水平分割线
+            content_body = content_body.replace('---\n', '').strip()
+            
             valid_rules.append({
-                "tag": tag,
+                "tag": f"[SCHEMA 业务指标定义 - {dialect_tag}]",
                 "title": title,
                 "content": content_body
             })
 
-    # ==========================================================
-    # 导出到 JSON 文件
-    # ==========================================================
+    # 分别解析两个文件
+    _parse_md_file(MYSQL_MD_PATH, "MySQL")
+    _parse_md_file(CK_MD_PATH, "ClickHouse")
+
+    # 导出到 JSON
     os.makedirs(os.path.dirname(OUTPUT_JSON_PATH), exist_ok=True)
     with open(OUTPUT_JSON_PATH, 'w', encoding='utf-8') as f:
-        # ensure_ascii=False 保证中文字符正常显示，indent=2 保证可读性
-        json.dump(valid_rules, f, ensure_ascii=False, indent=2)
+        json.dump(valid_rules, f, ensure_ascii=False, indent=4)
 
-    print(f"✅ 提取完成！共提取 {len(valid_rules)} 条规则。")
-    print(f"📂 已保存至: {OUTPUT_JSON_PATH}\n你可以先去该文件检查/修改，确认无误后再执行 import_rules()。\n")
+    print(f"✅ 提取完成！共提取 {len(valid_rules)} 条带有方言标签的高纯度规则。")
+    print(f"📂 已保存至: {OUTPUT_JSON_PATH}\n(建议：去这个文件里巡检一下，然后再执行 import_rules)\n")
 
 
 def import_rules():
@@ -152,7 +110,6 @@ def import_rules():
         print(f"❌ 错误: 找不到文件 {OUTPUT_JSON_PATH}。请先执行 extract_rules()。")
         return
 
-    # 读取 JSON 数据
     with open(OUTPUT_JSON_PATH, 'r', encoding='utf-8') as f:
         rules_to_import = json.load(f)
 
@@ -165,10 +122,18 @@ def import_rules():
     vn.connect_to_sqlite(os.path.join(VECTOR_DB_PATH, "vanna.sqlite"))
 
     success_count = 0
-    for idx, rule in enumerate(rules_to_import, 1):
+    for idx, rule_obj in enumerate(rules_to_import, 1):
         try:
-            print(f"正在导入第 {idx}/{len(rules_to_import)} 条数据入 ChromaDB...")
-            vn.train(documentation=rule)
+            # 【重要】将 Tag、标题、内容组装为一段完整的文本交给向量模型
+            # 加上显著的方言声明，防止 LLM 在写 SQL 时混淆函数语法
+            final_documentation = (
+                f"{rule_obj['tag']}\n"
+                f"【{rule_obj['title']}】\n"
+                f"{rule_obj['content']}"
+            )
+            
+            print(f"正在导入第 {idx}/{len(rules_to_import)} 条... ({rule_obj['tag']} {rule_obj['title'][:15]}...)")
+            vn.train(documentation=final_documentation)
             success_count += 1
         except Exception as e:
             print(f"❌ 导入失败 (第 {idx} 条): {e}")
@@ -178,11 +143,14 @@ def import_rules():
 
 if __name__ == "__main__":
     # ==========================================================
-    # 你可以自由注释以下两个函数，控制执行流程
+    # 调试控制台：通过注释控制执行的步骤
     # ==========================================================
     
-    # 第 1 步：解析 MD 文件，导出到 ../test/rules.json 供人工检查
+    # 【步骤 0】：如果想从零开始，清空向量库里之前所有的规则
+    clear_rules()
+
+    # 【步骤 1】：解析两个 MD 文件，输出到 rules_v4.json 供人工审查
     # extract_rules()
 
-    # 第 2 步：人工检查 json 无误后，将 json 里的数组一条条打入向量数据库
-    import_rules()
+    # 【步骤 2】：人工审查 JSON 没问题后，取消此行注释进行注入
+    # import_rules()

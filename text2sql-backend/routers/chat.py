@@ -698,13 +698,28 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     f"{rules_text}\n"
                 )
 
+
+            dialect_rule = ""
+            if active_db_type == "mysql":
+                dialect_rule = """
+            - 【MySQL 5.7 限制】：你当前连接的是 MySQL 低版本，【绝对禁止】使用 CTE (WITH 语句) 以及 LAG、LEAD、OVER、PARTITION BY、RANK 等任何窗口函数！请务必使用传统的 LEFT JOIN 或子查询来实现。
+                """
+            elif active_db_type == "clickhouse":
+                dialect_rule = """
+            - 【ClickHouse 语法红线】：你当前连接的是 ClickHouse 分析型数据库，必须严格遵守以下语法：
+              a. 绝不可使用 MySQL 特有的 `DATE_SUB` 或 `DATEDIFF`，必须替换为 `subtractDays(now(), X)`、`dateDiff('day', A, B)`。
+              b. 如果进行多表 JOIN，由于分布式架构，请务必在 SQL 末尾加上 `SETTINGS distributed_product_mode = 'allow'`。
+              c. 完美支持窗口函数 `ROW_NUMBER()` 等，可以自由使用。
+              d. 使用 `UNION ALL` 代替 `UNION`。
+                """
+
             domain_prompt = """
             【蜂铃系统专属业务逻辑防坑指南（极其重要）】
             1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件：`(IsRebate = 0 OR IsRebate IS NULL)` 过滤返利。
             2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
             3. 首购判定红线：判断首购【绝对禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
             4. 积分与余额口径：计算会员可用积分余额必须使用主表 `TotalPoints - UsePoints`。统计积分增减【次数】时，去 `mka_integraldetails` 表按 `PointType` (0=收入, 1=支出) 统计，绝不能用积分流水去累加算余额！
-            5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表（如积分表和活动表）合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【绝对禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
+            5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【绝对禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
             """
 
             isolation_prompt = f"""
@@ -735,7 +750,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，才允许反问时间。
                ⚠️ 绝对红线：如果用户的提问中【已经包含】了明确的时间词汇（如：近一个月、今年、所有历史等），你【绝对禁止】触发此条时间反问！如果此时你依然觉得缺少信息，请回头检查是否应该触发第 4 条（抽象指标拦截）去询问业务定义！
             
-            【【深度思考指令（Chain of Thought）- 极度重要】
+            【深度思考指令（Chain of Thought）- 极度重要】
             在生成最终的 SQL 之前，你【必须】对问题进行深度拆解，并将思考过程严格包裹在 <think> 和 </think> 标签之内。
             【🚨目标受众要求】：你的思考过程将展示给【完全不懂 SQL 的业务和运营人员】看！因此，你必须用大白话解释你的取数逻辑，让他们能判断你是否算对了账。
             
@@ -760,13 +775,83 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
 
             【SQL 语法与图表渲染极度严格限制（防崩溃）】
             无论用户问什么，当你生成真实 SQL 时必须遵守：
-            1. 如果当前使用的是 MySQL 数据库，请你【必须】假设其为低版本（MySQL 5.7）。【绝对禁止】使用 LAG、LEAD、OVER、PARTITION BY、RANK 等任何窗口函数！如果涉及同环比或排名，请务必使用传统的 LEFT JOIN 自身表或子查询来实现！
-            2. 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
-            3. 【聚合嵌套红线（Aggregate Nesting Rule）】：当你需要统计**“满足某类聚合特征的对象总数”**（例如：“参与次数大于2的会员数”、“购买金额超千元的门店数”等）时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选出符合条件的对象集合，最外层主查询只负责对该集合进行 COUNT 总计。
-            4. 【全局衍生指标（占比/率）换算铁律】：如果用户的提问是查询“占比”、“比例”、“某某率”（如异常占比、退货率等），而参考业务规则中只提供了基础的次数/人数查询，你【必须】自己在 SQL 中进行除法运算！
-               - 规则 A：必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
-               - 规则 B：【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），百分号的换算将由前端图表自动完成，若你在 SQL 中乘 100 会导致数据放大一百倍的严重错误！
+            {dialect_rule}
+            - 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
+            - 【聚合嵌套红线】：当你需要统计“满足某类聚合特征的对象总数”时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
+            - 【全局衍生指标换算铁律】：如果查询“占比”、“比例”、“某某率”，你【必须】自己在 SQL 中进行除法运算！
+               a. 必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
+               b. 【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），若你在 SQL 中乘 100 会导致图表数据放大一百倍的严重错误！
             """
+
+            # domain_prompt = """
+            # 【蜂铃系统专属业务逻辑防坑指南（极其重要）】
+            # 1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件：`(IsRebate = 0 OR IsRebate IS NULL)` 过滤返利。
+            # 2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
+            # 3. 首购判定红线：判断首购【绝对禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
+            # 4. 积分与余额口径：计算会员可用积分余额必须使用主表 `TotalPoints - UsePoints`。统计积分增减【次数】时，去 `mka_integraldetails` 表按 `PointType` (0=收入, 1=支出) 统计，绝不能用积分流水去累加算余额！
+            # 5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表（如积分表和活动表）合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【绝对禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
+            # """
+
+            # isolation_prompt = f"""
+            # 【数据物理隔离红线（最高优先级）】
+            # 当前提问的用户属于企业租户标识：'{normalized_customer_id}'。
+            # 为了防止数据越权泄露，你生成的 SQL 中，只要查询的主体业务表中包含企业区分字段（通常为 CustomerId），你【必须强制】加入过滤条件：
+            # `CustomerId = '{normalized_customer_id}'`
+            
+            # 🚨 致命错误规避指南（子查询与 OR 逻辑）：
+            # 1. 子查询防丢列：如果执行多表 JOIN 或子查询，请务必将租户隔离条件（`CustomerId = '{normalized_customer_id}'`）直接写在该实体表【最内层的子查询 WHERE 条件中】，而不是最外层！否则会引发 Unknown column 报错。
+            # 2. 逻辑优先级陷阱：如果你的 WHERE 语句中包含 `OR` 逻辑，【必须】使用括号 `( )` 将业务条件严格包裹，防止 `OR` 击穿 `AND CustomerId = ...` 的安全隔离防线！
+            # """
+
+            # clarify_instruction = f"""
+            # {isolation_prompt}
+            # {domain_prompt}
+
+            # 【智能意图路由与反脑补指令 - 极度重要】
+            # 1. SQL生成绝对优先：如果用户的提问包含“查询”、“统计”、“计算”、“分布情况”、“排名”、“对比”等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
+            # 2. 拒绝无数据的小作文：【仅当】用户明确使用诸如“根据上方数据写报告”、“总结一下刚才的结果”、“深度分析上面表格文字”等词汇时，你才允许输出伪 SQL 进行引导：
+            #    SELECT 'CHAT: 📊 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【✨ AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
+            # 3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，绝对不要反问！
+            # 4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的数值定义（例如：到底多少天没购买才算“流失”？）时，你【必须强制】输出伪 SQL 反问其业务定义。
+            #    格式示例：SELECT 'CLARIFY: 📊 请问您对【该指标】的准确业务定义是什么？（例如：超过90天未购买、积分大于5000等）'
+            # 5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
+            # 6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
+            #    SELECT 'CLARIFY: 请问您对【该抽象指标】的准确定义是什么？'
+            # 7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，才允许反问时间。
+            #    ⚠️ 绝对红线：如果用户的提问中【已经包含】了明确的时间词汇（如：近一个月、今年、所有历史等），你【绝对禁止】触发此条时间反问！如果此时你依然觉得缺少信息，请回头检查是否应该触发第 4 条（抽象指标拦截）去询问业务定义！
+            
+            # 【深度思考指令（Chain of Thought）- 极度重要】
+            # 在生成最终的 SQL 之前，你【必须】对问题进行深度拆解，并将思考过程严格包裹在 <think> 和 </think> 标签之内。
+            # 【🚨目标受众要求】：你的思考过程将展示给【完全不懂 SQL 的业务和运营人员】看！因此，你必须用大白话解释你的取数逻辑，让他们能判断你是否算对了账。
+            
+            # 你的思考必须严格包含以下三个结构：
+            # 1. 业务意图翻译：用一句话的大白话解释你理解的查询目标，如果有业务专有名词（如“召回”、“高价值”、“沉默会员”等），请给出你理解的业务定义，如果你不明确定义，请参考【智能意图路由与反脑补指令 - 极度重要】第4条。
+            # 2. 白话取数步骤（给业务看）：用普通人能听懂的语言，分步描述你打算怎么筛选、怎么计算。
+            #    - 正面示范：“第一步：先找出近一年所有的消费记录，并剔除掉虚假的返利数据；第二步：按人头合并，找出购买过2次以上的会员...”
+            #    - 反面示范（严禁）：绝对不要在这里出现“LEFT JOIN”、“GROUP BY”、“mka_xxx表”等技术词汇！
+            # 3. 底层技术映射（附注）：在解释完业务逻辑后，简要附上对应的物理表名和核心过滤条件，供技术人员核对。
+            
+            # 输出格式必须严格如下：
+            # <think>
+            # 1. 业务意图：...
+            # 2. 取数步骤：
+            #    - 第一步：...
+            #    - 第二步：...
+            # 3. 技术映射：...
+            # </think>
+            # ```sql
+            # SELECT ...
+            # ```
+
+            # 【SQL 语法与图表渲染极度严格限制（防崩溃）】
+            # 无论用户问什么，当你生成真实 SQL 时必须遵守：
+            # 1. 如果当前使用的是 MySQL 数据库，请你【必须】假设其为低版本（MySQL 5.7）。【绝对禁止】使用 LAG、LEAD、OVER、PARTITION BY、RANK 等任何窗口函数！如果涉及同环比或排名，请务必使用传统的 LEFT JOIN 自身表或子查询来实现！
+            # 2. 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
+            # 3. 【聚合嵌套红线（Aggregate Nesting Rule）】：当你需要统计**“满足某类聚合特征的对象总数”**（例如：“参与次数大于2的会员数”、“购买金额超千元的门店数”等）时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选出符合条件的对象集合，最外层主查询只负责对该集合进行 COUNT 总计。
+            # 4. 【全局衍生指标（占比/率）换算铁律】：如果用户的提问是查询“占比”、“比例”、“某某率”（如异常占比、退货率等），而参考业务规则中只提供了基础的次数/人数查询，你【必须】自己在 SQL 中进行除法运算！
+            #    - 规则 A：必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
+            #    - 规则 B：【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），百分号的换算将由前端图表自动完成，若你在 SQL 中乘 100 会导致数据放大一百倍的严重错误！
+            # """
 
             related_ddl = tenant_vn.get_related_ddl(actual_search_query)
             ddl_reminder = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
@@ -841,30 +926,47 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 )
 
                 # 2. 核心逻辑分支：
-                if exact_rag_item and not is_force_refresh:
-                    # 分支 A：完全相同的问题，且【不是】强制刷新 -> 直接剥夺大模型的生成权，光速返回
-                    clean_sql = strip_sql_fence(exact_rag_item.get("sql", ""))
-                    used_cache_strategy = "rag_exact_question_hit"
-                    print("[RAG命中] 向量库命中完全相同问题，直接复用历史 SQL，跳过大模型")
-                elif similar_items:
-                    # 分支 B：相似问题，或者用户点击了【强制刷新】 -> 提取排名第一的 SQL 作为提示词喂给大模型
+                # if exact_rag_item and not is_force_refresh:
+                #     # 分支 A：完全相同的问题，且【不是】强制刷新 -> 直接剥夺大模型的生成权，光速返回
+                #     clean_sql = strip_sql_fence(exact_rag_item.get("sql", ""))
+                #     used_cache_strategy = "rag_exact_question_hit"
+                #     print("[RAG命中] 向量库命中完全相同问题，直接复用历史 SQL，跳过大模型")
+                # elif similar_items:
+                #     # 分支 B：相似问题，或者用户点击了【强制刷新】 -> 提取排名第一的 SQL 作为提示词喂给大模型
+                #     top_item = exact_rag_item if exact_rag_item else similar_items[0]
+                #     q_demo = (top_item.get("question") or "").strip()
+                #     sql_demo = strip_sql_fence(top_item.get("sql") or "")
+                    
+                #     if q_demo and sql_demo:
+                #         similar_sql_hint = (
+                #             "\n\n【RAG相似问题参考（优先借鉴其 SQL 结构）】\n"
+                #             f"相似问题: {q_demo}\n"
+                #             f"参考SQL:\n{sql_demo}\n"
+                #             "请在保持当前用户问题语义准确的前提下，优先复用这条 SQL 的结构。"
+                #         )
+                #         if is_force_refresh:
+                #             print("[强制刷新] 已绕过直接复用拦截，将命中规则转为 Prompt 参考。")
+
+                # 2. 核心逻辑：RAG 经验库只作为模板提示，不直接执行
+                if similar_items:
+                    # 取相关度最高的 SQL 作为模板喂给大模型
                     top_item = exact_rag_item if exact_rag_item else similar_items[0]
                     q_demo = (top_item.get("question") or "").strip()
                     sql_demo = strip_sql_fence(top_item.get("sql") or "")
                     
                     if q_demo and sql_demo:
                         similar_sql_hint = (
-                            "\n\n【RAG相似问题参考（优先借鉴其 SQL 结构）】\n"
-                            f"相似问题: {q_demo}\n"
-                            f"参考SQL:\n{sql_demo}\n"
-                            "请在保持当前用户问题语义准确的前提下，优先复用这条 SQL 的结构。"
+                            "\n\n【RAG 标准经验库参考（非常重要）】\n"
+                            f"知识库中匹配到高度类似的问题: {q_demo}\n"
+                            f"对应的标准 SQL 模板:\n{sql_demo}\n"
+                            "⚠️ 必须严格遵守：\n"
+                            "1. 如果这条参考 SQL 与用户问题相关，请优先复用这条参考 SQL 的表关联逻辑、聚合结构和方言函数。\n"
+                            "2. 标准 SQL 模板中可能包含 '?' 作为参数占位符，请你【务必】根据当前用户的实际提问，将所有的 '?' 替换为真实的数值或过滤条件，输出一条可直接在数据库中跑通的成品 SQL！"
                         )
-                        if is_force_refresh:
-                            print("[强制刷新] 已绕过直接复用拦截，将命中规则转为 Prompt 参考。")
 
-            if clean_sql:
-                # 缓存直接命中时，不再走大模型语法检测和生成链路
-                max_rounds = 1
+            # if clean_sql:
+            #     # 缓存直接命中时，不再走大模型语法检测和生成链路
+            #     max_rounds = 1
 
             for round_no in range(1, max_rounds + 1):
                 round_hint = ""
@@ -909,8 +1011,17 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 # elif clean_sql and used_cache_strategy.startswith("exact_cache_hit") and not thought_process:
                 #     thought_process = "系统已完美理解您的意图，并直接从极速缓存中提取了经过验证的标准逻辑，无需重新推理。"
 
+                # if clean_sql:
+                #     raw_sql = clean_sql
+                # else:
+                #     task_query = final_query + similar_sql_hint + round_hint
+                #     sql_generation_prompt = task_query
                 if clean_sql:
                     raw_sql = clean_sql
+                    # 【核心降级逻辑】：立刻“消费”掉缓存。如果后续语法审查或执行失败触发了 continue，
+                    # 那么进入第二轮时 clean_sql 就会是 None，从而强迫大模型接管并重写 SQL！
+                    clean_sql = None
+                    used_cache_strategy = "llm_task_after_cache_fail"
                 else:
                     task_query = final_query + similar_sql_hint + round_hint
                     sql_generation_prompt = task_query
@@ -1640,8 +1751,8 @@ def extract_business_rule(req: ExtractRuleRequest, current_user: dict = Depends(
         )
 
         result_text = response.choices[0].message.content.strip()
-        ai_tokens = response.usage.completion_tokens if hasattr(response, 'usage') and response.usage else get_text_token_count(result_text)
-        user_tokens = get_text_token_count(req.query)
+        ai_tokens = response.usage.completion_tokens if hasattr(response, 'usage') and response.usage else get_token_count(result_text)
+        user_tokens = get_token_count(req.query)
         json_match = re.search(r'\[.*\]', result_text, re.DOTALL)
         if not json_match:
             raise HTTPException(status_code=400, detail="未在当前上下文中探测到明确的业务术语定义，或 AI 输出格式异常。")
