@@ -36,8 +36,9 @@ class RunSQLRequest(BaseModel):
 
 class AnalyzeRequest(BaseModel):
     query: str
-    data: list
-    llm_id: Optional[str] = None 
+    data: list = []
+    llm_id: Optional[str] = None
+    sub_results: Optional[list] = None
 
 class TrainTablesRequest(BaseModel):
     tables: list[str]
@@ -112,3 +113,18 @@ class DashboardSyncRequest(BaseModel):
     name: str
     db_name: str
     items: Optional[list] = []
+
+# ====== 复杂问题多智能体管线数据模型 ======
+
+class SubTaskResult(BaseModel):
+    """单个子任务的执行结果"""
+    id: int
+    query: str
+    title: str = ""
+    sql: Optional[str] = None
+    data: Optional[list] = None
+    chart_suggestion: Optional[str] = None
+    error: Optional[str] = None
+    elapsed_time: Optional[float] = None
+    token_usage: Optional[dict] = None
+    thought_process: Optional[str] = None

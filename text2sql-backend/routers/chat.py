@@ -138,7 +138,7 @@ feedback_lock = Lock()
 SQL_EXECUTOR_MAX_WORKERS = int(os.getenv("SQL_EXECUTOR_MAX_WORKERS", "24"))
 SQL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=SQL_EXECUTOR_MAX_WORKERS)
 
-# 是否启用“规则表名强校验”（默认关闭，避免误杀正常查询）
+# 是否启用"规则表名强校验"（默认关闭，避免误杀正常查询）
 ENABLE_RULE_STRICT_TABLE_CHECK = os.getenv("ENABLE_RULE_STRICT_TABLE_CHECK", "false").lower() == "true"
 
 SQL_EXACT_CACHE_TTL_SEC = int(os.getenv("SQL_EXACT_CACHE_TTL_SEC", "1800"))
@@ -233,12 +233,12 @@ def build_feedback_instruction(username: str) -> str:
             a = (item.get("answer") or "").strip().replace("\n", " ")[:120]
             lines.append(f"{idx}. 问题: {q}；用户认可的回答风格: {a}")
 
-    if disliked:
-        lines.append("用户近期点踩问题（避免重复）：")
-        for idx, item in enumerate(disliked, start=1):
-            q = (item.get("query") or "").strip()[:80]
-            a = (item.get("answer") or "").strip().replace("\n", " ")[:120]
-            lines.append(f"{idx}. 问题: {q}；不满意点参考: {a}")
+    # if disliked:
+    #     lines.append("用户近期点踩问题（避免重复）：")
+    #     for idx, item in enumerate(disliked, start=1):
+    #         q = (item.get("query") or "").strip()[:80]
+    #         a = (item.get("answer") or "").strip().replace("\n", " ")[:120]
+    #         lines.append(f"{idx}. 问题: {q}；不满意点参考: {a}")
 
     lines.append("请在本次回答中尽量贴合用户点赞风格，并避免重现点踩中的表达或推理方式。")
     return "\n".join(lines)
@@ -308,7 +308,7 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
 
         reason = str(payload.get("reason") or "")
 
-        # 兼容大模型“语法可通过但建议修正”的矛盾表达，避免误拦截可执行 SQL。
+        # 兼容大模型"语法可通过但建议修正"的矛盾表达，避免误拦截可执行 SQL。
         if not passed and reason and ("不影响语法通过" in reason or "语法通过" in reason):
             passed = True
 
@@ -330,7 +330,7 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
 
 
 def extract_forced_table_candidates(docs: list[str]) -> set[str]:
-    """从命中的业务规则文档中提取“必须/只能使用”的表名候选。"""
+    """从命中的业务规则文档中提取"必须/只能使用"的表名候选。"""
     if not docs:
         return set()
 
@@ -437,7 +437,7 @@ def filter_rule_docs_by_relevance(query: str, docs: list[str], max_items: int = 
             if term and term in normalized_doc:
                 score += len(term)
 
-        # 对“全局架构/泛规则”做轻微降权，减少无关大块文本挤占窗口
+        # 对"全局架构/泛规则"做轻微降权，减少无关大块文本挤占窗口
         if "全局架构" in raw_doc:
             score -= 2
         if "数据表规则" in raw_doc:
@@ -548,6 +548,220 @@ def hybrid_retrieve_rule_docs(
     return filtered
 
 
+# =====================================================================
+#  共享 SQL 生成管线 — 供 ask_database 和复杂管线共同调用
+# =====================================================================
+
+def run_sql_generation_pipeline(
+    question: str,
+    full_prompt: str,
+    tenant_vn,
+    llm_client: OpenAI,
+    llm_model: str,
+    dialect: str,
+    isolation_customer_id: str | None = None,
+    temperature: float = 0.1,
+    max_rounds: int = 3,
+    max_limit: int = 500,
+    timeout_sec: float = 30,
+    enable_isolation_injection: bool = True,
+    pre_generated_sql: str | None = None,
+    forced_table_candidates: set | None = None,
+) -> dict:
+    """
+    核心 SQL 生成管线：多轮 LLM 调用 → think 标签提取 → SQL 提取
+    → 语法审查 → 安全检查 → 隔离注入 → 执行
+
+    返回：
+    {
+        "sql": str | None,
+        "data": list[dict] | None,
+        "chart_suggestion": str,
+        "thought_process": str,
+        "error": str | None,
+        "token_usage": {"user": int, "ai": int},
+        "is_pseudo_sql": bool,
+        "pseudo_message": str | None,
+    }
+    """
+    thought_process = ""
+    clean_sql = pre_generated_sql
+    safe_sql = None
+    df = None
+    last_failure_reason = ""
+
+    for round_no in range(1, max_rounds + 1):
+        round_hint = ""
+        if last_failure_reason:
+            round_hint = (
+                "\n\n【上一轮失败原因（请据此修复 SQL）】\n"
+                f"{last_failure_reason}\n"
+                "请输出一条可直接执行的 SQL（仅 SQL，不要解释）。"
+            )
+
+        if clean_sql and pre_generated_sql:
+            # 缓存命中：直接使用缓存 SQL（仅首轮有效，失败后走 LLM 生成）
+            raw_sql = clean_sql
+            clean_sql = None
+            pre_generated_sql = None
+        else:
+            task_query = full_prompt + round_hint
+            try:
+                resp = llm_client.chat.completions.create(
+                    model=llm_model,
+                    messages=[{"role": "user", "content": task_query}],
+                    temperature=temperature,
+                )
+                raw_response = resp.choices[0].message.content
+
+                # 1. 提取 think 标签
+                thought_match = re.search(r'<think>(.*?)</think>', raw_response, re.DOTALL | re.IGNORECASE)
+                if thought_match:
+                    new_thought = thought_match.group(1).strip()
+                    if new_thought:
+                        thought_process = (
+                            thought_process + f"\n\n[第 {round_no} 轮纠错思考]:\n{new_thought}"
+                            if thought_process else new_thought
+                        )
+
+                # 2. 剥离 think 标签
+                sql_content = re.sub(r'(?:/\*\s*)?<think>.*?</think>(?:\s*\*/)?', '', raw_response, flags=re.DOTALL | re.IGNORECASE)
+
+                # 3. 提取 SQL 代码块
+                sql_match = re.search(r'```[a-zA-Z]*\n(.*?)```', sql_content, re.DOTALL)
+                if sql_match:
+                    raw_sql = sql_match.group(1).strip()
+                else:
+                    raw_sql = sql_content.replace('```', '').strip()
+
+            except Exception as e:
+                last_failure_reason = f"大模型 API 请求失败: {str(e)}"
+                continue
+
+        # CLARIFY / CHAT / ERROR 伪 SQL 拦截
+        if "CLARIFY:" in raw_sql or "CHAT:" in raw_sql or "ERROR:" in raw_sql:
+            if "ERROR:" in raw_sql:
+                match = re.search(r"ERROR:\s*(.*?)('|\"|$)", raw_sql)
+                error_msg = match.group(1).strip() if match else "无法生成查询"
+                return {
+                    "sql": raw_sql,
+                    "data": [],
+                    "chart_suggestion": "text_only",
+                    "thought_process": thought_process,
+                    "error": error_msg,
+                    "token_usage": {"user": 0, "ai": 0},
+                    "is_pseudo_sql": False,
+                    "pseudo_message": None,
+                }
+
+            is_chat = "CHAT:" in raw_sql
+            prefix = "CHAT:" if is_chat else "CLARIFY:"
+            match = re.search(fr"{prefix}\s*(.*?)('|\"|$)", raw_sql)
+            pseudo_msg = match.group(1).strip() if match else ""
+            return {
+                "sql": None,
+                "data": [],
+                "chart_suggestion": "text_only",
+                "thought_process": thought_process,
+                "error": f"⚠️ 触发 AI 拦截与反问: {pseudo_msg}",
+                "token_usage": {"user": 0, "ai": 0},
+                "is_pseudo_sql": True,
+                "pseudo_message": pseudo_msg,
+            }
+
+        clean_sql = strip_sql_fence(raw_sql)
+        sql_for_check = re.sub(r'--.*?\n|/\*.*?\*/', '', clean_sql, flags=re.DOTALL).strip()
+        if not re.match(r'^(SELECT|WITH)\b', sql_for_check, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
+            last_failure_reason = f"第 {round_no} 轮生成的 SQL 不可执行: {clean_sql[:200]}"
+            continue
+
+        # 语法审查
+        syntax_review = review_sql_syntax_with_llm(
+            client=llm_client,
+            model=llm_model,
+            sql=clean_sql,
+            dialect=dialect,
+        )
+        if not syntax_review.get("passed"):
+            last_failure_reason = f"第 {round_no} 轮语法审查未通过: {syntax_review.get('reason', '未知原因')}"
+            clean_sql = syntax_review.get("sql", clean_sql)
+            continue
+
+        clean_sql = syntax_review.get("sql", clean_sql)
+
+        # 安全检查
+        if not tenant_vn.is_sql_safe(clean_sql):
+            last_failure_reason = f"第 {round_no} 轮 SQL 触发安全规则（包含危险关键词）"
+            continue
+
+        # 规则表名校验
+        if forced_table_candidates:
+            sql_tables = extract_sql_table_names(clean_sql)
+            if sql_tables and forced_table_candidates.isdisjoint(sql_tables):
+                last_failure_reason = (
+                    f"第 {round_no} 轮违反业务规则：SQL 使用表 {sorted(sql_tables)}，"
+                    f"但命中规则要求优先使用 {sorted(forced_table_candidates)}"
+                )
+                continue
+
+        # AST 隔离注入
+        if enable_isolation_injection and isolation_customer_id:
+            fixed_sql = auto_inject_tenant_isolation(clean_sql, str(isolation_customer_id), dialect=dialect)
+            if fixed_sql and str(isolation_customer_id) in fixed_sql:
+                clean_sql = fixed_sql
+            else:
+                last_failure_reason = f"第 {round_no} 轮越权风险：隔离注入失败，已物理拦截。"
+                continue
+
+        # 执行
+        try:
+            safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit)
+            future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
+            df = future.result(timeout=timeout_sec)
+            break
+        except concurrent.futures.TimeoutError:
+            last_failure_reason = f"第 {round_no} 轮执行超时（{timeout_sec}s）"
+            continue
+        except Exception as exec_err:
+            last_failure_reason = f"第 {round_no} 轮执行失败: {str(exec_err)}"
+            continue
+
+    # 结果处理
+    if df is None:
+        return {
+            "sql": safe_sql or clean_sql,
+            "data": [],
+            "chart_suggestion": "text_only",
+            "thought_process": thought_process,
+            "error": last_failure_reason or f"所有 {max_rounds} 轮均失败",
+            "token_usage": {"user": 0, "ai": 0},
+            "is_pseudo_sql": False,
+            "pseudo_message": None,
+        }
+
+    df = df.replace({float('nan'): None})
+    json_data = df.to_dict(orient='records')
+
+    # 图表建议（启发式）
+    chart = "table"
+    if json_data:
+        for k, v in json_data[0].items():
+            if isinstance(v, (int, float)):
+                chart = "bar"
+                break
+
+    return {
+        "sql": safe_sql,
+        "data": json_data,
+        "chart_suggestion": chart,
+        "thought_process": thought_process,
+        "error": None,
+        "token_usage": {"user": 0, "ai": 0},
+        "is_pseudo_sql": False,
+        "pseudo_message": None,
+    }
+
+
 @router.post("/api/ask")
 def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     request_start_time = time.time()
@@ -624,7 +838,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             rewrite_prompt = f"""
             你是一个底层的搜索意图重写引擎。
             请根据用户的【历史对话上下文】，判断用户的【最新提问】是否省略了主语、指标名称或前提条件。
-            - 如果省略了（例如只回答了时间、地点，或说了“那如果是今年呢”）：请结合上下文，把【最新提问】重写为一个完整、独立、可以直接去数据库检索的句子。
+            - 如果省略了（例如只回答了时间、地点，或说了"那如果是今年呢"）：请结合上下文，把【最新提问】重写为一个完整、独立、可以直接去数据库检索的句子。
             - 如果没有省略（即最新提问是一个全新的独立话题）：请直接原样输出【最新提问】。
             
             【历史对话上下文】
@@ -738,11 +952,11 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             {domain_prompt}
 
             【智能意图路由与反脑补指令 - 极度重要】
-            1. SQL生成绝对优先：如果用户的提问包含“查询”、“统计”、“计算”、“分布情况”、“排名”、“对比”等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
-            2. 拒绝无数据的小作文：【仅当】用户明确使用诸如“根据上方数据写报告”、“总结一下刚才的结果”、“深度分析上面表格文字”等词汇时，你才允许输出伪 SQL 进行引导：
+            1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
+            2. 拒绝无数据的小作文：【仅当】用户明确使用诸如"根据上方数据写报告"、"总结一下刚才的结果"、"深度分析上面表格文字"等词汇时，你才允许输出伪 SQL 进行引导：
                SELECT 'CHAT: 📊 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【✨ AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
             3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，绝对不要反问！
-            4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的数值定义（例如：到底多少天没购买才算“流失”？）时，你【必须强制】输出伪 SQL 反问其业务定义。
+            4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的数值定义（例如：到底多少天没购买才算"流失"？）时，你【必须强制】输出伪 SQL 反问其业务定义。
                格式示例：SELECT 'CLARIFY: 📊 请问您对【该指标】的准确业务定义是什么？（例如：超过90天未购买、积分大于5000等）'
             5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
             6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
@@ -755,10 +969,10 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             【🚨目标受众要求】：你的思考过程将展示给【完全不懂 SQL 的业务和运营人员】看！因此，你必须用大白话解释你的取数逻辑，让他们能判断你是否算对了账。
             
             你的思考必须严格包含以下三个结构：
-            1. 业务意图翻译：用一句话的大白话解释你理解的查询目标，如果有业务专有名词（如“召回”、“高价值”、“沉默会员”等），请给出你理解的业务定义，如果你不明确定义，请参考【智能意图路由与反脑补指令 - 极度重要】第4条。
+            1. 业务意图翻译：用一句话的大白话解释你理解的查询目标，如果有业务专有名词（如"召回"、"高价值"、"沉默会员"等），请给出你理解的业务定义，如果你不明确定义，请参考【智能意图路由与反脑补指令 - 极度重要】第4条。
             2. 白话取数步骤（给业务看）：用普通人能听懂的语言，分步描述你打算怎么筛选、怎么计算。
-               - 正面示范：“第一步：先找出近一年所有的消费记录，并剔除掉虚假的返利数据；第二步：按人头合并，找出购买过2次以上的会员...”
-               - 反面示范（严禁）：绝对不要在这里出现“LEFT JOIN”、“GROUP BY”、“mka_xxx表”等技术词汇！
+               - 正面示范："第一步：先找出近一年所有的消费记录，并剔除掉虚假的返利数据；第二步：按人头合并，找出购买过2次以上的会员..."
+               - 反面示范（严禁）：绝对不要在这里出现"LEFT JOIN"、"GROUP BY"、"mka_xxx表"等技术词汇！
             3. 底层技术映射（附注）：在解释完业务逻辑后，简要附上对应的物理表名和核心过滤条件，供技术人员核对。
             
             输出格式必须严格如下：
@@ -777,8 +991,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             无论用户问什么，当你生成真实 SQL 时必须遵守：
             {dialect_rule}
             - 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
-            - 【聚合嵌套红线】：当你需要统计“满足某类聚合特征的对象总数”时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
-            - 【全局衍生指标换算铁律】：如果查询“占比”、“比例”、“某某率”，你【必须】自己在 SQL 中进行除法运算！
+            - 【聚合嵌套红线】：当你需要统计"满足某类聚合特征的对象总数"时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
+            - 【全局衍生指标换算铁律】：如果查询"占比"、"比例"、"某某率"，你【必须】自己在 SQL 中进行除法运算！
                a. 必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
                b. 【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），若你在 SQL 中乘 100 会导致图表数据放大一百倍的严重错误！
             """
@@ -808,11 +1022,11 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             # {domain_prompt}
 
             # 【智能意图路由与反脑补指令 - 极度重要】
-            # 1. SQL生成绝对优先：如果用户的提问包含“查询”、“统计”、“计算”、“分布情况”、“排名”、“对比”等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
-            # 2. 拒绝无数据的小作文：【仅当】用户明确使用诸如“根据上方数据写报告”、“总结一下刚才的结果”、“深度分析上面表格文字”等词汇时，你才允许输出伪 SQL 进行引导：
+            # 1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
+            # 2. 拒绝无数据的小作文：【仅当】用户明确使用诸如"根据上方数据写报告"、"总结一下刚才的结果"、"深度分析上面表格文字"等词汇时，你才允许输出伪 SQL 进行引导：
             #    SELECT 'CHAT: 📊 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【✨ AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
             # 3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，绝对不要反问！
-            # 4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的数值定义（例如：到底多少天没购买才算“流失”？）时，你【必须强制】输出伪 SQL 反问其业务定义。
+            # 4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的数值定义（例如：到底多少天没购买才算"流失"？）时，你【必须强制】输出伪 SQL 反问其业务定义。
             #    格式示例：SELECT 'CLARIFY: 📊 请问您对【该指标】的准确业务定义是什么？（例如：超过90天未购买、积分大于5000等）'
             # 5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
             # 6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
@@ -825,10 +1039,10 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             # 【🚨目标受众要求】：你的思考过程将展示给【完全不懂 SQL 的业务和运营人员】看！因此，你必须用大白话解释你的取数逻辑，让他们能判断你是否算对了账。
             
             # 你的思考必须严格包含以下三个结构：
-            # 1. 业务意图翻译：用一句话的大白话解释你理解的查询目标，如果有业务专有名词（如“召回”、“高价值”、“沉默会员”等），请给出你理解的业务定义，如果你不明确定义，请参考【智能意图路由与反脑补指令 - 极度重要】第4条。
+            # 1. 业务意图翻译：用一句话的大白话解释你理解的查询目标，如果有业务专有名词（如"召回"、"高价值"、"沉默会员"等），请给出你理解的业务定义，如果你不明确定义，请参考【智能意图路由与反脑补指令 - 极度重要】第4条。
             # 2. 白话取数步骤（给业务看）：用普通人能听懂的语言，分步描述你打算怎么筛选、怎么计算。
-            #    - 正面示范：“第一步：先找出近一年所有的消费记录，并剔除掉虚假的返利数据；第二步：按人头合并，找出购买过2次以上的会员...”
-            #    - 反面示范（严禁）：绝对不要在这里出现“LEFT JOIN”、“GROUP BY”、“mka_xxx表”等技术词汇！
+            #    - 正面示范："第一步：先找出近一年所有的消费记录，并剔除掉虚假的返利数据；第二步：按人头合并，找出购买过2次以上的会员..."
+            #    - 反面示范（严禁）：绝对不要在这里出现"LEFT JOIN"、"GROUP BY"、"mka_xxx表"等技术词汇！
             # 3. 底层技术映射（附注）：在解释完业务逻辑后，简要附上对应的物理表名和核心过滤条件，供技术人员核对。
             
             # 输出格式必须严格如下：
@@ -847,8 +1061,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             # 无论用户问什么，当你生成真实 SQL 时必须遵守：
             # 1. 如果当前使用的是 MySQL 数据库，请你【必须】假设其为低版本（MySQL 5.7）。【绝对禁止】使用 LAG、LEAD、OVER、PARTITION BY、RANK 等任何窗口函数！如果涉及同环比或排名，请务必使用传统的 LEFT JOIN 自身表或子查询来实现！
             # 2. 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
-            # 3. 【聚合嵌套红线（Aggregate Nesting Rule）】：当你需要统计**“满足某类聚合特征的对象总数”**（例如：“参与次数大于2的会员数”、“购买金额超千元的门店数”等）时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选出符合条件的对象集合，最外层主查询只负责对该集合进行 COUNT 总计。
-            # 4. 【全局衍生指标（占比/率）换算铁律】：如果用户的提问是查询“占比”、“比例”、“某某率”（如异常占比、退货率等），而参考业务规则中只提供了基础的次数/人数查询，你【必须】自己在 SQL 中进行除法运算！
+            # 3. 【聚合嵌套红线（Aggregate Nesting Rule）】：当你需要统计**"满足某类聚合特征的对象总数"**（例如："参与次数大于2的会员数"、"购买金额超千元的门店数"等）时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选出符合条件的对象集合，最外层主查询只负责对该集合进行 COUNT 总计。
+            # 4. 【全局衍生指标（占比/率）换算铁律】：如果用户的提问是查询"占比"、"比例"、"某某率"（如异常占比、退货率等），而参考业务规则中只提供了基础的次数/人数查询，你【必须】自己在 SQL 中进行除法运算！
             #    - 规则 A：必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
             #    - 规则 B：【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），百分号的换算将由前端图表自动完成，若你在 SQL 中乘 100 会导致数据放大一百倍的严重错误！
             # """
@@ -865,95 +1079,116 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 f"基于上述信息，请回答当前最新问题: {actual_search_query}"
             )
 
-            max_rounds = 3
-            df = None
-            safe_sql = None
-            clean_sql = None
-            last_failure_reason = ""
-            used_cache_strategy = "llm_task"
-            thought_process = ""
+            # 将完整 Prompt 存入，供前端展示（复杂/简单路径均可用）
+            sql_generation_prompt = final_query
+
+            # ====== 复杂问题多智能体管线 ======
+            if tenant_settings.get("enable_complex_planner", True):
+                try:
+                    from routers.complex_engine import ComplexQueryEngine
+                    engine = ComplexQueryEngine(
+                        tenant_vn=tenant_vn,
+                        llm_client=new_client,
+                        llm_model=target_llm["model"],
+                        tenant_settings=tenant_settings,
+                        dialect=active_db_type,
+                        isolation_customer_id=normalized_customer_id,
+                        tenant_id=tenant_id,
+                        username=username,
+                        active_db_name=active_db_name,
+                        selected_llm_id=selected_llm_id,
+                    )
+                    complex_result = engine.run(actual_search_query, context_str, related_ddl or "")
+
+                    if complex_result.get("mode") == "complex":
+                        sub_results = complex_result["sub_results"]
+                        print(f"[Complex] 管线完成，返回 {len(sub_results)} 个子结果")
+
+                        success_count = sum(1 for r in sub_results if not r.error)
+                        fail_count = sum(1 for r in sub_results if r.error)
+                        msg = f"✅ 系统已自动拆解为 {len(sub_results)} 个子查询并分别执行，返回了各维度数据。"
+                        if fail_count > 0:
+                            msg += f"\n\n> ⚠️ {fail_count} 个子查询执行失败，{success_count} 个成功。点击「AI深度分析」按钮可查看详细分析报告。"
+
+                        # 写入审计日志
+                        try:
+                            used_tables = []
+                            for r in sub_results:
+                                if r.sql:
+                                    used_tables.extend(extract_sql_table_names(r.sql))
+                            log_qa_record(
+                                tenant_id=tenant_id, username=username,
+                                query=request.query, answer=msg,
+                                sql="; ".join([r.sql or "" for r in sub_results if r.sql]),
+                                tables=list(set(used_tables)),
+                                elapsed_time=round(time.time() - request_start_time, 4),
+                                model=target_llm["model"],
+                            )
+                        except Exception as log_err:
+                            print(f"[Complex] 审计日志异常: {log_err}")
+
+                        total_ai_tokens = sum((r.token_usage or {}).get("ai", 0) for r in sub_results)
+                        return add_total_elapsed({
+                            "mode": "complex",
+                            "title": "综合分析结果",
+                            "message": msg,
+                            "sql": None,
+                            "data": None,
+                            "chart_suggestion": "text_only",
+                            "suggestions": [],
+                            "sub_results": sub_results,
+                            "thought_process": complex_result.get("thought_process", ""),
+                            "token_usage": {"user": user_bubble_tokens, "ai": total_ai_tokens},
+                        })
+                except Exception as e:
+                    print(f"[Complex] 管线异常，降级到常规模式: {e}")
+            # ====== 结束复杂问题管线 ======
+
+            # ====== 缓存与 RAG 准备 ======
+            cached_sql = None
 
             # 拦截前端传来的强制刷新指令
             if getattr(request, 'force_refresh', False):
                 print("🔄 [强制刷新] 接收到重试指令，无视内存精确缓存，触发深度思考！")
                 cached_sql = None
-                used_cache_strategy = "force_refresh"
-                
-                # 在重新生成前，先把 ChromaDB 里这个问题的旧向量删掉，防止数据重复/冲突
+
                 try:
                     training_data = tenant_vn.get_training_data()
                     if training_data is not None and not training_data.empty:
                         sql_docs = training_data[training_data['training_data_type'] == 'sql']
                         for index, row in sql_docs.iterrows():
-                            # 如果向量库里已经存在这个问题的 SQL 就删除
                             if actual_search_query in row['question']:
                                 tenant_vn.remove_training_data(id=row['id'])
-                    print(f"🧹 [强制刷新清创] 已清空该问题 '{actual_search_query}' 对应的历史向量。")
+                        print(f"🧹 [强制刷新清创] 已清空该问题 '{actual_search_query}' 对应的历史向量。")
                 except Exception as e:
                     pass
             else:
-                # 一级命中：完全相同问题，直接复用缓存 SQL（跳过大模型）
                 cached_sql = get_cached_exact_sql(question_cache_key)
                 if cached_sql:
-                    clean_sql = strip_sql_fence(cached_sql)
-                    used_cache_strategy = "exact_cache_hit"
                     print("[缓存命中] 完全相同问题命中 SQL 缓存，跳过大模型生成")
 
-            # 二级命中：RAG 相似问题召回，提供 Few-Shot 参考或直接复用
+            # 二级命中：RAG 相似问题召回，提供 Few-Shot 参考
             similar_sql_hint = ""
-            if not clean_sql:
+            if not cached_sql:
                 is_force_refresh = getattr(request, 'force_refresh', False)
-                
-                # 1. 强制刷新时跳过缓存，直接查库；非强制刷新时优先读缓存
                 similar_items = None if is_force_refresh else get_cached_rag_similar(question_cache_key)
-                
+
                 if similar_items is None:
                     try:
-                        # 查底层 ChromaDB
                         similar_items = tenant_vn.get_similar_question_sql(actual_search_query) or []
                     except Exception:
                         similar_items = []
-                    # 将最新结果写回缓存
                     set_cached_rag_similar(question_cache_key, similar_items)
 
-                normalized_current_q = normalize_question_text(request.query)
-                exact_rag_item = next(
-                    (
-                        item for item in similar_items
-                        if normalize_question_text(item.get("question", "")) == normalized_current_q and item.get("sql")
-                    ),
-                    None
-                )
-
-                # 2. 核心逻辑分支：
-                # if exact_rag_item and not is_force_refresh:
-                #     # 分支 A：完全相同的问题，且【不是】强制刷新 -> 直接剥夺大模型的生成权，光速返回
-                #     clean_sql = strip_sql_fence(exact_rag_item.get("sql", ""))
-                #     used_cache_strategy = "rag_exact_question_hit"
-                #     print("[RAG命中] 向量库命中完全相同问题，直接复用历史 SQL，跳过大模型")
-                # elif similar_items:
-                #     # 分支 B：相似问题，或者用户点击了【强制刷新】 -> 提取排名第一的 SQL 作为提示词喂给大模型
-                #     top_item = exact_rag_item if exact_rag_item else similar_items[0]
-                #     q_demo = (top_item.get("question") or "").strip()
-                #     sql_demo = strip_sql_fence(top_item.get("sql") or "")
-                    
-                #     if q_demo and sql_demo:
-                #         similar_sql_hint = (
-                #             "\n\n【RAG相似问题参考（优先借鉴其 SQL 结构）】\n"
-                #             f"相似问题: {q_demo}\n"
-                #             f"参考SQL:\n{sql_demo}\n"
-                #             "请在保持当前用户问题语义准确的前提下，优先复用这条 SQL 的结构。"
-                #         )
-                #         if is_force_refresh:
-                #             print("[强制刷新] 已绕过直接复用拦截，将命中规则转为 Prompt 参考。")
-
-                # 2. 核心逻辑：RAG 经验库只作为模板提示，不直接执行
                 if similar_items:
-                    # 取相关度最高的 SQL 作为模板喂给大模型
-                    top_item = exact_rag_item if exact_rag_item else similar_items[0]
+                    top_item = next(
+                        (item for item in similar_items
+                         if normalize_question_text(item.get("question", "")) == normalize_question_text(request.query) and item.get("sql")),
+                        similar_items[0]
+                    )
                     q_demo = (top_item.get("question") or "").strip()
                     sql_demo = strip_sql_fence(top_item.get("sql") or "")
-                    
+
                     if q_demo and sql_demo:
                         similar_sql_hint = (
                             "\n\n【RAG 标准经验库参考（非常重要）】\n"
@@ -964,240 +1199,71 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                             "2. 标准 SQL 模板中可能包含 '?' 作为参数占位符，请你【务必】根据当前用户的实际提问，将所有的 '?' 替换为真实的数值或过滤条件，输出一条可直接在数据库中跑通的成品 SQL！"
                         )
 
-            # if clean_sql:
-            #     # 缓存直接命中时，不再走大模型语法检测和生成链路
-            #     max_rounds = 1
+            # ====== 调用共享 SQL 生成管线 ======
+            pipeline_result = run_sql_generation_pipeline(
+                question=actual_search_query,
+                full_prompt=final_query + similar_sql_hint,
+                tenant_vn=tenant_vn,
+                llm_client=new_client,
+                llm_model=target_llm["model"],
+                dialect=active_db_type,
+                isolation_customer_id=normalized_customer_id,
+                temperature=float(tenant_settings.get("temperature", 0.1)),
+                max_rounds=3,
+                max_limit=tenant_settings.get("max_limit", 500),
+                timeout_sec=float(tenant_settings.get("timeout", 30)),
+                enable_isolation_injection=True,
+                pre_generated_sql=cached_sql,
+                forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
+            )
 
-            for round_no in range(1, max_rounds + 1):
-                round_hint = ""
-                if last_failure_reason:
-                    round_hint = (
-                        "\n\n【上一轮失败原因（请据此修复 SQL）】\n"
-                        f"{last_failure_reason}\n"
-                        "请输出一条可直接执行的 SQL（仅 SQL，不要解释）。"
-                    )
+            sql_generation_prompt = final_query + similar_sql_hint
 
-                # if clean_sql:
-                #     raw_sql = clean_sql
-                # else:
-                #     task_query = final_query + similar_sql_hint + round_hint
-                #     sql_generation_prompt = task_query
-                #     similar_sqls = tenant_vn.get_similar_question_sql(question=actual_search_query)
-                #     print(f"🔍 [DEBUG] 向量库当前召回的相似 SQL 对数量: {len(similar_sqls)}")
-                #     for i, item in enumerate(similar_sqls):
-                #         print(f"   -> 候选 {i+1}: {item['question']}")
-                #     raw_sql = tenant_vn.generate_sql(question=task_query, allow_llm_to_see_data=True)
-                #     # print(f"🤖 [LLM Request] 正在调用 {target_llm['model']} 生成 SQL 与深度思考...")
-                #     # resp = new_client.chat.completions.create(
-                #     #     model=target_llm["model"],
-                #     #     messages=[{"role": "user", "content": task_query}],
-                #     #     temperature=0.1
-                #     # )
-                #     # raw_sql = resp.choices[0].message.content
+            # 处理 CLARIFY / CHAT 伪 SQL
+            if pipeline_result["is_pseudo_sql"]:
+                return add_total_elapsed({
+                    "message": pipeline_result["pseudo_message"],
+                    "sql": None,
+                    "data": [],
+                    "error": pipeline_result["error"],
+                    "chart_suggestion": None,
+                    "suggestions": [],
+                    "thought_process": pipeline_result["thought_process"],
+                    "token_usage": {"user": user_bubble_tokens, "ai": 0},
+                })
 
-                # if not sql_generation_prompt and clean_sql:
-                #     sql_generation_prompt = "[缓存命中] 本次直接复用缓存 SQL，未调用大模型生成 SQL。"
-                
-                # thought_match = re.search(r'<think>(.*?)</think>', raw_sql, re.DOTALL | re.IGNORECASE)
-                # print(f'thought_match 检查：{thought_match}, raw_sql: {raw_sql}')
-                # if thought_match:
-                #     new_thought = thought_match.group(1).strip()
-                #     if new_thought:
-                #         # 如果是多轮重试，可以将多次思考拼接，保留完整推导链路
-                #         thought_process = thought_process + f"\n\n[第 {round_no} 轮纠错思考]:\n{new_thought}" if thought_process else new_thought
-
-                #     # 提取完思考后，将 raw_sql 中的 think 标签删掉，以免干扰后续的 SQL 语法解析
-                #     raw_sql = re.sub(r'(?:/\*\s*)?<think>.*?</think>(?:\s*\*/)?', '', raw_sql, flags=re.DOTALL | re.IGNORECASE).strip()
-                # elif clean_sql and used_cache_strategy.startswith("exact_cache_hit") and not thought_process:
-                #     thought_process = "系统已完美理解您的意图，并直接从极速缓存中提取了经过验证的标准逻辑，无需重新推理。"
-
-                # if clean_sql:
-                #     raw_sql = clean_sql
-                # else:
-                #     task_query = final_query + similar_sql_hint + round_hint
-                #     sql_generation_prompt = task_query
-                if clean_sql:
-                    raw_sql = clean_sql
-                    # 【核心降级逻辑】：立刻“消费”掉缓存。如果后续语法审查或执行失败触发了 continue，
-                    # 那么进入第二轮时 clean_sql 就会是 None，从而强迫大模型接管并重写 SQL！
-                    clean_sql = None
-                    used_cache_strategy = "llm_task_after_cache_fail"
-                else:
-                    task_query = final_query + similar_sql_hint + round_hint
-                    sql_generation_prompt = task_query
-                    similar_sqls = tenant_vn.get_similar_question_sql(question=actual_search_query)
-                    print(f"🔍 [DEBUG] 向量库当前召回的相似 SQL 对数量: {len(similar_sqls)}")
-                    for i, item in enumerate(similar_sqls):
-                        print(f"   -> 候选 {i+1}: {item['question']}")
-                    
-                    # =========================================================
-                    # 跳过 Vanna 框架，直接拿到最原始的 100% 文本，从而获得深度思考内容
-                    # =========================================================
-                    print(f"🤖 [LLM Request] 正在调用 {target_llm['model']} 生成 SQL 与深度思考...")
-                    try:
-                        resp = new_client.chat.completions.create(
-                            model=target_llm["model"],
-                            messages=[{"role": "user", "content": task_query}],
-                            temperature=float(tenant_settings.get("temperature", 0.1)) # 完美继承前端设置的动态温度
-                        )
-                        raw_response = resp.choices[0].message.content
-                        print(f'-------- Raw response --------')
-                        print(raw_response)
-                        print('------------------------------')
-                        
-                        # 1. 提取原始思考过程
-                        thought_match = re.search(r'<think>(.*?)</think>', raw_response, re.DOTALL | re.IGNORECASE)
-                        if thought_match:
-                            new_thought = thought_match.group(1).strip()
-                            if new_thought:
-                                thought_process = thought_process + f"\n\n[第 {round_no} 轮纠错思考]:\n{new_thought}" if thought_process else new_thought
-                        
-                        # 2. 物理剥离思考过程，避免干扰 SQL 解析（兼容老版本 /* */ 残留）
-                        sql_content = re.sub(r'(?:/\*\s*)?<think>.*?</think>(?:\s*\*/)?', '', raw_response, flags=re.DOTALL | re.IGNORECASE)
-                        
-                        # 3. 模拟 Vanna 底层的代码块剥离逻辑，防止产生 ```mysql 的乱码
-                        # 兼容 ```sql, ```mysql, ```postgresql 等各种方言标签
-                        sql_match = re.search(r'```[a-zA-Z]*\n(.*?)```', sql_content, re.DOTALL)
-                        if sql_match:
-                            raw_sql = sql_match.group(1).strip()
-                        else:
-                            # 兜底：如果大模型忘了写 ``` 包裹，直接取剩下的文本
-                            raw_sql = sql_content.replace('```', '').strip()
-
-                        print(f'-------- Extracted SQL --------')
-                        print(raw_sql)
-                        print('-------------------------------')
-                            
-                    except Exception as e:
-                        last_failure_reason = f"大模型 API 请求失败: {str(e)}"
-                        continue
-                    # =========================================================
-
-                if not sql_generation_prompt and clean_sql:
-                    sql_generation_prompt = "[缓存命中] 本次直接复用缓存 SQL，未调用大模型生成 SQL。"
-                
-                # 缓存命中的思考文案兜底
-                if clean_sql and used_cache_strategy.startswith("exact_cache_hit") and not thought_process:
-                    thought_process = "系统已完美理解您的意图，并直接从极速缓存中提取了经过验证的标准逻辑，无需重新推理。"
-
-
-                if "CLARIFY:" in raw_sql or "CHAT:" in raw_sql:
-                    is_chat = "CHAT:" in raw_sql
-                    prefix = "CHAT:" if is_chat else "CLARIFY:"
-                    match = re.search(fr"{prefix}\s*(.*?)('|\"|$)", raw_sql)
-                    msg = match.group(1).strip() if match else ""
-                    ai_bubble_tokens = resp.usage.completion_tokens if 'resp' in locals() and hasattr(resp, 'usage') else get_token_count(msg, target_llm["model"])
-                    return add_total_elapsed({
-                        "message": msg, 
-                        "sql": None, 
-                        "data": [], 
-                        "error": f"⚠️ 触发 AI 拦截与反问: {msg}",
-                        "chart_suggestion": None, 
-                        "suggestions": [],
-                        "thought_process": thought_process,
-                        "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
-                    })
-
-                clean_sql = strip_sql_fence(raw_sql)
-                sql_for_check = re.sub(r'--.*?\n|/\*.*?\*/', '', clean_sql, flags=re.DOTALL).strip()
-                if not re.match(r'^(SELECT|WITH)\b', sql_for_check, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
-                    last_failure_reason = f"第 {round_no} 轮生成的 SQL 不可执行: {clean_sql[:200]}"
-                    continue
-
-                if not clean_sql or used_cache_strategy == "llm_task":
-                    syntax_review = review_sql_syntax_with_llm(
-                        client=new_client,
-                        model=target_llm["model"],
-                        sql=clean_sql,
-                        dialect=getattr(tenant_vn, "dialect", "mysql")
-                    )
-                    if not syntax_review.get("passed"):
-                        last_failure_reason = f"第 {round_no} 轮语法审查未通过: {syntax_review.get('reason', '未知原因')}"
-                        clean_sql = syntax_review.get("sql", clean_sql)
-                        continue
-
-                    clean_sql = syntax_review.get("sql", clean_sql)
-
-                if not tenant_vn.is_sql_safe(clean_sql):
-                    last_failure_reason = f"第 {round_no} 轮 SQL 触发安全规则（包含危险关键词）"
-                    continue
-
-                if ENABLE_RULE_STRICT_TABLE_CHECK and forced_table_candidates:
-                    sql_tables = extract_sql_table_names(clean_sql)
-                    if sql_tables and forced_table_candidates.isdisjoint(sql_tables):
-                        last_failure_reason = (
-                            f"第 {round_no} 轮违反业务规则：SQL 使用表 {sorted(sql_tables)}，"
-                            f"但命中规则要求优先使用 {sorted(forced_table_candidates)}"
-                        )
-                        print(f"[规则约束] {last_failure_reason}")
-                        continue
-
-                # =====================================================================
-                # 智能兜底与绝对物理拦截网关 (AST Smart Fallback + Hard Intercept)
-                # =====================================================================
-                if normalized_customer_id:
-                    print(f"[AST 安全网关] 第 {round_no} 轮正在为生成的 SQL 强制注入租户隔离条件...")
-                    # 彻底抛弃正则，只要大模型生成了 SQL，强制让 sqlglot 重写它的 WHERE 树
-                    current_dialect = getattr(tenant_vn, "dialect", "mysql")
-                    fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id), dialect=current_dialect)
-
-                    if fixed_sql and str(normalized_customer_id) in fixed_sql:
-                        clean_sql = fixed_sql
-                    else:
-                        last_failure_reason = f"第 {round_no} 轮越权风险：底层 AST 解析与隔离条件注入失败，已执行物理拦截。"
-                        continue
-
-                try:
-                    safe_sql = enforce_sql_limit(clean_sql, max_limit=tenant_settings.get("max_limit", 500))
-                    timeout_sec = float(tenant_settings.get("timeout", 30))
-
-                    print(f"[任务执行器] 第 {round_no}/{max_rounds} 轮执行 SQL")
-                    print(f"[安全引擎] 当前物理熔断阈值: {timeout_sec} 秒")
-                    print(f"[执行 SQL] {safe_sql}")
-
-                    start_time = time.time()
-                    future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
-
-                    try:
-                        df = future.result(timeout=timeout_sec)
-                        elapsed_time = time.time() - start_time
-                        print(f"[性能探针] 第 {round_no} 轮执行成功，耗时: {elapsed_time:.4f} 秒")
-                        set_cached_exact_sql(question_cache_key, safe_sql, source=used_cache_strategy)
-                        break
-                    except concurrent.futures.TimeoutError:
-                        future.cancel()
-                        elapsed_time = time.time() - start_time
-                        last_failure_reason = (
-                            f"第 {round_no} 轮超时，{elapsed_time:.2f}s 超过阈值 {timeout_sec}s；"
-                            "请收敛查询范围或减少扫描数据量"
-                        )
-                        print(f"[安全引擎] 第 {round_no} 轮触发物理熔断")
-                        continue
-                except Exception as exec_err:
-                    last_failure_reason = f"第 {round_no} 轮执行失败: {str(exec_err)}"
-                    continue
-
-            if df is None:
-                fail_msg = f"系统已按任务链自动重试 {max_rounds} 轮（生成->语法审查->执行），仍未成功。最后原因：{last_failure_reason}"
+            # 处理执行错误
+            if pipeline_result["error"]:
+                fail_msg = pipeline_result["error"]
                 ai_bubble_tokens = get_token_count(fail_msg, target_llm["model"])
                 return add_total_elapsed({
                     "title": "SQL任务执行失败",
-                    "message": f"系统已按任务链自动重试 {max_rounds} 轮（生成->语法审查->执行），仍未成功。最后原因：{last_failure_reason}",
-                    "sql": safe_sql or clean_sql,
+                    "message": f"系统已按任务链自动重试 3 轮（生成->语法审查->执行），仍未成功。最后原因：{fail_msg}",
+                    "sql": pipeline_result["sql"],
                     "data": [],
-                    "error": last_failure_reason,
+                    "error": fail_msg,
                     "chart_suggestion": "text_only",
                     "suggestions": [],
-                    "thought_process": thought_process,
-                    "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
+                    "thought_process": pipeline_result["thought_process"],
+                    "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens},
                 })
+
+            json_data = pipeline_result["data"]
+            safe_sql = pipeline_result["sql"]
+            thought_process = pipeline_result["thought_process"]
+            chart_suggestion = pipeline_result["chart_suggestion"]
+
+            # 缓存命中的思考文案兜底
+            if cached_sql and not thought_process:
+                thought_process = "系统已完美理解您的意图，并直接从极速缓存中提取了经过验证的标准逻辑，无需重新推理。"
+
+            # 缓存成功执行的 SQL
+            set_cached_exact_sql(question_cache_key, safe_sql, source="pipeline")
         
         finally:
             tenant_vn.get_related_documentation = original_get_docs
-            
-        df = df.replace({float('nan'): None})
-        json_data = df.to_dict(orient='records')
 
+        # 数据已由共享管线处理为 JSON 格式（含 NaN 清洗），直接使用
         message = f"为您找到 {len(json_data)} 条数据分析结果："
         suggestions = []
         title = "数据洞察"
@@ -1238,9 +1304,9 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             
             【chart字段极度严苛的红线规则】：
             1. 仅限可选值：table, bar, line, pie
-            2. 【一票否决】：如果【系统物理判定】为“否”，【强制】输出 table，绝对禁止画图！
-            3. 【一票否决】：如果用户明确是在查“明细”、“名单”或数据只有 1 条，【强制】输出 table！
-            4. 【强烈建议画图】：如果【系统物理判定】为“是”，且含有分类维度，请务必选择 bar, line 或 pie！
+            2. 【一票否决】：如果【系统物理判定】为"否"，【强制】输出 table，绝对禁止画图！
+            3. 【一票否决】：如果用户明确是在查"明细"、"名单"或数据只有 1 条，【强制】输出 table！
+            4. 【强烈建议画图】：如果【系统物理判定】为"是"，且含有分类维度，请务必选择 bar, line 或 pie！
             """
             
             response = new_client.chat.completions.create(
@@ -1268,7 +1334,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
         # 新增：在返回给前端之前，提取涉及的表名，并异步写入增量日志
         try:
             # 提取本轮生成的 SQL 中到底用到了哪些底表（复用你已经写好的函数）
-            used_tables = list(extract_sql_table_names(safe_sql or clean_sql)) if (safe_sql or clean_sql) else []
+            used_tables = list(extract_sql_table_names(safe_sql)) if safe_sql else []
             final_elapsed = round(time.time() - request_start_time, 4)
             # 写入日志文件
             log_qa_record(
@@ -1276,7 +1342,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                 username=username, 
                 query=request.query, 
                 answer=message, 
-                sql=safe_sql or clean_sql, 
+                sql=safe_sql, 
                 tables=used_tables, 
                 elapsed_time=final_elapsed,
                 model=actual_model
@@ -1379,7 +1445,41 @@ def analyze_data(req: AnalyzeRequest, current_user: dict = Depends(get_current_u
         target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
         
     try:
-        prompt = f"""你是一个资深的数据商业分析师。\n提问："{req.query}"\n数据：{json.dumps(req.data, ensure_ascii=False)}\n请写一段专业、深度的业务洞察报告。"""
+        if req.sub_results:
+            sub_tasks_text = ""
+            for sr in req.sub_results:
+                if isinstance(sr, dict):
+                    sub_tasks_text += f"子任务 {sr.get('id', '?')}: {sr.get('title', '')}\n"
+                    sub_tasks_text += f"  查询: {sr.get('query', '')}\n"
+                    sub_tasks_text += f"  SQL: {sr.get('sql', '')}\n"
+                    data = sr.get('data', [])
+                else:
+                    sub_tasks_text += f"子任务 {sr.id}: {sr.title}\n"
+                    sub_tasks_text += f"  查询: {sr.query}\n"
+                    sub_tasks_text += f"  SQL: {sr.sql}\n"
+                    data = sr.data or []
+                sub_tasks_text += f"  数据: {len(data)} 条结果\n"
+                if data:
+                    sub_tasks_text += f"  样例: {json.dumps(data[:2], ensure_ascii=False, default=str)}\n"
+                sub_tasks_text += "\n"
+
+            prompt = f"""你是一位资深的业务数据分析专家，请对以下【多维度查询结果】进行深度业务分析。
+
+用户原始提问：
+{req.query}
+
+各子查询明细：
+{sub_tasks_text}
+
+请输出一份专业的数据分析报告，包含：
+1. **核心结论**：综合所有维度的数据，用一句话概括最重要的发现
+2. **详细分析**：逐项解读每个维度的数据含义、变化趋势和业务含义，用自然的业务语言
+3. **业务建议**：基于数据给出可操作的业务建议
+
+要求：使用 Markdown 格式，不要提SQL或技术细节，专注于业务洞察。"""
+        else:
+            prompt = f"""你是一个资深的数据商业分析师。\n提问："{req.query}"\n数据：{json.dumps(req.data, ensure_ascii=False)}\n请写一段专业、深度的业务洞察报告。"""
+
         local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         analyze_temp = tenant_settings.get("temperature_analyze", 0.2)
         user_bubble_tokens = get_token_count(req.query, target_llm["model"])
@@ -1560,8 +1660,8 @@ def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get
         请推测 12 个高质量的业务分析问题，输出严格的 JSON 数组。
         
         【出题红线与原则（极度重要）】：
-        1. 防超时熔断：每一个问题【必须】自带明确且合理的时间范围限制（如“近30天”、“今年”、“上个月”、“最近一周”等），绝对禁止询问全量历史数据！
-        2. 图表完美渲染：为了能画出漂亮的柱状图或饼图，每个问题【只能询问 1 个核心数值指标】（例如：只能问“参与人数”，或只能问“积分总额”，绝对不能在同一个问题里同时问两者），并且搭配 1 到 2 个分类维度（如：按省份、按渠道、按日期分类）。
+        1. 防超时熔断：每一个问题【必须】自带明确且合理的时间范围限制（如"近30天"、"今年"、"上个月"、"最近一周"等），绝对禁止询问全量历史数据！
+        2. 图表完美渲染：为了能画出漂亮的柱状图或饼图，每个问题【只能询问 1 个核心数值指标】（例如：只能问"参与人数"，或只能问"积分总额"，绝对不能在同一个问题里同时问两者），并且搭配 1 到 2 个分类维度（如：按省份、按渠道、按日期分类）。
         3. 规避语法错误：问题中尽量避免需要复杂同环比的提问（因为低版本数据库不支持窗口函数）。
         4. JSON 格式：包含 icon (1个Emoji), title (10字内短标题), desc (能被直接转化为极简 SQL 的提问文字)。
         """
@@ -1641,8 +1741,8 @@ def refresh_suggestions(req: RefreshSuggestionsRequest, current_user: dict = Dep
         请推测 12 个高质量的业务分析问题，输出严格的 JSON 数组。
         
         【出题红线与原则（极度重要）】：
-        1. 防超时熔断：每一个问题【必须】自带明确且合理的时间范围限制（如“近30天”、“今年”、“上个月”、“最近一周”等），绝对禁止询问全量历史数据！
-        2. 图表完美渲染：为了能画出漂亮的柱状图或饼图，每个问题【只能询问 1 个核心数值指标】（例如：只能问“参与人数”，或只能问“积分总额”，绝对不能在同一个问题里同时问两者），并且搭配 1 到 2 个分类维度（如：按省份、按渠道、按日期分类）。
+        1. 防超时熔断：每一个问题【必须】自带明确且合理的时间范围限制（如"近30天"、"今年"、"上个月"、"最近一周"等），绝对禁止询问全量历史数据！
+        2. 图表完美渲染：为了能画出漂亮的柱状图或饼图，每个问题【只能询问 1 个核心数值指标】（例如：只能问"参与人数"，或只能问"积分总额"，绝对不能在同一个问题里同时问两者），并且搭配 1 到 2 个分类维度（如：按省份、按渠道、按日期分类）。
         3. 规避语法错误：问题中尽量避免需要复杂同环比的提问（因为低版本数据库不支持窗口函数）。
         4. JSON 格式：包含 icon (1个Emoji), title (10字内短标题), desc (能被直接转化为极简 SQL 的提问文字)。
         """
@@ -1727,10 +1827,10 @@ def extract_business_rule(req: ExtractRuleRequest, current_user: dict = Depends(
         {chat_text}
         
         【提取任务与原则，请严格遵守】：
-        1. 跨轮次指代解析：如果对话中 AI 提问了“什么是 X”，用户在下一轮回答“是指 Y”或纯粹的解释，你必须结合上下文，完整提取出“X 的定义是 Y”。绝不能忽略跨气泡的解释！
-        2. 独立分离：如果对话中出现了多个不相关的概念（例如分别解释了“高销月”和“低销月”），【必须】将它们拆分为独立的规则实体，绝不能合并成一句话！
+        1. 跨轮次指代解析：如果对话中 AI 提问了"什么是 X"，用户在下一轮回答"是指 Y"或纯粹的解释，你必须结合上下文，完整提取出"X 的定义是 Y"。绝不能忽略跨气泡的解释！
+        2. 独立分离：如果对话中出现了多个不相关的概念（例如分别解释了"高销月"和"低销月"），【必须】将它们拆分为独立的规则实体，绝不能合并成一句话！
         3. 忽略闲聊：只提取明确的业务规则、指标口径或术语定义。
-        4. 实体强绑定 (Entity Binding)：如果用户定义的术语是一个通用形容词（如“高销量”、“优质”、“活跃”、“大客户”），你【必须】结合上下文，找出这个形容词修饰的【具体业务对象（实体）】。例如：绝不能只提取“高销量的定义是大于200”，必须提取为“【流派】的高销量定义是大于200”。规则的 `rule_name` 必须包含该实体名（如“流派高销量定义”）。
+        4. 实体强绑定 (Entity Binding)：如果用户定义的术语是一个通用形容词（如"高销量"、"优质"、"活跃"、"大客户"），你【必须】结合上下文，找出这个形容词修饰的【具体业务对象（实体）】。例如：绝不能只提取"高销量的定义是大于200"，必须提取为"【流派】的高销量定义是大于200"。规则的 `rule_name` 必须包含该实体名（如"流派高销量定义"）。
 
         【输出格式】：
         你必须且只能输出一个合法的 JSON 数组，每个对象代表一条独立的规则，包含 `rule_name` 和 `rule_content` 两个字段。

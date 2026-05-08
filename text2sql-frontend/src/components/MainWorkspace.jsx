@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Input, Button, Spin, Modal, Checkbox, 
-  Divider, message, Tag, Space, Tooltip, Progress } from 'antd';
+import { Input, Button, Spin, Modal, Checkbox,
+  Divider, message, Tag, Space, Tooltip, Progress, Tabs } from 'antd';
 import { 
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
@@ -13,16 +13,24 @@ import API_BASE from '../config';
 
 const DeepThink = ({ thoughtText }) => {
   const [expanded, setExpanded] = useState(false);
+  const prevContent = useRef(thoughtText);
 
-  if (!thoughtText) return null;
+  useEffect(() => {
+    if (thoughtText && !prevContent.current) {
+      setExpanded(true);
+    }
+    prevContent.current = thoughtText;
+  }, [thoughtText]);
+
+  const hasContent = !!thoughtText;
 
   return (
     <div style={{ marginBottom: '12px' }}>
-      <div 
+      <div
         onClick={() => setExpanded(!expanded)}
-        style={{ 
-          display: 'inline-flex', alignItems: 'center', gap: '6px', 
-          cursor: 'pointer', userSelect: 'none', color: '#888', 
+        style={{
+          display: 'inline-flex', alignItems: 'center', gap: '6px',
+          cursor: 'pointer', userSelect: 'none', color: '#888',
           fontSize: '13px', padding: '4px 8px', borderRadius: '6px',
           background: '#f9f9f9', transition: 'background 0.3s'
         }}
@@ -31,24 +39,29 @@ const DeepThink = ({ thoughtText }) => {
       >
         <RightOutlined style={{ fontSize: '10px', transition: 'transform 0.3s', transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }} />
         <span style={{ fontWeight: 500 }}>深度思考</span>
-        {expanded && <CheckCircleOutlined style={{ color: '#52c41a', marginLeft: '4px' }} />}
+        {!hasContent && <span style={{ fontSize: '12px', color: '#bbb', marginLeft: '6px', fontWeight: 400 }}>点击「AI 深度分析」生成报告</span>}
+        {expanded && hasContent && <CheckCircleOutlined style={{ color: '#52c41a', marginLeft: '4px' }} />}
       </div>
 
-      <div 
-        style={{ 
-          maxHeight: expanded ? '800px' : '0', 
+      <div
+        style={{
+          maxHeight: expanded ? '800px' : '0',
           overflowY: 'auto', overflowX: 'hidden',
           transition: 'max-height 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
           opacity: expanded ? 1 : 0
         }}
       >
-        <div style={{ 
-          borderLeft: '2px solid #e5e7eb', paddingLeft: '12px', 
+        <div style={{
+          borderLeft: '2px solid #e5e7eb', paddingLeft: '12px',
           marginLeft: '4px', marginTop: '8px', marginBottom: '8px',
           color: '#666', fontSize: '13px', lineHeight: '1.6',
           whiteSpace: 'pre-wrap', fontFamily: 'system-ui'
         }}>
-          {thoughtText}
+          {hasContent ? thoughtText : (
+            <span style={{ color: '#bbb', fontStyle: 'italic' }}>
+              AI 深度分析尚未生成，请点击回答下方的「AI 深度分析」按钮生成三部分分析报告（业务意图 → 取数步骤 → 技术映射）。
+            </span>
+          )}
         </div>
       </div>
     </div>
@@ -306,7 +319,9 @@ export default function MainWorkspace({
         matched_rules,
         sql_generation_prompt,
         thought_process,
-        token_usage
+        token_usage,
+        sub_results,
+        mode
       } = response.data;
       
       // 自动校准 Token 估算系数
@@ -336,21 +351,23 @@ export default function MainWorkspace({
         index === newMessages.length - 1 ? { ...m, tokens: token_usage?.user } : m
       );
 
-      setMessages([...finalMessages, { 
-        id: Date.now() + 1, 
-        role: 'system', 
-        title: title, 
-        message: replyMsg, 
-        sql: sql, 
-        data: data, 
-        chart_suggestion: chart_suggestion, 
+      setMessages([...finalMessages, {
+        id: Date.now() + 1,
+        role: 'system',
+        title: title,
+        message: replyMsg,
+        sql: sql,
+        data: data,
+        chart_suggestion: chart_suggestion,
         suggestions: suggestions,
         actual_model: actual_model,
         total_elapsed_time: total_elapsed_time,
         matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
         sql_generation_prompt: sql_generation_prompt || '',
         thought_process: thought_process,
-        tokens: token_usage?.ai
+        tokens: token_usage?.ai,
+        sub_results: sub_results || [],
+        mode: mode || 'simple'
       }]);
     } catch (error) {
       if (axios.isCancel(error)) {
@@ -456,6 +473,41 @@ export default function MainWorkspace({
     const systemMsg = messages[msgIndex];
     const userMsg = messages[msgIndex - 1];
 
+    // 复杂多维度模式：将子结果数据合并传给分析接口
+    if (systemMsg.mode === 'complex' && systemMsg.sub_results?.length > 0) {
+      const analysisQuery = "请结合业务背景，对上方的多维度数据结果进行深度总结与分析。";
+      const userMsgId = Date.now();
+      const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
+      setMessages(newMessages);
+      setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
+      try {
+        const response = await axios.post(`${API_BASE}/api/analyze`, {
+          query: userMsg.content,
+          data: [],
+          llm_id: myLlmId,
+          sub_results: systemMsg.sub_results
+        });
+        const finalMessages = newMessages.map(m =>
+          m.id === userMsgId ? { ...m, tokens: response.data.token_usage?.user } : m
+        );
+        setMessages([...finalMessages, {
+          id: Date.now() + 1,
+          role: 'system',
+          message: response.data.insight || response.data.message,
+          tokens: response.data.token_usage?.ai
+        }]);
+      } catch (error) {
+        setMessages([...newMessages, {
+          id: Date.now() + 1,
+          role: 'system',
+          message: `AI 数据洞察生成失败: ${error.message}`
+        }]);
+      } finally {
+        setLoadingMap(prev => ({ ...prev, [activeSessionId]: false }));
+      }
+      return;
+    }
+
     if (!systemMsg.data || systemMsg.data.length === 0) {
       return message.warning("当前没有可供分析的数据！");
     }
@@ -548,8 +600,22 @@ export default function MainWorkspace({
   };
 
   const handleDataUpdate = (msgId, newSql, newData, newChartType) => {
-    const updatedMessages = messages.map(msg => 
+    const updatedMessages = messages.map(msg =>
       msg.id === msgId ? { ...msg, sql: newSql, data: newData, chart_suggestion: newChartType } : msg
+    );
+    setMessages(updatedMessages);
+  };
+
+  const handleSubDataUpdate = (msgId, updatedSubResults) => {
+    const updatedMessages = messages.map(msg =>
+      msg.id === msgId ? { ...msg, sub_results: updatedSubResults } : msg
+    );
+    setMessages(updatedMessages);
+  };
+
+  const handleThoughtProcessUpdate = (msgId, text) => {
+    const updatedMessages = messages.map(msg =>
+      msg.id === msgId ? { ...msg, thought_process: text } : msg
     );
     setMessages(updatedMessages);
   };
@@ -879,16 +945,102 @@ export default function MainWorkspace({
 
                   {item.sql && (
                     <div style={{ marginTop: '12px', width: '100%', minWidth: '600px' }}>
-                      <ResultPanel 
-                        sql={item.sql} 
-                        data={item.data} 
-                        chartType={isTextOnly ? 'table' : item.chart_suggestion} 
+                      <ResultPanel
+                        sql={item.sql}
+                        data={item.data}
+                        chartType={isTextOnly ? 'table' : item.chart_suggestion}
                         canViewSql={canViewSql}
                         canEditSql={canEditSql}
                         onDataUpdate={(newSql, newData, newChartType) => handleDataUpdate(item.id, newSql, newData, newChartType)}
                         onChartTypeChange={(newType) => handleChartTypeChange(item.id, newType)}
                         onPush={() => handleOpenPushModal(item)}
                         msgId={item.id}
+                      />
+                    </div>
+                  )}
+
+                  {/* 复杂问题多子结果渲染 — 同时适配 mode 判断和 sub_results 兜底 */}
+                  {(item.mode === 'complex' || item.sub_results?.length > 0) && (
+                    <div style={{ marginTop: '16px', width: '100%', overflow: 'hidden' }}>
+                      <div style={{ marginBottom: 8, fontSize: 13, color: '#888' }}>
+                        📊 多维度分析结果（共 {item.sub_results.length} 个维度）
+                      </div>
+                      <Tabs
+                        defaultActiveKey={String(item.sub_results[0].id)}
+                        items={item.sub_results.map((sub) => ({
+                          key: String(sub.id),
+                          label: (
+                            <span style={{ fontWeight: 500 }}>
+                              {sub.title || `维度 ${sub.id}`}
+                              {sub.error && (
+                                <span style={{ color: '#ff4d4f', marginLeft: 6, fontSize: 12 }}>
+                                  ⚠
+                                </span>
+                              )}
+                            </span>
+                          ),
+                          children: sub.error ? (
+                            <div style={{ padding: '16px' }}>
+                              <Tabs
+                                items={[
+                                  {
+                                    key: 'error',
+                                    label: <span style={{ fontWeight: 500 }}>⚠ 异常明细</span>,
+                                    children: (
+                                      <div style={{ padding: '16px 0' }}>
+                                        <div style={{ fontSize: 15, color: '#ff4d4f', marginBottom: 12 }}>查询执行失败</div>
+                                        <div style={{ fontSize: 13, color: '#666', lineHeight: 1.8, whiteSpace: 'pre-wrap', background: '#fff2f0', padding: 12, borderRadius: 8, border: '1px solid #ffccc7' }}>
+                                          {sub.error}
+                                        </div>
+                                      </div>
+                                    ),
+                                  },
+                                  {
+                                    key: 'sql',
+                                    label: <span style={{ fontWeight: 500 }}>SQL 源码</span>,
+                                    children: (
+                                      <div style={{ padding: '16px 0' }}>
+                                        <div style={{ fontSize: 13, color: '#666', marginBottom: 8 }}>本轮执行使用的 SQL：</div>
+                                        <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 8, fontSize: 13, lineHeight: 1.6, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, border: '1px solid #e8e8e8' }}>
+                                          {sub.sql || '（无 SQL 生成）'}
+                                        </pre>
+                                      </div>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            </div>
+                          ) : (
+                            <ResultPanel
+                              sql={sub.sql}
+                              data={sub.data || []}
+                              chartType={sub.chart_suggestion === 'table' || !sub.chart_suggestion ? 'table' : sub.chart_suggestion}
+                              canViewSql={canViewSql}
+                              canEditSql={canEditSql}
+                              onDataUpdate={(newSql, newData, newChartType) => {
+                                const updatedSubResults = item.sub_results.map(sr =>
+                                  sr.id === sub.id ? { ...sr, sql: newSql, data: newData, chart_suggestion: newChartType } : sr
+                                );
+                                handleSubDataUpdate(item.id, updatedSubResults);
+                              }}
+                              onChartTypeChange={(newType) => {
+                                const updatedSubResults = item.sub_results.map(sr =>
+                                  sr.id === sub.id ? { ...sr, chart_suggestion: newType } : sr
+                                );
+                                handleSubDataUpdate(item.id, updatedSubResults);
+                              }}
+                              onPush={() => handleOpenPushModal({
+                                ...item,
+                                title: sub.title || item.title,
+                                sql: sub.sql,
+                                data: sub.data,
+                                chart_suggestion: sub.chart_suggestion,
+                              })}
+                              msgId={`${item.id}-sub-${sub.id}`}
+                            />
+                          ),
+                        }))}
+                        style={{ background: '#fff', borderRadius: 8 }}
                       />
                     </div>
                   )}
@@ -960,7 +1112,7 @@ export default function MainWorkspace({
                             </Button>
                           </Tooltip>
 
-                          {item.data && item.data.length > 0 && (
+                          {(item.data && item.data.length > 0 || (item.mode === 'complex' && item.sub_results?.length > 0)) && (
                             <Tooltip title="让 AI 深度分析这份数据，提取业务洞察">
                               <Button type="text" size="small" icon={<BulbOutlined />} onClick={() => handleAnalyzeData(item.id)} disabled={currentLoading} style={{ color: '#fa8c16', fontSize: '13px' }}>
                                 AI 深度分析
