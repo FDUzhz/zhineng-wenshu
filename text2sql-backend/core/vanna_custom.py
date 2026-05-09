@@ -1,6 +1,8 @@
 import os
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+import json
 import re
+import sqlite3
 import os
 from vanna.openai import OpenAI_Chat
 from vanna.chromadb import ChromaDB_VectorStore
@@ -64,6 +66,69 @@ def _preload_global_bge_embedding():
 
 GLOBAL_BGE_EF = _preload_global_bge_embedding()
 
+
+def _collect_embedding_names(node, names):
+    if isinstance(node, dict):
+        if node.get("embedding_function", {}).get("name"):
+            names.add(node["embedding_function"]["name"])
+        for value in node.values():
+            _collect_embedding_names(value, names)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_embedding_names(item, names)
+
+
+def _persisted_embedding_names(path):
+    chroma_db = os.path.join(path, "chroma.sqlite3")
+    if not os.path.exists(chroma_db):
+        return set()
+
+    names = set()
+    try:
+        conn = sqlite3.connect(chroma_db)
+        try:
+            rows = conn.execute(
+                "SELECT schema_str FROM collections WHERE schema_str IS NOT NULL"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        for (schema_str,) in rows:
+            if not schema_str:
+                continue
+            try:
+                _collect_embedding_names(json.loads(schema_str), names)
+            except json.JSONDecodeError:
+                if '"name":"default"' in schema_str:
+                    names.add("default")
+                if '"name":"sentence_transformer"' in schema_str:
+                    names.add("sentence_transformer")
+    except Exception as e:
+        print(f"⚠️ 读取 Chroma 向量库配置失败，将交由 Chroma 初始化处理: {e}")
+
+    return names
+
+
+def _resolve_bge_vector_path(config):
+    if config.get("client", "persistent") != "persistent":
+        return config
+
+    path = config.get("path")
+    if not path:
+        return config
+
+    persisted_embeddings = _persisted_embedding_names(path)
+    incompatible_embeddings = persisted_embeddings - {"sentence_transformer"}
+    if incompatible_embeddings:
+        bge_path = f"{path}_bge_m3"
+        print(
+            "⚠️ 检测到历史 Chroma 向量库使用的 embedding 与 BAAI/bge-m3 不兼容 "
+            f"({', '.join(sorted(incompatible_embeddings))})，已切换到新的向量目录: {bge_path}"
+        )
+        config["path"] = bge_path
+
+    return config
+
 class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
     def __init__(self, client=None, config=None):
         if config is None:
@@ -76,6 +141,7 @@ class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
         # )
         # 将自定义的 embedding function 塞入 config
         config['embedding_function'] = GLOBAL_BGE_EF
+        config = _resolve_bge_vector_path(config)
 
         ChromaDB_VectorStore.__init__(self, config=config)
         OpenAI_Chat.__init__(self, client=client, config=config)
