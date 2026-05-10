@@ -257,26 +257,9 @@ export default function MainWorkspace({
     setLoadingMap(prev => ({ ...prev, [reqSessionId]: true })); // 开启当前会话的 loading
 
     // ==========================================
-    // 动态思考阶段模拟
+    // 动态进度：后端通过 SSE 推送实时进度
     // ==========================================
-    const loadingStages = [
-      "正在深度解析业务语义与历史上下文...",
-      "AI 正在编写并校验执行 SQL...",
-      "正在穿透底层数据库进行安全检索...",
-      "正在对海量返回数据进行智能清洗...",
-      "正在提炼最终的数据洞察与可视化方案..."
-    ];
-    let currentStageIndex = 0;
-    setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: loadingStages[0] }));
-
-    const stageInterval = setInterval(() => {
-      currentStageIndex++;
-      // 推进到最后一个阶段后保持显示，直到请求真正结束
-      if (currentStageIndex < loadingStages.length) {
-        setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: loadingStages[currentStageIndex] }));
-      }
-    }, 2500); // 每 2.5 秒自动推进一个阶段
-    // ==========================================
+    setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在连接 AI 引擎…" }));
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -291,101 +274,136 @@ export default function MainWorkspace({
         else if (m.role === 'system' && m.sql) sentString += `AI上一次生成的SQL: ${m.sql}\n`;
       });
       sentString += `基于上述上下文，请回答当前最新问题: ${query}`;
-      
-      // 声明变量，记录本次发给后端的文本长度
+
       const sentTextLength = sentString.length;
-      const response = await axios.post(`${API_BASE}/api/ask`, {
-        query: query,
-        db_id: currentDb,
-        history: currentHistory,
-        llm_id: myLlmId, 
-        username: currentUser?.username || 'default_user',
-        tenant_id: currentUser?.tenant_id || 'default_tenant',
-        force_refresh: isForced
-      }, {
-        signal: abortControllerRef.current.signal 
+      const token = localStorage.getItem('accessToken');
+      const response = await fetch(`${API_BASE}/api/ask`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          query: query,
+          db_id: currentDb,
+          history: currentHistory,
+          llm_id: myLlmId,
+          username: currentUser?.username || 'default_user',
+          tenant_id: currentUser?.tenant_id || 'default_tenant',
+          force_refresh: isForced
+        }),
+        signal: abortControllerRef.current.signal
       });
 
-      const {
-        title,
-        message: replyMsg,
-        sql,
-        data,
-        chart_suggestion,
-        suggestions,
-        actual_model,
-        real_usage,
-        total_elapsed_time,
-        matched_rules,
-        sql_generation_prompt,
-        thought_process,
-        token_usage,
-        sub_results,
-        mode
-      } = response.data;
-      
-      // 自动校准 Token 估算系数
-      if (real_usage && sentTextLength > 0) {
-        // 先算出发过去的纯文本应该占多少 Token
-        const expectedTextTokens = Math.ceil(sentTextLength * 1.0);
-        // 真实消耗减去纯文本，剩下的就是 Vanna 在后端塞进 Prompt 里的 RAG 知识量
-        const hiddenRagTokens = Math.max(0, real_usage - expectedTextTokens);
-
-        // 策略 A：【真实波动模式】 (不使用高水位线缓冲)
-        // 绝对诚实。Vanna 本次检索少了，仪表盘就下降。符合大模型无状态发车的底层真相。
-        
-        setRagOffset(hiddenRagTokens); 
-        console.log(`[精准校准-真实波动] 纯文本占 ${expectedTextTokens}，Vanna 本次附加了 ${hiddenRagTokens} 个 RAG Tokens`);
-        
-        
-        // 策略 B：【高水位线缓冲模式】
-        // 缓解视觉恐慌。只记当前对话中出现过的最大 RAG，进度条稳步攀升，永远为最坏情况预留容量。
-        // setRagOffset(prevOffset => {
-        //   const newMaxOffset = Math.max(prevOffset, hiddenRagTokens);
-        //   console.log(`[精准校准-高水位缓冲] 本次附加: ${hiddenRagTokens}, 全局最高水位线保持在: ${newMaxOffset}`);
-        //   return newMaxOffset;
-        // });
+      if (!response.ok) {
+        let errMsg = `HTTP ${response.status}`;
+        try {
+          const errJson = await response.json();
+          errMsg = errJson.detail || errMsg;
+        } catch (_) {}
+        throw new Error(errMsg);
       }
 
-      const finalMessages = newMessages.map((m, index) => 
-        index === newMessages.length - 1 ? { ...m, tokens: token_usage?.user } : m
-      );
+      // 读取 SSE 流
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let doneReceived = false;
 
-      setMessages([...finalMessages, {
-        id: Date.now() + 1,
-        role: 'system',
-        title: title,
-        message: replyMsg,
-        sql: sql,
-        data: data,
-        chart_suggestion: chart_suggestion,
-        suggestions: suggestions,
-        actual_model: actual_model,
-        total_elapsed_time: total_elapsed_time,
-        matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
-        sql_generation_prompt: sql_generation_prompt || '',
-        thought_process: thought_process,
-        tokens: token_usage?.ai,
-        sub_results: sub_results || [],
-        mode: mode || 'simple'
-      }]);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          try {
+            const event = JSON.parse(line.slice(6));
+
+            if (event.type === 'progress') {
+              setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
+            } else if (event.type === 'done') {
+              doneReceived = true;
+              const data = event.data;
+              const {
+                title,
+                message: replyMsg,
+                sql,
+                data: resultData,
+                chart_suggestion,
+                suggestions,
+                actual_model,
+                real_usage,
+                total_elapsed_time,
+                matched_rules,
+                sql_generation_prompt,
+                thought_process,
+                token_usage,
+                sub_results,
+                mode
+              } = data;
+
+              // 自动校准 Token 估算系数
+              if (real_usage && sentTextLength > 0) {
+                const expectedTextTokens = Math.ceil(sentTextLength * 1.0);
+                const hiddenRagTokens = Math.max(0, real_usage - expectedTextTokens);
+                setRagOffset(hiddenRagTokens);
+              }
+
+              const finalMessages = newMessages.map((m, index) =>
+                index === newMessages.length - 1 ? { ...m, tokens: token_usage?.user } : m
+              );
+
+              setMessages([...finalMessages, {
+                id: Date.now() + 1,
+                role: 'system',
+                title: title,
+                message: replyMsg,
+                sql: sql,
+                data: resultData,
+                chart_suggestion: chart_suggestion,
+                suggestions: suggestions,
+                actual_model: actual_model,
+                total_elapsed_time: total_elapsed_time,
+                matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
+                sql_generation_prompt: sql_generation_prompt || '',
+                thought_process: thought_process,
+                tokens: token_usage?.ai,
+                sub_results: sub_results || [],
+                mode: mode || 'simple'
+              }]);
+            } else if (event.type === 'error') {
+              throw new Error(event.msg || '后端执行错误');
+            }
+          } catch (parseErr) {
+            if (parseErr.message && !parseErr.message.includes('JSON')) {
+              throw parseErr;
+            }
+          }
+        }
+      }
+
+      if (!doneReceived) {
+        throw new Error('连接意外中断，未收到完整结果');
+      }
     } catch (error) {
-      if (axios.isCancel(error)) {
-        setMessages([...newMessages, { 
-          id: Date.now() + 1, 
-          role: 'system', 
-          message: `已手动停止生成。` 
+      if (error.name === 'AbortError' || axios.isCancel(error)) {
+        setMessages([...newMessages, {
+          id: Date.now() + 1,
+          role: 'system',
+          message: `已手动停止生成。`
         }]);
       } else {
-        setMessages([...newMessages, { 
-          id: Date.now() + 1, 
-          role: 'system', 
-          message: `请求失败: ${error.response?.data?.detail || error.message}` 
+        setMessages([...newMessages, {
+          id: Date.now() + 1,
+          role: 'system',
+          message: `请求失败: ${error.message}`
         }]);
       }
     } finally {
-      // 无论成功失败，销毁定时器并清空文案
-      clearInterval(stageInterval);
       setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
       setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: '' }));
       abortControllerRef.current = null;
@@ -1007,10 +1025,35 @@ export default function MainWorkspace({
                                       </div>
                                     ),
                                   },
+                                  {
+                                    key: 'rules',
+                                    label: <span style={{ fontWeight: 500 }}>📋 匹配规则</span>,
+                                    children: (
+                                      <div style={{ padding: '16px 0' }}>
+                                        <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap' }}>
+                                          {Array.isArray(sub.matched_rules) && sub.matched_rules.length > 0
+                                            ? sub.matched_rules.join('\n\n')
+                                            : '该子任务未命中业务规则'}
+                                        </div>
+                                      </div>
+                                    ),
+                                  },
+                                  {
+                                    key: 'prompt',
+                                    label: <span style={{ fontWeight: 500 }}>📝 Prompt</span>,
+                                    children: (
+                                      <div style={{ padding: '16px 0' }}>
+                                        <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 8, fontSize: 12, lineHeight: 1.5, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, border: '1px solid #e8e8e8', maxHeight: '300px', overflowY: 'auto' }}>
+                                          {sub.sql_generation_prompt || '（无 Prompt）'}
+                                        </pre>
+                                      </div>
+                                    ),
+                                  },
                                 ]}
                               />
                             </div>
                           ) : (
+                            <div>
                             <ResultPanel
                               sql={sub.sql}
                               data={sub.data || []}
@@ -1038,6 +1081,26 @@ export default function MainWorkspace({
                               })}
                               msgId={`${item.id}-sub-${sub.id}`}
                             />
+                            <details style={{ marginTop: 12 }}>
+                              <summary style={{ cursor: 'pointer', fontSize: 13, color: '#666', fontWeight: 500 }}>
+                                📋 匹配规则 & Prompt
+                              </summary>
+                              <div style={{ marginTop: 8, border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                                <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
+                                <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '120px', overflowY: 'auto' }}>
+                                  {Array.isArray(sub.matched_rules) && sub.matched_rules.length > 0
+                                    ? sub.matched_rules.join('\n\n')
+                                    : '该子任务未命中业务规则'}
+                                </div>
+                              </div>
+                              <div style={{ marginTop: 8, border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                                <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给模型的 Prompt</div>
+                                <pre style={{ fontSize: '12px', color: '#333', lineHeight: '1.5', whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, maxHeight: '200px', overflowY: 'auto' }}>
+                                  {sub.sql_generation_prompt || '（无 Prompt）'}
+                                </pre>
+                              </div>
+                            </details>
+                            </div>
                           ),
                         }))}
                         style={{ background: '#fff', borderRadius: 8 }}
@@ -1047,21 +1110,39 @@ export default function MainWorkspace({
 
                   {item.role === 'system' && (
                     <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
-                      <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
-                        <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
-                        <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '140px', overflowY: 'auto' }}>
-                          {Array.isArray(item.matched_rules) && item.matched_rules.length > 0
-                            ? item.matched_rules.join('\n')
-                            : '本次未命中业务规则'}
-                        </div>
-                      </div>
-
-                      <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
-                        <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
-                        <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '220px', overflowY: 'auto' }}>
-                          {item.sql_generation_prompt || '本次无 SQL 生成 Prompt'}
-                        </div>
-                      </div>
+                      {item.mode === 'complex' ? (
+                        <>
+                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                            <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
+                            <div style={{ fontSize: '12px', color: '#888', lineHeight: '1.6' }}>
+                              📊 各子任务独立召回业务规则与术语，请在下方各维度标签页中查看
+                            </div>
+                          </div>
+                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                            <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
+                            <div style={{ fontSize: '12px', color: '#888', lineHeight: '1.6' }}>
+                              📊 各子任务独立拼接 Prompt，请在下方各维度标签页中查看
+                            </div>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                            <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
+                            <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '140px', overflowY: 'auto' }}>
+                              {Array.isArray(item.matched_rules) && item.matched_rules.length > 0
+                                ? item.matched_rules.join('\n')
+                                : '本次未命中业务规则'}
+                            </div>
+                          </div>
+                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                            <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
+                            <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '220px', overflowY: 'auto' }}>
+                              {item.sql_generation_prompt || '本次无 SQL 生成 Prompt'}
+                            </div>
+                          </div>
+                        </>
+                      )}
 
                       {/* 将 justifyContent 改为 space-between，让左边放按钮，右边放模型标签 */}
                       <div style={{ display: 'flex', gap: '16px', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px dashed #e5e7eb', paddingTop: '10px' }}>

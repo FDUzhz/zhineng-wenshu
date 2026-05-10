@@ -13,6 +13,9 @@ from routers.chat import (
     strip_sql_fence, enforce_sql_limit, review_sql_syntax_with_llm,
     get_token_count, SQL_EXECUTOR, run_sql_generation_pipeline,
 )
+from core.logging import get_logger
+
+logger = get_logger()
 
 PLANNER_PROMPT = """\
 你是一个智能查询规划器。判断用户提问是否需要拆解为多个独立子查询。
@@ -50,6 +53,9 @@ DECOMPOSER_PROMPT = """\
 相关表结构参考：
 {ddl}
 
+已命中的业务规则与术语定义（非常重要！请在子问题中直接引用这些业务术语，而不要用模糊的日常用语）：
+{matched_rules}
+
 用户原始问题：
 {question}
 
@@ -86,7 +92,8 @@ class ComplexQueryEngine:
 
     def __init__(self, tenant_vn, llm_client, llm_model, tenant_settings,
                  dialect, isolation_customer_id, tenant_id, username,
-                 active_db_name, selected_llm_id):
+                 active_db_name, selected_llm_id,
+                 sub_task_prompt_base=""):
         self.tenant_vn = tenant_vn
         self.client = llm_client
         self.model = llm_model
@@ -97,6 +104,7 @@ class ComplexQueryEngine:
         self.username = username
         self.active_db_name = active_db_name
         self.selected_llm_id = selected_llm_id
+        self.sub_task_prompt_base = sub_task_prompt_base
 
     # =========================================================
     #  LLM 辅助
@@ -134,19 +142,21 @@ class ComplexQueryEngine:
                 "estimated_sub_queries": int(result.get("estimated_sub_queries", 1)),
             }
         except Exception as e:
-            print(f"[Complex Planner] 规划失败，降级为简单处理: {e}")
+            logger.warning(f"规划失败，降级为简单处理: {e}")
             return {"is_complex": False, "reason": f"规划异常: {str(e)}", "estimated_sub_queries": 1}
 
     # =========================================================
     #  ② 拆解 (Decompose)
     # =========================================================
 
-    def decompose(self, question: str, context_str: str = "", ddl: str = "") -> list:
+    def decompose(self, question: str, context_str: str = "", ddl: str = "",
+                  matched_rules_text: str = "") -> list:
         """将复杂问题拆解为子任务列表"""
         prompt = DECOMPOSER_PROMPT.format(
             question=question,
             context_str=context_str or "无历史上下文",
             ddl=ddl or "无可用表结构",
+            matched_rules=matched_rules_text or "无预召回业务规则",
         )
         try:
             raw = self._call_llm(prompt, 0.1)
@@ -159,7 +169,7 @@ class ComplexQueryEngine:
                 raise ValueError("拆解结果为空或格式错误")
             return sub_tasks
         except Exception as e:
-            print(f"[Complex Decomposer] 拆解失败: {e}")
+            logger.warning(f"拆解失败: {e}")
             return [{"id": 1, "query": question, "dependencies": [], "title": "综合查询"}]
 
     # =========================================================
@@ -221,36 +231,31 @@ class ComplexQueryEngine:
         title = sub_task.get("title", "")
         start_time = time.time()
 
-        # 构建方言规则
-        dialect_rule = ""
-        if self.dialect == "mysql":
-            dialect_rule = """
-- 【MySQL 5.7 限制】：绝对禁止使用 CTE (WITH 语句) 以及窗口函数。
-"""
-        elif self.dialect == "clickhouse":
-            dialect_rule = """
-- 【ClickHouse 语法】：使用 subtractDays 替代 DATE_SUB，使用 dateDiff 替代 DATEDIFF。
-"""
-
-        isolation_prompt = ""
-        if self.isolation_customer_id:
-            isolation_prompt = f"""
-【数据隔离】必须添加条件：CustomerId = '{self.isolation_customer_id}'
-"""
-
+        # 为该子任务单独召回 DDL 和业务规则
         related_ddl = self.tenant_vn.get_related_ddl(query) or ""
-        ddl_section = f"\n【相关表结构】\n{related_ddl}\n" if related_ddl else ""
+        ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
-        task_prompt = f"""{ddl_section}{dialect_rule}{isolation_prompt}
+        # 为子任务单独召回业务规则（非复用原始问题的规则）
+        matched_rules_prompt = ""
+        top_rules = []  # 保存原始规则列表，供前端展示
+        try:
+            rule_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            if rule_docs:
+                top_rules = list(rule_docs[:3])
+                rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_rules)])
+                matched_rules_prompt = (
+                    "\n【命中业务规则（Top 3，按子任务相关性重排，必须优先遵守）】\n"
+                    f"{rules_text}\n"
+                )
+        except Exception as e:
+            logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
 
-请生成可直接执行的 SQL 用于查询。
-子问题：{query}
+        task_prompt = f"""{ddl_section}
+{matched_rules_prompt}
+{self.sub_task_prompt_base}
 
-要求：
-1. 输出标准 SQL，不要包含思考过程
-2. 不要使用多余的解释文字
-3. 如果无法生成，请输出 SELECT 'ERROR: 原因'
-"""
+
+子问题：{query}"""
 
         # ====== 调用共享 SQL 生成管线 ======
         pipeline_result = run_sql_generation_pipeline(
@@ -283,6 +288,8 @@ class ComplexQueryEngine:
                 "error": pipeline_result["error"],
                 "elapsed_time": elapsed,
                 "thought_process": thought_process,
+                "sql_generation_prompt": task_prompt,
+                "matched_rules": top_rules,
             }
 
         return {
@@ -296,6 +303,8 @@ class ComplexQueryEngine:
             "elapsed_time": elapsed,
             "thought_process": thought_process,
             "token_usage": {"user": 0, "ai": 0},
+            "sql_generation_prompt": task_prompt,
+            "matched_rules": top_rules,
         }
 
     # =========================================================
@@ -306,7 +315,7 @@ class ComplexQueryEngine:
         """验证结果，记录失败信息"""
         for r in results:
             if r.get("error"):
-                print(f"[Complex Verifier] 子任务 {r['id']} 失败: {r['error']}")
+                logger.warning(f"子任务 {r['id']} 失败: {r['error']}")
         return results
 
     # =========================================================
@@ -355,133 +364,125 @@ class ComplexQueryEngine:
             return "\n\n".join(parts)
 
     # =========================================================
-    #  深度思考生成（LLM 驱动）
+    #  深度思考生成（聚合各子任务的 <think> 内容，与简单问题格式一致）
     # =========================================================
-
-    THOUGHT_PROCESS_PROMPT = """\
-你是一个智能数据分析助手。请根据以下信息生成深度思考报告。
-
-用户提问：{question}
-
-规划分析：{plan_reason}
-
-子任务执行情况：
-{sub_tasks_text}
-
-请生成以下三部分内容，严格按照下面的格式输出，不要使用 Markdown 标记符号（不要用 ##、**、``` 等）：
-
-[一、业务意图]
-分析用户提问的业务背景和真实意图。如果问题涉及专有名词或业务术语（如"异常查询"、"流失会员"、"新增会员"等），请结合实际业务场景解释这些术语的含义以及大模型如何理解它们。不要只重复子任务的标题。
-
-[二、取数步骤]
-用通俗易懂的业务语言描述取数过程。让不懂技术的业务人员也能看懂每个步骤做了什么。不要出现任何 SQL、表名、字段名、变量名等技术词汇。
-
-[三、技术映射]
-针对每一个子任务，说明其技术实现逻辑：用到了什么表、通过什么字段关联、使用了什么过滤条件、采用了什么聚合方式。附上对应的 SQL 代码，并解释每段 SQL 的关键逻辑。
-"""
 
     def _generate_thought_process(self, question: str, plan_reason: str,
                                    sub_tasks: list, all_results: list) -> str:
-        """用 LLM 生成三段式深度思考"""
-        sub_tasks_text = ""
+        """直接聚合各子任务的 <think> 内容，不发起额外 LLM 调用，保持与简单问题一致的格式"""
+        parts = []
+
+        # 1. 业务意图：汇总规划理由 + 各子任务 LLM 对术语的理解
+        intent_lines = [f"用户提问：「{question}」", plan_reason, ""]
+        for r in all_results:
+            tp = (r.get("thought_process") or "").strip()
+            if tp:
+                # 从子任务的 <think> 内容中提取"1. 业务意图"段
+                m = re.search(
+                    r'1\.\s*业务意图[：:]\s*(.+?)(?=\n\s*2\.\s*取数步骤|\n\s*3\.\s*技术映射|\Z)',
+                    tp, re.DOTALL,
+                )
+                if m:
+                    sub_intent = m.group(1).strip()
+                    if sub_intent:
+                        title = r.get("title", "")
+                        intent_lines.append(f"【{title}】{sub_intent}")
+        parts.append("1. 业务意图：\n" + "\n".join(intent_lines))
+
+        # 2. 取数步骤（汇总各子任务的白话描述）
+        step_lines = []
         for r in all_results:
             title = r.get("title", "")
             query = r.get("query", "")
-            sql = r.get("sql", "") or ""
             error = r.get("error")
             data = r.get("data", [])
             data_count = len(data) if data else 0
             if error:
-                sub_tasks_text += f"- [{title}] 查询失败：{error}\n"
+                step_lines.append(f"- {title}：查询失败 - {error}")
             else:
-                sub_tasks_text += f"- [{title}] 查询逻辑：{query} | 返回 {data_count} 条结果 | SQL：{sql}\n"
+                step_lines.append(f"- {title}：{query}（返回 {data_count} 条）")
+        parts.append("2. 取数步骤：\n" + "\n".join(step_lines))
 
-        prompt = self.THOUGHT_PROCESS_PROMPT.format(
-            question=question,
-            plan_reason=plan_reason,
-            sub_tasks_text=sub_tasks_text,
-        )
-        try:
-            raw = self._call_llm(prompt, temperature=0.2)
-            # 确保三段式标题格式统一
-            for section in ["一、业务意图", "二、取数步骤", "三、技术映射"]:
-                if section not in raw:
-                    raw = raw.replace(f"### {section}", f"[{section}]")
-                    raw = raw.replace(f"## {section}", f"[{section}]")
-                    raw = raw.replace(f"# {section}", f"[{section}]")
-            return raw.strip()
-        except Exception as e:
-            print(f"[Complex] 深度思考生成失败，使用程序化兜底: {e}")
-            # 程序化兜底
-            lines = [f"[一、业务意图]\n{plan_reason}"]
-            step_lines = []
-            tech_lines = []
-            for i, r in enumerate(all_results, 1):
-                title = r.get("title", f"子查询 {i}")
-                query = r.get("query", "")
-                sql = r.get("sql", "") or ""
-                error = r.get("error")
-                if error:
-                    step_lines.append(f"{i}) {title}：查询失败 - {error}")
-                    tech_lines.append(f"{i}) {title}：执行失败 - {error}")
-                else:
-                    step_lines.append(f"{i}) {title}：{query}")
-                    indented_sql = sql.strip().replace("\n", "\n   ")
-                    tech_lines.append(f"{i}) {title}：{query}\n   实现SQL：{indented_sql}")
-            lines.append("[二、取数步骤]\n" + "\n".join(step_lines))
-            lines.append("[三、技术映射]\n" + "\n".join(tech_lines))
-            return "\n\n".join(lines)
+        # 3. 技术映射（各子任务 SQL + 关键逻辑）
+        tech_lines = []
+        for i, r in enumerate(all_results, 1):
+            title = r.get("title", f"子查询 {i}")
+            sql = r.get("sql", "") or ""
+            error = r.get("error")
+            if error:
+                tech_lines.append(f"{i}) {title}：执行失败 - {error}")
+            else:
+                indented_sql = sql.strip().replace("\n", "\n   ")
+                tech_lines.append(f"{i}) {title}：\n   实现SQL：{indented_sql}")
+        parts.append("3. 技术映射：\n" + "\n".join(tech_lines))
+
+        return "\n\n".join(parts)
 
     # =========================================================
     #  完整管线
     # =========================================================
 
-    def run(self, question: str, context_str: str = "", ddl: str = "") -> dict:
-        """执行完整的多智能体管线"""
+    def run(self, question: str, context_str: str = "", ddl: str = "",
+            matched_rules_text: str = "", on_progress=None) -> dict:
+        """执行完整的多智能体管线。on_progress(stage, msg) 用于 SSE 进度推送。"""
         pipeline_start = time.time()
+        _p = on_progress or (lambda s, m: None)
 
         # ① 规划
-        print("[Complex] ① 规划阶段: 分析问题复杂度")
+        logger.info("[Complex] ① 规划阶段: 分析问题复杂度")
+        _p("planning", "正在分析问题结构，判断是否需要拆解…")
         plan_result = self.plan(question, context_str)
 
         if not plan_result["is_complex"]:
-            print(f"[Complex] 问题为简单问题，降级: {plan_result['reason']}")
+            logger.info(f"问题为简单问题，降级: {plan_result['reason']}")
             return {"mode": "simple"}
 
-        print(f"[Complex] 问题被判定为复杂: {plan_result['reason']}")
+        logger.info(f"问题被判定为复杂: {plan_result['reason']}")
+        estimated = plan_result.get("estimated_sub_queries", 0)
+        _p("planned", f"判定为复杂问题（预计拆解为 {estimated} 个子查询）")
 
         # ② 拆解
-        print("[Complex] ② 拆解阶段: 将问题分解为子任务")
-        sub_tasks = self.decompose(question, context_str, ddl)
-        print(f"[Complex] 拆解为 {len(sub_tasks)} 个子任务")
+        logger.info("[Complex] ② 拆解阶段: 将问题分解为子任务")
+        _p("decomposing", "正在将问题拆解为独立子查询…")
+        sub_tasks = self.decompose(question, context_str, ddl, matched_rules_text)
+        logger.info(f"拆解为 {len(sub_tasks)} 个子任务")
+        _p("decomposed", f"已拆解为 {len(sub_tasks)} 个子任务：{', '.join(t['title'] for t in sub_tasks)}")
 
         # ③ 调度
-        print("[Complex] ③ 调度阶段: 拓扑排序")
+        logger.info("[Complex] ③ 调度阶段: 拓扑排序")
         batches = self.dispatch(sub_tasks)
         batch_desc = [[t["title"] for t in b] for b in batches]
-        print(f"[Complex] 调度为 {len(batches)} 个批次: {batch_desc}")
+        logger.info(f"调度为 {len(batches)} 个批次: {batch_desc}")
 
         # ④ 执行（按批次，同批次并行）
-        print("[Complex] ④ 执行阶段")
+        logger.info("[Complex] ④ 执行阶段")
         completed = {}
 
         for batch_idx, batch in enumerate(batches):
-            print(f"[Complex]   批次 {batch_idx + 1}/{len(batches)} 开始")
+            batch_titles = [t["title"] for t in batch]
+            logger.info(f"  批次 {batch_idx + 1}/{len(batches)} 开始")
+            _p("executing", f"正在执行批次 {batch_idx + 1}/{len(batches)}：{', '.join(batch_titles)}")
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as executor:
                 fut_map = {executor.submit(self.execute_single_sub_task, t): t for t in batch}
                 for future in concurrent.futures.as_completed(fut_map):
                     result = future.result()
                     completed[result["id"]] = result
+                    sub_title = result.get("title", "")
+                    if result.get("error"):
+                        _p("subtask_done", f"子任务「{sub_title}」执行失败：{result['error']}")
+                    else:
+                        _p("subtask_done", f"子任务「{sub_title}」执行完成")
 
         all_results = [completed[t["id"]] for t in sub_tasks]
 
         # ⑤ 验证
-        print("[Complex] ⑤ 验证阶段")
+        logger.info("[Complex] ⑤ 验证阶段")
         self.verify_and_retry(all_results)
 
-        # ⑥ 构建深度思考（LLM 驱动三段式：业务意图 → 取数步骤 → 技术映射）
-        print("[Complex] ⑥ 构建深度思考报告")
+        # ⑥ 构建深度思考
+        logger.info("[Complex] ⑥ 构建深度思考报告")
+        _p("summarizing", "正在汇总深度思考报告…")
         thought_process = self._generate_thought_process(
             question=question,
             plan_reason=plan_result["reason"],
@@ -490,7 +491,8 @@ class ComplexQueryEngine:
         )
 
         total_elapsed = time.time() - pipeline_start
-        print(f"[Complex] 管线完成，总耗时 {total_elapsed:.2f}s")
+        logger.info(f"管线完成，总耗时 {total_elapsed:.2f}s")
+        _p("complex_done", f"复杂分析完成（总耗时 {total_elapsed:.1f}s）")
 
         return {
             "mode": "complex",

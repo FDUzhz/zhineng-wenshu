@@ -128,3 +128,5 @@ class SubTaskResult(BaseModel):
     elapsed_time: Optional[float] = None
     token_usage: Optional[dict] = None
     thought_process: Optional[str] = None
+    sql_generation_prompt: Optional[str] = None
+    matched_rules: Optional[list] = None

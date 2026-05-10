@@ -1,5 +1,6 @@
-import re, json, random, os
+import re, json, random, os, asyncio
 from fastapi import APIRouter, HTTPException, Depends
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 import concurrent.futures
 import time
@@ -763,22 +764,43 @@ def run_sql_generation_pipeline(
 
 
 @router.post("/api/ask")
-def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
-    request_start_time = time.time()
-    matched_rule_docs = []
-    sql_generation_prompt = ""
+async def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    queue = asyncio.Queue()
+    loop = asyncio.get_event_loop()
 
-    def add_total_elapsed(payload: dict):
-        payload["total_elapsed_time"] = round(time.time() - request_start_time, 4)
-        payload["matched_rules"] = matched_rule_docs
-        payload["matched_experiences"] = similar_items if 'similar_items' in locals() else []
-        payload["sql_generation_prompt"] = sql_generation_prompt
-        return payload
+    def emit_threadsafe(stage, msg):
+        """供后台线程调用的线程安全版本（complex engine 的 on_progress）"""
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "stage": stage, "msg": msg})
 
-    tenant_id = current_user["tenant_id"]
-    username = current_user["username"] 
-    
-    try:
+    async def emit_progress(stage, msg):
+        """供事件循环内调用的异步版本，立即推送并让出控制权"""
+        queue.put_nowait({"type": "progress", "stage": stage, "msg": msg})
+        await asyncio.sleep(0)
+
+    async def emit_done(data):
+        queue.put_nowait({"type": "done", "data": data})
+        await asyncio.sleep(0)
+
+    async def emit_error(msg):
+        queue.put_nowait({"type": "error", "msg": msg})
+        await asyncio.sleep(0)
+
+    async def _run_impl():
+        request_start_time = time.time()
+        matched_rule_docs = []
+        similar_items = []
+        sql_generation_prompt = ""
+
+        def add_total_elapsed(payload: dict):
+            payload["total_elapsed_time"] = round(time.time() - request_start_time, 4)
+            payload["matched_rules"] = matched_rule_docs
+            payload["matched_experiences"] = similar_items
+            payload["sql_generation_prompt"] = sql_generation_prompt
+            return payload
+
+        tenant_id = current_user["tenant_id"]
+        username = current_user["username"]
+
         # 从数据库中读取该企业的大模型配置
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
@@ -905,10 +927,10 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
 
             matched_rules_prompt = ""
             if matched_rule_docs:
-                top_prompt_rules = matched_rule_docs[:1]
-                rules_text = "\n".join([f"- {d}" for d in top_prompt_rules])
+                top_prompt_rules = matched_rule_docs[:3]
+                rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_prompt_rules)])
                 matched_rules_prompt = (
-                    "\n【命中业务规则（Top 1，按相关性重排，必须优先遵守）】\n"
+                    "\n【命中业务规则（Top 3，按相关性重排，必须优先遵守）】\n"
                     f"{rules_text}\n"
                 )
 
@@ -1097,8 +1119,13 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                         username=username,
                         active_db_name=active_db_name,
                         selected_llm_id=selected_llm_id,
+                        sub_task_prompt_base=clarify_instruction,
                     )
-                    complex_result = engine.run(actual_search_query, context_str, related_ddl or "")
+                    complex_result = await asyncio.to_thread(
+                        engine.run, actual_search_query, context_str, related_ddl or "",
+                        matched_rules_text=matched_rules_prompt,
+                        on_progress=emit_threadsafe,
+                    )
 
                     if complex_result.get("mode") == "complex":
                         sub_results = complex_result["sub_results"]
@@ -1128,7 +1155,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                             print(f"[Complex] 审计日志异常: {log_err}")
 
                         total_ai_tokens = sum((r.token_usage or {}).get("ai", 0) for r in sub_results)
-                        return add_total_elapsed({
+                        complex_payload = add_total_elapsed({
                             "mode": "complex",
                             "title": "综合分析结果",
                             "message": msg,
@@ -1136,15 +1163,20 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                             "data": None,
                             "chart_suggestion": "text_only",
                             "suggestions": [],
-                            "sub_results": sub_results,
+                            "sub_results": [r.model_dump() for r in sub_results],
                             "thought_process": complex_result.get("thought_process", ""),
                             "token_usage": {"user": user_bubble_tokens, "ai": total_ai_tokens},
                         })
+                        complex_payload["sql_generation_prompt"] = None
+                        complex_payload["matched_rules"] = []
+                        await emit_done(complex_payload)
+                        return
                 except Exception as e:
                     print(f"[Complex] 管线异常，降级到常规模式: {e}")
             # ====== 结束复杂问题管线 ======
 
             # ====== 缓存与 RAG 准备 ======
+            await emit_progress("checking_cache", "正在检查缓存与知识库…")
             cached_sql = None
 
             # 拦截前端传来的强制刷新指令
@@ -1200,6 +1232,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                         )
 
             # ====== 调用共享 SQL 生成管线 ======
+            await emit_progress("generating_sql", "正在生成并审查 SQL…")
             pipeline_result = run_sql_generation_pipeline(
                 question=actual_search_query,
                 full_prompt=final_query + similar_sql_hint,
@@ -1221,7 +1254,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
 
             # 处理 CLARIFY / CHAT 伪 SQL
             if pipeline_result["is_pseudo_sql"]:
-                return add_total_elapsed({
+                await emit_done(add_total_elapsed({
                     "message": pipeline_result["pseudo_message"],
                     "sql": None,
                     "data": [],
@@ -1230,13 +1263,13 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     "suggestions": [],
                     "thought_process": pipeline_result["thought_process"],
                     "token_usage": {"user": user_bubble_tokens, "ai": 0},
-                })
+                })); return
 
             # 处理执行错误
             if pipeline_result["error"]:
                 fail_msg = pipeline_result["error"]
                 ai_bubble_tokens = get_token_count(fail_msg, target_llm["model"])
-                return add_total_elapsed({
+                await emit_done(add_total_elapsed({
                     "title": "SQL任务执行失败",
                     "message": f"系统已按任务链自动重试 3 轮（生成->语法审查->执行），仍未成功。最后原因：{fail_msg}",
                     "sql": pipeline_result["sql"],
@@ -1246,7 +1279,7 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
                     "suggestions": [],
                     "thought_process": pipeline_result["thought_process"],
                     "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens},
-                })
+                })); return
 
             json_data = pipeline_result["data"]
             safe_sql = pipeline_result["sql"]
@@ -1286,6 +1319,8 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             count_info = f"共 {len(json_data)} 条"
             if is_truncated:
                 count_info += f"（⚠️警报：由于全局安全阈值，底层数据已被强制截断为 {current_limit} 条。这并非真实的数据库全量！）"
+
+            await emit_progress("formatting", "正在总结数据…")
 
             llm_prompt = f"""
             用户问题：{request.query} 
@@ -1351,20 +1386,35 @@ def ask_database(request: AskRequest, current_user: dict = Depends(get_current_u
             print(f"日志记录流程异常: {log_err}")
 
 
-        return add_total_elapsed({
-            "title": title, 
-            "message": message, 
-            "sql": safe_sql, 
-            "data": json_data, 
-            "chart_suggestion": chart_suggestion, 
+        await emit_done(add_total_elapsed({
+            "title": title,
+            "message": message,
+            "sql": safe_sql,
+            "data": json_data,
+            "chart_suggestion": chart_suggestion,
             "suggestions": suggestions,
-            "actual_model": actual_model, 
+            "actual_model": actual_model,
             "real_usage": real_prompt_tokens,
             "thought_process": thought_process,
-            "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens} # [新增]
-        })
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
+            "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens}
+        })); return
+
+    async def _run():
+        try:
+            await _run_impl()
+        except Exception as e:
+            await emit_error(f"查询失败: {str(e)}")
+
+    asyncio.create_task(_run())
+
+    async def _stream():
+        while True:
+            event = await queue.get()
+            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+            if event["type"] in ("done", "error"):
+                break
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
 
 @router.post("/api/run_sql")
 def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):

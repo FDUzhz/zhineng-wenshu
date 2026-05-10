@@ -37,3 +37,17 @@ python-dotenv>=1.2.2
 sqlglot>=30.4.2             # 核心：底层 SQL AST 解析与租户隔离安全网关
 openpyxl>=3.1.5             # 测试：自动化测试脚本导出 Excel 报告
 requests>=2.32.5            # 测试：API 自动化测试请求
+pydantic-settings>=2.0.0    # 统一配置管理
+structlog>=24.0.0           # 结构化日志
+cachetools>=5.0.0           # TTL/LRU 缓存
+
+# --- 测试框架 ---
+pytest>=8.0.0
+pytest-asyncio>=0.24.0
+pytest-cov>=6.0.0
+httpx>=0.28.0
+
+# --- 代码质量（开发依赖） ---
+ruff>=0.9.0
+mypy>=1.14.0
+bandit>=1.8.0

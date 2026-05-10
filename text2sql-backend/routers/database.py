@@ -2,6 +2,7 @@ import os
 import urllib.request
 import shutil
 import time
+import asyncio
 import pandas as pd
 import re
 import json
@@ -162,11 +163,11 @@ def get_system_status(current_user: dict = Depends(get_current_user), db: Sessio
     }
 
 @router.post("/api/connect_sample_db")
-def connect_sample_db(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+async def connect_sample_db(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     try:
         sample_source = {"id": "sample_chinook", "name": "示例音乐库 (Chinook)", "db_type": "sqlite_sample"}
-        _connect_with_source_config(sample_source, tenant_id)
+        await asyncio.to_thread(_connect_with_source_config, sample_source, tenant_id)
 
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         if not tenant:
@@ -190,7 +191,7 @@ def connect_sample_db(current_user: dict = Depends(get_current_user), db: Sessio
         raise HTTPException(status_code=500, detail=f"切换示例数据库失败: {str(e)}")
 
 @router.post("/api/connect_db")
-def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
     if req.db_type == "sqlite_file":
         if not req.sqlite_path: raise HTTPException(status_code=400, detail="请选择 SQLite 文件路径")
@@ -208,7 +209,7 @@ def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_current_u
 
     source = {"id": source_id, "name": source_name, "db_type": req.db_type, "host": req.host, "port": req.port, "username": req.username, "password": req.password, "database": req.database, "sqlite_path": req.sqlite_path, "csv_path": req.csv_path, "csv_table_name": req.csv_table_name, "updated_at": int(time.time())}
 
-    _connect_with_source_config(source, tenant_id)
+    await asyncio.to_thread(_connect_with_source_config, source, tenant_id)
 
     if req.save_source:
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
@@ -309,7 +310,7 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
 
 
 @router.get("/api/tables")
-def get_database_tables(current_user: dict = Depends(get_current_user)):
+async def get_database_tables(current_user: dict = Depends(get_current_user)):
     tenant_id = current_user["tenant_id"]
     try:
         tenant_vn = app_state.get_vn(tenant_id)
@@ -331,7 +332,7 @@ def get_database_tables(current_user: dict = Depends(get_current_user)):
         else:
             return {"tables": []}
 
-        df = tenant_vn.run_sql(sql)
+        df = await asyncio.to_thread(tenant_vn.run_sql, sql)
         for _, row in df.iterrows():
             t_name, t_comment, t_type = str(row.iloc[0]), str(row.iloc[1]) if row.iloc[1] else "", str(row.iloc[2])
             if t_comment.lower() in ["nan", "none", "null"]: t_comment = ""
@@ -360,30 +361,29 @@ def get_database_tables(current_user: dict = Depends(get_current_user)):
 
 # 训练接口
 @router.post("/api/train_tables")
-def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+async def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     tenant_id = current_user["tenant_id"]
-    try:
-        tenant_vn = app_state.get_vn(tenant_id) 
-        
-        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-        if not tenant:
-            raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
-            
-        settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
-        saved_llms = settings.get("saved_llms", [])
-        default_id = settings.get("default_llm_id", "")
-        
-        target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
-        if not target_llm and saved_llms:
-            target_llm = saved_llms[0]
-            
-        if not target_llm:
-            raise HTTPException(status_code=400, detail="未检测到大模型配置，请先在中央控制台添加模型！")
-            
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
+
+    settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    saved_llms = settings.get("saved_llms", [])
+    default_id = settings.get("default_llm_id", "")
+
+    target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
+    if not target_llm and saved_llms:
+        target_llm = saved_llms[0]
+
+    if not target_llm:
+        raise HTTPException(status_code=400, detail="未检测到大模型配置，请先在中央控制台添加模型！")
+
+    def _train():
+        tenant_vn = app_state.get_vn(tenant_id)
         real_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         tenant_vn.client = real_client
         tenant_vn.config['model'] = target_llm["model"]
-        
+
         normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
@@ -391,24 +391,21 @@ def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(
             tenant_vn.config['isolation_field_name'] = 'CustomerId'
             tenant_vn.isolation_field_name = 'CustomerId'
 
-        # --- 清理历史记忆 ---
         training_data = tenant_vn.get_training_data()
         if training_data is not None and not training_data.empty:
             if 'training_data_type' in training_data.columns:
                 ddl_df = training_data[training_data['training_data_type'] == 'ddl']
                 for _, row in ddl_df.iterrows():
                     tenant_vn.remove_training_data(id=str(row['id']))
-                    
-        if not req.tables: 
+
+        if not req.tables:
             return {"status": "success", "message": "已清空 AI 的表结构记忆"}
-        
+
         dialect = tenant_vn.config.get('dialect', 'sqlite')
         active_db_name = app_state.active_db_names.get(tenant_id, "")
         db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
         table_list_str = "'" + "','".join(req.tables) + "'"
-        
-        # 预先初始化字典，并忽略大小写匹配
-        # 防止视图失效或无权限导致查不到字段，表名会显示未选中
+
         actual_tables_map = {t.lower(): t for t in req.tables}
         table_dict = {t: [] for t in req.tables}
 
@@ -421,7 +418,7 @@ def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(
                     raw_type = str(row.iloc[2])
                     col_type = raw_type if raw_type and raw_type.lower() not in ["nan", "none", "null"] else "TEXT"
                     cols.append(f"{col_name} {col_type}")
-                if cols: 
+                if cols:
                     table_dict[table_name] = cols
         else:
             if dialect == 'mysql':
@@ -443,34 +440,35 @@ def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(
                 c_comment = str(row.iloc[3]) if pd.notna(row.iloc[3]) else ""
                 if c_comment.lower() in ["nan", "none", "null"]: c_comment = ""
                 comment_str = f" -- {c_comment}" if c_comment else ""
-                
-                # 兼容大小写差异
+
                 target_t = t
                 if t not in table_dict:
                     if t.lower() in actual_tables_map:
                         target_t = actual_tables_map[t.lower()]
                     else:
                         table_dict[target_t] = []
-                
+
                 table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
 
         trained_count = 0
         for t_name, cols in table_dict.items():
-            # 如果是无权访问或底表被删的视图，MySQL 返回的字段为空。
-            # 为了保证用户勾选的表不丢失，强行注入占位符字段
             if not cols:
                 cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
-                
-            # 使用反引号紧密包裹，防止表名带空格或关键字
+
             ddl_str = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + "\n);"
-            tenant_vn.train(ddl=ddl_str) 
+            tenant_vn.train(ddl=ddl_str)
             trained_count += 1
-            
+
         return {"status": "success", "message": f"成功同步了 {trained_count} 张表！"}
+
+    try:
+        return await asyncio.to_thread(_train)
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"同步表结构失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"训练报错: {str(e)}")
 
 @router.get("/api/system_settings")
 def get_system_settings(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):

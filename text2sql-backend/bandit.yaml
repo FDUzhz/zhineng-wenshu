@@ -1,0 +1,9 @@
+skips:
+  - B101  # assert_used (acceptable in tests)
+  - B104  # hardcoded_bind_all_interfaces (uvicorn handles this)
+  - B105  # hardcoded_password_string (we have Settings for secrets)
+  - B106  # hardcoded_password_funcarg
+  - B107  # hardcoded_password_default
+
+any_other_function_with_shell_equals_true:
+  no_shell: [os.execl, os.execle, os.execlp, os.execlpe, os.execv, os.execve, os.execvp, os.execvpe]
