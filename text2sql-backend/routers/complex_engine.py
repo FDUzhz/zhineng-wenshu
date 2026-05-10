@@ -50,6 +50,12 @@ DECOMPOSER_PROMPT = """\
 4. 无依赖的子问题应并列，以便并行执行
 5. 拆解数量建议 2~4 个，不要过多
 
+⚠️ 术语保真（最高优先级）：
+- 子问题的 query 必须逐字保留用户原始问题中的业务术语（如"流失会员""高价值用户""复购率"等），严禁替换为近义词、自行扩展或创造新概念
+- 如果业务规则中定义了某个术语（如"流失会员 = 超过180天未登录的用户"），请在 query 中引用该术语名称，不要用定义展开替代
+- 严禁在子问题中引入原始问题和业务规则中都未出现的新术语或新概念
+- title 字段也应与原始问题的用语保持一致
+
 相关表结构参考：
 {ddl}
 
@@ -159,7 +165,7 @@ class ComplexQueryEngine:
             matched_rules=matched_rules_text or "无预召回业务规则",
         )
         try:
-            raw = self._call_llm(prompt, 0.1)
+            raw = self._call_llm(prompt, 0.0)
             raw = raw.replace("```json", "").replace("```", "").strip()
             array_match = re.search(r'\[.*\]', raw, re.DOTALL)
             if not array_match:
