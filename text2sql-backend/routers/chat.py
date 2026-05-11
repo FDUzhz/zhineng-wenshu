@@ -245,7 +245,7 @@ def build_feedback_instruction(username: str) -> str:
     return "\n".join(lines)
 
 # SQL 安全与限流拦截器
-def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
+def enforce_sql_limit(sql: str, max_limit: int = 500, dialect: str = "mysql") -> str:
     clean_sql = sql.strip().strip(";")
     upper_sql = clean_sql.upper()
     
@@ -256,6 +256,12 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
         return clean_sql
 
     print(f"[安全防御] 拦截到无限制查询，已自动追加 LIMIT {max_limit}")
+    if (dialect or "").lower() == "clickhouse":
+        marker_match = re.search(r"\b(SETTINGS|FORMAT)\b", clean_sql, re.IGNORECASE)
+        if marker_match:
+            before = clean_sql[:marker_match.start()].rstrip()
+            after = clean_sql[marker_match.start():].lstrip()
+            return f"{before} LIMIT {max_limit} {after}"
     return f"{clean_sql} LIMIT {max_limit}"
 
 
@@ -716,7 +722,7 @@ def run_sql_generation_pipeline(
 
         # 执行
         try:
-            safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit)
+            safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit, dialect=dialect)
             future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
             df = future.result(timeout=timeout_sec)
             break
