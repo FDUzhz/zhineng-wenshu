@@ -1,28 +1,55 @@
+/**
+ * 数据看板（Dashboard）组件。
+ *
+ * 提供可拖拽的自由布局图表看板功能：
+ * - 多标签页看板管理（新建/重命名/删除标签页）
+ * - react-grid-layout 自由拖拽/缩放卡片布局
+ * - 从历史对话中拉取图表到看板
+ * - 图表与源对话的实时联动/固定快照双模式切换
+ * - 全景 PDF 导出（html2canvas + jsPDF）
+ * - ECharts 图表在多个容器间的缩放位置跨组件同步
+ *
+ * 图表同步机制（"双写引擎"）：
+ * 每个图表有两个缓存键——主缓存（对应源对话消息的 msg_{msgId}）
+ * 和影子快照缓存（widget_{widgetId}）。当用户断开实时联动时，
+ * 快照缓存保留当前缩放位置，防止退回后坐标重置。
+ */
 import React, { useState, useEffect, useRef } from 'react';
 import { Table, Card, Button, Empty, Tabs, Modal, List, message, Tag, Space, Tooltip } from 'antd';
-import { 
-  DeleteOutlined, PrinterOutlined, AppstoreAddOutlined, 
+import {
+  DeleteOutlined, PrinterOutlined, AppstoreAddOutlined,
   MessageOutlined, PlusOutlined, PushpinOutlined, LinkOutlined,
   FullscreenOutlined, DisconnectOutlined
 } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import ReactGridLayout from 'react-grid-layout';
-import html2canvas from 'html2canvas'; 
-import { jsPDF } from 'jspdf';         
+import html2canvas from 'html2canvas';
+import { jsPDF } from 'jspdf';
 
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 
 const GridLayout = ReactGridLayout.default || ReactGridLayout;
 
-/* ==========================================
- * 辅助组件: 自带独立事件监听与“双写引擎”的 ECharts 容器
- * ========================================== */
+/**
+ * 自适应尺寸的 ECharts 图表容器组件。
+ *
+ * 核心特性：
+ * - 使用 ResizeObserver 监听容器尺寸变化并自动调用 ECharts resize
+ * - 通过 window 自定义事件实现同一数据源的多图表滚动位置同步
+ * - 双写缓存引擎：主缓存 key（实时联动） + 备份缓存 key（快照固化），
+ *   确保断开联动后快照缓存保留当前坐标
+ *
+ * @param {Object}   option          - ECharts 配置对象
+ * @param {string}   cacheKey        - 主缓存键（通常为 msg_{msgId}，用于实时联动）
+ * @param {string}   backupCacheKey  - 影子快照缓存键（通常为 widget_{widgetId}）
+ */
 const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
   const chartRef = useRef(null);
   const containerRef = useRef(null);
   const instanceId = useRef(Math.random().toString(36).substring(2, 9)).current;
 
+  // ResizeObserver 监听容器尺寸变化，驱动 ECharts 自适应重绘
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -34,19 +61,23 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
   }, []);
 
   const onEvents = {
+    /**
+     * dataZoom 事件处理——双写缓存并广播缩放位置。
+     *
+     * 同时写入主缓存和备份快照缓存，确保即使源对话被删除，
+     * 退回到快照状态时坐标也不会重置。
+     */
     datazoom: (params) => {
       let start = params.batch ? params.batch[0].start : params.start;
       let end = params.batch ? params.batch[0].end : params.end;
       if (start !== undefined && end !== undefined && cacheKey) {
          if (!window.__CHART_ZOOM_CACHE__) window.__CHART_ZOOM_CACHE__ = {};
-         
+
          const currentCache = window.__CHART_ZOOM_CACHE__[cacheKey];
          if (!currentCache || currentCache.start !== start || currentCache.end !== end) {
-             // 1. 写入主缓存（可能是聊天级，也可能是快照级）
              window.__CHART_ZOOM_CACHE__[cacheKey] = { start, end };
-             
-             // 2. 保持对快照的“影子双写”
-             // 这样即使源对话被突然删除，退回到快照状态，坐标也绝对不会重置！
+
+             // 影子双写：保持对快照缓存的同步更新
              if (backupCacheKey && backupCacheKey !== cacheKey) {
                window.__CHART_ZOOM_CACHE__[backupCacheKey] = { start, end };
              }
@@ -59,6 +90,7 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
     }
   };
 
+  // 监听跨组件同步广播
   useEffect(() => {
     const onSyncZoom = (e) => {
       const { cacheKey: eventCacheKey, start, end, senderId } = e.detail;
@@ -70,6 +102,7 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
     return () => window.removeEventListener('echarts-sync-zoom', onSyncZoom);
   }, [cacheKey, instanceId]);
 
+  // 挂载时从缓存恢复缩放位置
   useEffect(() => {
     if (cacheKey && chartRef.current) {
       const cache = window.__CHART_ZOOM_CACHE__?.[cacheKey] || window.__CHART_ZOOM_CACHE__?.[backupCacheKey];
@@ -82,9 +115,9 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
   }, [cacheKey, option]);
 
   return (
-    <div 
-      className="echarts-container" 
-      ref={containerRef} 
+    <div
+      className="echarts-container"
+      ref={containerRef}
       style={{ width: '100%', height: '100%', overflow: 'hidden' }}
       onMouseDown={e => e.stopPropagation()}
       onMouseMove={e => e.stopPropagation()}
@@ -96,11 +129,17 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
   );
 };
 
+/**
+ * Dashboard 主组件。
+ *
+ * 管理多个看板标签页，每个看板包含可拖拽的图表卡片网格。
+ * 支持从对话历史拉取图表、实时联动/固定快照切换、PDF 全景导出。
+ */
 export default function Dashboard({ dashboards, setDashboards, sessions, onJumpToChat, onResurrectWidget }) {
   const containerRef = useRef(null);
-  const exportRef = useRef(null); 
-  
-  const [canvasWidth, setCanvasWidth] = useState(1440); 
+  const exportRef = useRef(null);
+
+  const [canvasWidth, setCanvasWidth] = useState(1440);
   const [activeKey, setActiveKey] = useState(dashboards[0]?.id);
   const [isHistoryModalVisible, setIsHistoryModalVisible] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState(null);
@@ -109,6 +148,10 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
 
   const currentDashboard = dashboards.find(db => db.id === activeKey) || { items: [] };
 
+  /**
+   * ResizeObserver 监听容器宽度变化，动态更新 react-grid-layout 的画布宽度。
+   * 最小宽度为 1440px，确保小屏幕上网格不被挤压变形。
+   */
   useEffect(() => {
     if (!containerRef.current) return;
     const observer = new ResizeObserver(entries => {
@@ -119,6 +162,12 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     return () => observer.disconnect();
   }, []);
 
+  /**
+   * 看板标签页编辑处理——新建或删除标签页。
+   *
+   * @param {string} targetKey - 目标标签页 key
+   * @param {string} action     - "add" 或 "remove"
+   */
   const onEditTabs = (targetKey, action) => {
     if (action === 'add') {
       const newId = `db_${Date.now()}`;
@@ -132,10 +181,16 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     }
   };
 
+  /**
+   * 重命名看板标签页（contentEditable 失焦触发）。
+   */
   const handleRenameTab = (id, newName) => {
     setDashboards(prev => prev.map(db => db.id === id ? { ...db, name: newName } : db));
   };
 
+  /**
+   * react-grid-layout 布局变更回调——将新的位置/尺寸回写到看板数据。
+   */
   const onLayoutChange = (newLayout) => {
     setDashboards(prev => prev.map(db => {
       if (db.id === activeKey) {
@@ -149,6 +204,9 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     }));
   };
 
+  /**
+   * 从当前看板中移除指定图表卡片。
+   */
   const handleRemoveWidget = (widgetId) => {
     setDashboards(prev => prev.map(db => {
       if (db.id === activeKey) return { ...db, items: db.items.filter(item => item.id !== widgetId) };
@@ -156,6 +214,12 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     }));
   };
 
+  /**
+   * 切换图表卡片的实时联动/固定快照模式。
+   *
+   * 实时联动（isSynced=true）：图表跟随源对话消息的最新数据和图表类型
+   * 固定快照（isSynced=false）：图表数据冻结，与源断开关系，保留缩放缓存
+   */
   const toggleSyncStatus = (widgetId) => {
     setDashboards(prevDashboards => prevDashboards.map(db => {
       if (db.id === activeKey) {
@@ -177,6 +241,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
                   }
                 }
               } else if (!newSyncedState && item.source) {
+                // 切换为快照时，备份当前缩放缓存到 widget 专属键
                 const syncCacheKey = `msg_${item.source.msgId}`;
                 const snapCacheKey = `widget_${item.id}`;
                 if (window.__CHART_ZOOM_CACHE__?.[syncCacheKey]) {
@@ -194,6 +259,12 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     }));
   };
 
+  /**
+   * 从对话消息中查找图表的标题。
+   *
+   * 优先使用系统消息自带的 title 字段，
+   * 否则向前追溯最近一条用户消息的 content 作为标题。
+   */
   const getChartTitle = (session, msg) => {
     if (msg.title) return msg.title;
     const msgIndex = session.messages.findIndex(m => m.id === msg.id);
@@ -207,6 +278,12 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     return chartTitle;
   };
 
+  /**
+   * 从历史对话中拉取单个图表到当前看板。
+   *
+   * 根据数据类型自动计算卡片尺寸（大数据集用更大网格），
+   * 新卡片默认设为固定快照模式（isSynced: false）。
+   */
   const handleAddFromHistory = (msg, title) => {
     let originalQuestion = title;
     const session = sessions.find(s => s.id === selectedSessionId);
@@ -219,16 +296,16 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         }
       }
     }
-    
+
     const isText = msg.chart_suggestion === 'text_only' || msg.chart_suggestion === 'table';
     const dataLength = msg.data ? msg.data.length : 0;
-    
+
     let widgetW = 6;
     let widgetH = 2;
 
     if (isText) {
-      widgetW = 2; 
-      widgetH = 1; 
+      widgetW = 2;
+      widgetH = 1;
     } else {
       if (dataLength > 15) {
         widgetW = 4;
@@ -247,9 +324,9 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
       title: title,
       originalQuestion: originalQuestion,
       chartType: msg.chart_suggestion,
-      data: msg.data,                 
+      data: msg.data,
       sql: msg.sql,
-      isSynced: false,                
+      isSynced: false,
       source: { sessionId: selectedSessionId, msgId: msg.id },
       layout: { i: `widget_${Date.now()}`, x: (currentDashboard.items.length * widgetW) % 12, y: Infinity, w: widgetW, h: widgetH }
     };
@@ -261,8 +338,16 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     message.success("已成功添加到看板！");
   };
 
-  // DOM 破界全景测算与自适应导出 (修复左右截断)
-  // 自动捕获最左、最右、最上、最下极限边界
+  /**
+   * 将当前看板所有图表导出为全景 PDF。
+   *
+   * 实现流程（DOM 破界全景测算）：
+   * 1. 临时解除父级和自身的 overflow 裁剪，将容器定位到 (0,0)
+   * 2. 遍历所有卡片获取真实边界，计算全景尺寸
+   * 3. 通过 html2canvas 以 2 倍超采样渲染为 Canvas
+   * 4. 瞬间复原所有原始样式（用户无感）
+   * 5. 将 Canvas 转为 JPEG 嵌入自适应横竖版的 jsPDF 实例
+   */
   const exportToPDF = async () => {
     if (!exportRef.current) return;
     setIsExporting(true);
@@ -270,9 +355,8 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
 
     try {
       const element = exportRef.current;
-      const parent = element.parentElement; 
-      
-      // 1. 记录原来的滚动位置和样式（包含原本的 minHeight: 100%）
+      const parent = element.parentElement;
+
       const originalStyle = element.style.cssText;
       const originalParentStyle = parent.style.cssText;
       const originalScrollY = window.scrollY;
@@ -280,24 +364,20 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
       const originalParentScrollTop = parent.scrollTop;
       const originalParentScrollLeft = parent.scrollLeft;
 
-      // 2. 强行解除所有的滚动偏移，锁死在绝对左上角(0,0)
       window.scrollTo(0, 0);
       parent.scrollTo(0, 0);
 
-      // 3. 强行把父级和自己的 overflow 设为 visible，彻底解除物理裁剪！
       parent.style.overflow = 'visible';
       element.style.overflow = 'visible';
       element.style.position = 'absolute';
       element.style.top = '0px';
       element.style.left = '0px';
       element.style.zIndex = '9999';
-      
+
       element.style.minHeight = 'auto';
 
-      // 4. 等待浏览器应用滚动重置和样式
       await new Promise(resolve => setTimeout(resolve, 150));
 
-      // 5. 测算真实的极限物理边界
       const containerRect = element.getBoundingClientRect();
       const cards = element.querySelectorAll('.react-grid-item');
       let maxRight = 0;
@@ -307,7 +387,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         const rect = card.getBoundingClientRect();
         const rightEdge = rect.right - containerRect.left;
         const bottomEdge = rect.bottom - containerRect.top;
-        
+
         if (rightEdge > maxRight) maxRight = rightEdge;
         if (bottomEdge > maxBottom) maxBottom = bottomEdge;
       });
@@ -316,22 +396,18 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
       let targetHeight = element.clientHeight;
 
       if (cards.length > 0) {
-        // 宽度保持不变（避免网格被挤压变形），高度贴合最后一张卡片
         targetWidth = Math.max(element.clientWidth, maxRight + 40);
-        targetHeight = maxBottom + 40; 
+        targetHeight = maxBottom + 40;
       }
 
-      // 强制把容器设为我们算出的精准像素尺寸！
       element.style.width = `${targetWidth}px`;
       element.style.height = `${targetHeight}px`;
 
-      // 给 ECharts 画布一些重绘自适应的时间
       await new Promise(resolve => setTimeout(resolve, 350));
 
-      // 6. html2canvas 拍照：使用 4倍 超采样
-      const canvas = await html2canvas(element, { 
-        scale: 2, 
-        useCORS: true, 
+      const canvas = await html2canvas(element, {
+        scale: 2,
+        useCORS: true,
         backgroundColor: '#f5f7fa',
         width: targetWidth,
         height: targetHeight,
@@ -341,21 +417,20 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         y: 0
       });
 
-      // 7. 瞬间在肉眼不可见的 1 毫秒内复原所有状态，用户完全无感
+      // 瞬间复原所有原始样式，用户完全无感
       element.style.cssText = originalStyle;
       parent.style.cssText = originalParentStyle;
       window.scrollTo(originalScrollX, originalScrollY);
       parent.scrollTo(originalParentScrollLeft, originalParentScrollTop);
 
-      // 8. 存入自适应长宽比例的 PDF (智能横竖版)
-      const imgData = canvas.toDataURL('image/jpeg', 0.95); 
+      const imgData = canvas.toDataURL('image/jpeg', 0.95);
       const pdfWidth = canvas.width / 2;
       const pdfHeight = canvas.height / 2;
-      
-      const pdf = new jsPDF(pdfWidth > pdfHeight ? 'l' : 'p', 'px', [pdfWidth, pdfHeight]); 
+
+      const pdf = new jsPDF(pdfWidth > pdfHeight ? 'l' : 'p', 'px', [pdfWidth, pdfHeight]);
       pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
       pdf.save(`${currentDashboard.name}_全景数据报告_${new Date().toISOString().slice(0,10)}.pdf`);
-      
+
       message.success({ content: '全景 PDF 导出成功！', key: 'pdf_export', duration: 3 });
     } catch (error) {
       console.error(error);
@@ -365,7 +440,16 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
     }
   };
 
-
+  /**
+   * 根据卡片类型渲染对应的内容区。
+   *
+   * - table / text_only：渲染 Ant Design Table 或单值展示
+   * - 图表类型：渲染 AutoResizeChart（含缩放同步双写引擎）
+   *
+   * 缓存键策略：
+   * - 实时联动 + 源存在 → msg_{source.msgId}
+   * - 固定快照或源已删除 → widget_{widget.id}
+   */
   const renderWidgetContent = (widget) => {
     if (widget.chartType === 'table' || widget.chartType === 'text_only') {
       if (!widget.data || widget.data.length === 0) return <div style={{ color: '#888', textAlign: 'center', marginTop: 20 }}>暂无数据</div>;
@@ -382,10 +466,15 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
       return <Table dataSource={widget.data} columns={columns} size="small" pagination={false} rowKey={(_, i) => i} scroll={{ y: 220 }} />;
     }
 
-    // 如果源存在且未断开、未被删(isOrphaned)，绑定聊天频道；否则绑定自己的快照频道
     const backupCacheKey = `widget_${widget.id}`;
     const currentCacheKey = widget.isSynced && !widget.isOrphaned && widget.source ? `msg_${widget.source.msgId}` : backupCacheKey;
 
+    /**
+     * 动态构建 ECharts 配置——根据卡片绑定的数据自动推断维度和指标。
+     *
+     * 支持 bar / line / pie / horizontal_bar 四种图表类型，
+     * 数据超过 12 条时自动启用 dataZoom 滑块。
+     */
     const getOption = () => {
       const data = widget.data;
       if (!data || data.length === 0) return {};
@@ -423,11 +512,11 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         return {
           tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
           legend: { top: 0, left: 'center', type: 'scroll', width: '90%' },
-          series: [{ 
-            type: 'pie', radius: '45%', center: ['50%', '55%'], 
+          series: [{
+            type: 'pie', radius: '45%', center: ['50%', '55%'],
             labelLayout: { hideOverlap: true },
             labelLine: { length: 10, length2: 10 },
-            data: cleanData.map(item => ({ name: item[xAxisKey], value: item[yAxisKeys[0]] })) 
+            data: cleanData.map(item => ({ name: item[xAxisKey], value: item[yAxisKeys[0]] }))
           }]
         };
       }
@@ -443,13 +532,12 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         return {
           tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
           legend: { data: yAxisKeys, top: 0, type: 'scroll' },
-          // 边缘全面内收 8%，防止滚动条和 Y 轴标签被切断
           grid: { left: '8%', right: showDataZoom ? 55 : 20, bottom: '8%', top: 40, containLabel: true },
           xAxis: { type: 'value' },
-          yAxis: { 
-            type: 'category', data: xData, 
-            axisLabel: { interval: 0, rotate: 45, width: 80, overflow: 'truncate', hideOverlap: true }, 
-            inverse: true 
+          yAxis: {
+            type: 'category', data: xData,
+            axisLabel: { interval: 0, rotate: 45, width: 80, overflow: 'truncate', hideOverlap: true },
+            inverse: true
           },
           dataZoom: showDataZoom ? [
             { type: 'slider', yAxisIndex: 0, right: 15, width: 20, top: 40, bottom: 25, start: initialStart, end: initialEnd, brushSelect: false }
@@ -462,9 +550,9 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
         legend: { data: yAxisKeys, top: 0, type: 'scroll' },
         grid: { left: '8%', right: 20, bottom: showDataZoom ? 60 : 30, top: 40, containLabel: true },
-        xAxis: { 
-          type: 'category', data: xData, 
-          axisLabel: { interval: 'auto', rotate: 45, overflow: 'truncate', width: 60, hideOverlap: true } 
+        xAxis: {
+          type: 'category', data: xData,
+          axisLabel: { interval: 'auto', rotate: 45, overflow: 'truncate', width: 60, hideOverlap: true }
         },
         yAxis: { type: 'value' },
         dataZoom: showDataZoom ? [
@@ -500,7 +588,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
               >
                 {currentDashboard.items.map(item => (
                   <div key={item.id} style={{ background: '#fff', borderRadius: '8px' }}>
-                    <Card 
+                    <Card
                       size="small" onDoubleClick={(e) => { e.stopPropagation(); if (item.isOrphaned && onResurrectWidget) onResurrectWidget(item); else if (onJumpToChat && item.source) onJumpToChat(item.source.sessionId, item.source.msgId); }}
                       title={<Tooltip title={item.isOrphaned ? "双击唤醒此图表" : "双击可跳转到关联的对话记录"}><div className="drag-handle" style={{ cursor: 'move', width: '100%', display: 'flex', alignItems: 'center', gap: '8px' }}><span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: item.isOrphaned ? '#888' : 'inherit' }}>{item.title}</span>{item.isOrphaned ? <Tag color="error">源对话已删</Tag> : (item.isSynced ? <Tag color="green">实时联动</Tag> : <Tag color="default">固定快照</Tag>)}</div></Tooltip>}
                       extra={
@@ -526,7 +614,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         {enlargedWidget && renderWidgetContent(enlargedWidget)}
       </Modal>
 
-      <Modal title="📥 从历史对话拉取数据分析" open={isHistoryModalVisible} onCancel={() => setIsHistoryModalVisible(false)} footer={null} width={900} bodyStyle={{ display: 'flex', height: '600px', padding: 0 }}>
+      <Modal title="从历史对话拉取数据分析" open={isHistoryModalVisible} onCancel={() => setIsHistoryModalVisible(false)} footer={null} width={900} bodyStyle={{ display: 'flex', height: '600px', padding: 0 }}>
         <div style={{ width: '250px', borderRight: '1px solid #f0f0f0', overflowY: 'auto', padding: '10px 0' }}>
           <List size="small" dataSource={sessions} renderItem={session => (<List.Item onClick={() => setSelectedSessionId(session.id)} style={{ cursor: 'pointer', padding: '12px 16px', background: selectedSessionId === session.id ? '#e6f4ff' : 'transparent', borderLeft: selectedSessionId === session.id ? '3px solid #1677ff' : '3px solid transparent' }}><Space><MessageOutlined style={{ color: '#888' }} /> {session.title}</Space></List.Item>)} />
         </div>

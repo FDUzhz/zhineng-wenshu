@@ -1,3 +1,13 @@
+"""
+数据库管理与训练路由模块。
+
+提供多数据源连接、表发现与训练、系统配置等核心功能：
+- 支持 SQLite / MySQL / PostgreSQL / SQL Server / ClickHouse / CSV 多种数据源
+- 自动提取表结构(DDL)并训练到向量库
+- 数据源管理与切换
+- 租户系统设置管理
+"""
+
 import os
 import urllib.request
 import shutil
@@ -15,23 +25,36 @@ from core.state import app_state
 from core.vanna_custom import CustomizedVanna, normalize_customer_id
 from core.security import get_current_user
 
-# 引入数据库引擎
 from core.db import get_db
 from core.models import Tenant
 from core.config import get_default_tenant_settings, DATA_DIR
 
 router = APIRouter()
 
+# 向后兼容：确保旧版 app_state 对象具有必需的属性
 if not hasattr(app_state, 'active_db_names'):
     app_state.active_db_names = {}
 if not hasattr(app_state, 'active_db_types'):
     app_state.active_db_types = {}
 
+
 def _normalize_source_id(db_type: str, host: str, port: int, database: str) -> str:
+    """
+    根据连接参数生成唯一的数据源 ID。
+
+    将 (db_type, host, port, database) 组合归一化，
+    去除非字母数字字符，确保 ID 可用作文件名和标识符。
+    """
     raw = f"{db_type}_{host}_{port}_{database}".lower()
     return re.sub(r'[^a-z0-9_]+', '_', raw)
 
+
 def _build_public_source(source: dict) -> dict:
+    """
+    构建可安全返回前端的数据源信息。
+
+    过滤掉密码等敏感字段，仅返回连接所需的公开信息。
+    """
     return {
         "id": source.get("id"), "name": source.get("name"), "db_type": source.get("db_type"),
         "host": source.get("host"), "port": source.get("port"), "username": source.get("username"),
@@ -39,47 +62,74 @@ def _build_public_source(source: dict) -> dict:
         "csv_path": source.get("csv_path"), "csv_table_name": source.get("csv_table_name")
     }
 
+
 def _connect_with_source_config(source: dict, tenant_id: str):
+    """
+    根据数据源配置建立数据库连接并初始化租户 VN 实例。
+
+    支持的数据源类型及其处理逻辑：
+    - sqlite_sample: 连接 Chinook 示例数据库（内置演示用）
+    - sqlite_file: 连接用户指定的 SQLite 文件
+    - csv_file: 将 CSV 文件导入临时 SQLite 后连接
+    - mysql / postgresql: 使用 Vanna 原生连接方法
+    - sqlserver / clickhouse: 通过 SQLAlchemy / clickhouse-connect 自定义连接
+
+    每种数据源类型都会：
+    1. 创建独立的 ChromaDB 向量存储路径（确保租户隔离）
+    2. 创建 CustomizedVanna 实例并注册到 app_state
+    3. 记录活跃数据源名称和类型
+
+    Args:
+        source: 数据源配置字典，含 db_type, host, port, username, password 等
+        tenant_id: 租户唯一标识
+    """
     db_type = source.get("db_type")
-    
+
+    # ---- SQLite 示例数据库 ----
     if db_type == "sqlite_sample":
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlite', 'path': os.path.join(DATA_DIR, f'chroma_{tenant_id}_sample')})
         tenant_vn.allow_llm_to_see_data = True
         sqlite_path = os.path.join(DATA_DIR, "Chinook.sqlite")
-        if not os.path.exists(sqlite_path): urllib.request.urlretrieve("https://vanna.ai/Chinook.sqlite", sqlite_path)
+        if not os.path.exists(sqlite_path):
+            urllib.request.urlretrieve("https://vanna.ai/Chinook.sqlite", sqlite_path)
         tenant_vn.connect_to_sqlite(sqlite_path)
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = "示例音乐库 (Chinook)"
         app_state.active_db_types[tenant_id] = "sqlite"
         return
 
+    # ---- SQLite 文件 ----
     if db_type == "sqlite_file":
         sqlite_path = source.get("sqlite_path")
-        if not sqlite_path or not os.path.exists(sqlite_path): raise HTTPException(status_code=400, detail=f"SQLite 文件不存在: {sqlite_path}")
+        if not sqlite_path or not os.path.exists(sqlite_path):
+            raise HTTPException(status_code=400, detail=f"SQLite 文件不存在: {sqlite_path}")
         safe_db_name = os.path.basename(sqlite_path).replace(".", "_").replace("-", "_")
-        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_sqlite_{safe_db_name}") 
+        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_sqlite_{safe_db_name}")
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlite', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
         tenant_vn.connect_to_sqlite(sqlite_path)
-        app_state.vn_instances[tenant_id] = tenant_vn 
+        app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"sqlite: {os.path.basename(sqlite_path)}"
         app_state.active_db_types[tenant_id] = "sqlite"
         return
 
+    # ---- CSV 文件（导入到临时 SQLite） ----
     if db_type == "csv_file":
         csv_path = source.get("csv_path")
-        if not csv_path or not os.path.exists(csv_path): raise HTTPException(status_code=400, detail=f"CSV 文件不存在: {csv_path}")
+        if not csv_path or not os.path.exists(csv_path):
+            raise HTTPException(status_code=400, detail=f"CSV 文件不存在: {csv_path}")
         import sqlite3
         table_name = re.sub(r'[^a-zA-Z0-9_]+', '_', (source.get("csv_table_name") or os.path.basename(csv_path).split('.')[0] or "csv_data"))
         cache_sqlite = os.path.join(DATA_DIR, f"csv_cache_{_normalize_source_id('csv', csv_path, 0, table_name)}.sqlite")
         conn = sqlite3.connect(cache_sqlite)
         try:
             df = pd.read_csv(csv_path)
-            if df.empty: raise HTTPException(status_code=400, detail="CSV 文件为空，无法挂载")
+            if df.empty:
+                raise HTTPException(status_code=400, detail="CSV 文件为空，无法挂载")
             df.to_sql(table_name, conn, if_exists='replace', index=False)
         finally:
             conn.close()
-        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_csv_{table_name}") 
+        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_csv_{table_name}")
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlite', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
         tenant_vn.connect_to_sqlite(cache_sqlite)
@@ -88,43 +138,54 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         app_state.active_db_types[tenant_id] = "csv"
         return
 
+    # ---- SQL Server ----
     if db_type == "sqlserver":
-        try: from sqlalchemy import create_engine
-        except Exception: raise HTTPException(status_code=500, detail="缺少 SQL Server 依赖")
+        try:
+            from sqlalchemy import create_engine
+        except Exception:
+            raise HTTPException(status_code=500, detail="缺少 SQL Server 依赖")
         host, port, username, password, database = source.get("host"), source.get("port") or 1433, source.get("username"), source.get("password"), source.get("database")
         safe_db_name = f"sqlserver_{database}".replace(".", "_").replace("-", "_")
-        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}") 
+        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}")
         engine = create_engine(f"mssql+pymssql://{username}:{password}@{host}:{port}/{database}", pool_pre_ping=True)
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlserver', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
+        # 自定义 SQL 执行函数，通过 SQLAlchemy 引擎执行
         def sqlserver_run_sql(sql: str):
-            with engine.connect() as conn: return pd.read_sql_query(sql, conn)
+            with engine.connect() as conn:
+                return pd.read_sql_query(sql, conn)
         tenant_vn.run_sql = sqlserver_run_sql
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"sqlserver: {database}"
         app_state.active_db_types[tenant_id] = "sqlserver"
         return
 
+    # ---- ClickHouse ----
     if db_type == "clickhouse":
-        try: import clickhouse_connect
-        except Exception: raise HTTPException(status_code=500, detail="缺少 ClickHouse 依赖")
+        try:
+            import clickhouse_connect
+        except Exception:
+            raise HTTPException(status_code=500, detail="缺少 ClickHouse 依赖")
         host, port, username, password, database = source.get("host"), source.get("port") or 8123, source.get("username") or "default", source.get("password") or "", source.get("database") or "default"
         safe_db_name = f"clickhouse_{database}".replace(".", "_").replace("-", "_")
-        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}") 
+        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}")
         client = clickhouse_connect.get_client(host=host, port=port, username=username, password=password, database=database)
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'clickhouse', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-        def clickhouse_run_sql(sql: str): return client.query_df(sql)
+        # 自定义 SQL 执行函数，通过 ClickHouse 原生客户端执行
+        def clickhouse_run_sql(sql: str):
+            return client.query_df(sql)
         tenant_vn.run_sql = clickhouse_run_sql
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"clickhouse: {database}"
         app_state.active_db_types[tenant_id] = "clickhouse"
         return
 
+    # ---- MySQL / PostgreSQL（使用 Vanna 原生连接） ----
     vector_db_path = None
     try:
         safe_db_name = f"{db_type}_{source.get('database', '')}".replace(".", "_").replace("-", "_")
-        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}") 
+        vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}")
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': db_type, 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
         if db_type == "mysql":
@@ -139,6 +200,7 @@ def _connect_with_source_config(source: dict, tenant_id: str):
     except HTTPException:
         raise
     except Exception as e:
+        # 连接失败时清理可能半创建的向量库目录
         if vector_db_path and os.path.exists(vector_db_path):
             shutil.rmtree(vector_db_path, ignore_errors=True)
         raise HTTPException(status_code=500, detail=f"数据库连接失败: {str(e)}")
@@ -146,15 +208,20 @@ def _connect_with_source_config(source: dict, tenant_id: str):
 
 @router.get("/api/status")
 def get_system_status(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前租户的系统状态概览。
+
+    返回活跃数据源、LLM 配置状态等关键信息，供前端状态栏展示。
+    """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    
+
     settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
     saved_llms = settings.get("saved_llms", [])
-    
+
     llm_configured = len(saved_llms) > 0
     current_llm_name = saved_llms[0]["model"] if llm_configured else ""
-    
+
     return {
         "active_db": app_state.active_db_names.get(tenant_id, ""),
         "active_db_type": app_state.active_db_types.get(tenant_id, "sqlite"),
@@ -162,8 +229,15 @@ def get_system_status(current_user: dict = Depends(get_current_user), db: Sessio
         "current_llm": current_llm_name
     }
 
+
 @router.post("/api/connect_sample_db")
 async def connect_sample_db(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    连接到示例 Chinook 音乐库数据库。
+
+    自动下载 Chinook.sqlite 并注册为数据源，
+    同时更新租户的 saved_data_sources 配置。
+    """
     tenant_id = current_user["tenant_id"]
     try:
         sample_source = {"id": "sample_chinook", "name": "示例音乐库 (Chinook)", "db_type": "sqlite_sample"}
@@ -173,52 +247,74 @@ async def connect_sample_db(current_user: dict = Depends(get_current_user), db: 
         if not tenant:
             tenant = Tenant(id=tenant_id, settings=get_default_tenant_settings())
             db.add(tenant)
-            
+
         settings = dict(tenant.settings) if tenant.settings else get_default_tenant_settings()
-        
+
         saved_sources = settings.get("saved_data_sources", [])
         if not any(s.get("id") == "sample_chinook" for s in saved_sources):
             saved_sources.append(sample_source)
-            
+
         settings["saved_data_sources"] = saved_sources
         settings["default_data_source_id"] = "sample_chinook"
-        
+
         tenant.settings = settings
         db.commit()
-        
+
         return {"status": "success", "message": "已成功挂载示例音乐库"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"切换示例数据库失败: {str(e)}")
 
+
 @router.post("/api/connect_db")
 async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    连接新的业务数据源。
+
+    根据 db_type 构建唯一 source_id 和显示名称，
+    建立连接后可选保存到租户的 saved_data_sources 配置中。
+
+    如果 req.save_source 为 True，数据源将被持久化并设为默认。
+    """
     tenant_id = current_user["tenant_id"]
+
+    # 根据数据源类型构建 source_id 和显示名称
     if req.db_type == "sqlite_file":
-        if not req.sqlite_path: raise HTTPException(status_code=400, detail="请选择 SQLite 文件路径")
+        if not req.sqlite_path:
+            raise HTTPException(status_code=400, detail="请选择 SQLite 文件路径")
         source_id = _normalize_source_id(req.db_type, req.sqlite_path, 0, os.path.basename(req.sqlite_path))
         source_name = req.source_name or f"SQLite - {os.path.basename(req.sqlite_path)}"
     elif req.db_type == "csv_file":
-        if not req.csv_path: raise HTTPException(status_code=400, detail="请选择 CSV 文件路径")
+        if not req.csv_path:
+            raise HTTPException(status_code=400, detail="请选择 CSV 文件路径")
         table_name = req.csv_table_name or os.path.basename(req.csv_path).split('.')[0] or "csv_data"
         source_id = _normalize_source_id(req.db_type, req.csv_path, 0, table_name)
         source_name = req.source_name or f"CSV - {os.path.basename(req.csv_path)}"
     else:
-        if not req.host or not req.port or not req.username or not req.database: raise HTTPException(status_code=400, detail="请完整填写数据库连接信息")
+        if not req.host or not req.port or not req.username or not req.database:
+            raise HTTPException(status_code=400, detail="请完整填写数据库连接信息")
         source_id = _normalize_source_id(req.db_type, req.host, req.port, req.database)
         source_name = req.source_name or f"{req.db_type.upper()} - {req.database}@{req.host}:{req.port}"
 
-    source = {"id": source_id, "name": source_name, "db_type": req.db_type, "host": req.host, "port": req.port, "username": req.username, "password": req.password, "database": req.database, "sqlite_path": req.sqlite_path, "csv_path": req.csv_path, "csv_table_name": req.csv_table_name, "updated_at": int(time.time())}
+    source = {
+        "id": source_id, "name": source_name, "db_type": req.db_type,
+        "host": req.host, "port": req.port, "username": req.username,
+        "password": req.password, "database": req.database,
+        "sqlite_path": req.sqlite_path, "csv_path": req.csv_path,
+        "csv_table_name": req.csv_table_name, "updated_at": int(time.time())
+    }
 
+    # 异步建立连接
     await asyncio.to_thread(_connect_with_source_config, source, tenant_id)
 
+    # 持久化保存数据源配置
     if req.save_source:
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         if not tenant:
             tenant = Tenant(id=tenant_id, settings=get_default_tenant_settings())
             db.add(tenant)
-            
+
         settings = dict(tenant.settings) if tenant.settings else get_default_tenant_settings()
-        
+
         saved_sources = settings.get("saved_data_sources", [])
         replaced = False
         for idx, existing in enumerate(saved_sources):
@@ -228,7 +324,7 @@ async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_cur
                 break
         if not replaced:
             saved_sources.append(source)
-            
+
         settings["saved_data_sources"] = saved_sources
         settings["default_data_source_id"] = source_id
         tenant.settings = settings
@@ -236,27 +332,39 @@ async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_cur
 
     return {"status": "success", "message": f"成功挂载数据源: {source_name}", "source_id": source_id}
 
+
 @router.get("/api/data_sources")
 def list_data_sources(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前租户的所有已保存数据源。
+
+    返回数据源列表（过滤敏感字段）和当前默认数据源 ID。
+    """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     settings = tenant.settings if tenant and tenant.settings else {}
-    
+
     saved_sources = settings.get("saved_data_sources", [])
     return {
         "data": [_build_public_source(s) for s in saved_sources],
         "default_data_source_id": settings.get("default_data_source_id", "")
     }
 
+
 @router.post("/api/data_sources/switch")
 def switch_data_source(req: DataSourceSwitchRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    切换到指定的数据源。
+
+    从已保存的数据源列表中查找目标，建立连接并更新默认数据源 ID。
+    """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     if not tenant:
         raise HTTPException(status_code=404, detail="当前企业租户不存在，请联系管理员")
-    
+
     settings = dict(tenant.settings) if tenant and tenant.settings else {}
-    
+
     saved_sources = settings.get("saved_data_sources", [])
     source = next((s for s in saved_sources if s.get("id") == req.source_id), None)
     if not source:
@@ -264,22 +372,29 @@ def switch_data_source(req: DataSourceSwitchRequest, current_user: dict = Depend
 
     _connect_with_source_config(source, tenant_id)
     settings["default_data_source_id"] = source.get("id", "")
-    
+
     tenant.settings = settings
     db.commit()
-    
+
     return {"status": "success", "message": f"已切换到数据源: {source.get('name')}", "active_db": app_state.active_db_names.get(tenant_id, ""), "source_id": source.get("id")}
+
 
 @router.delete("/api/data_sources/{source_id}")
 def delete_data_source(source_id: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    删除指定数据源。
+
+    如果删除的是当前默认数据源，自动切换到第一个可用数据源（如果有的话），
+    否则清空活跃数据源状态。
+    """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    
+
     if not tenant:
         raise HTTPException(status_code=404, detail="当前企业租户不存在")
-    
+
     settings = dict(tenant.settings) if tenant and tenant.settings else {}
-    
+
     saved_sources = settings.get("saved_data_sources", [])
     new_sources = [s for s in saved_sources if s.get("id") != source_id]
     if len(new_sources) == len(saved_sources):
@@ -289,17 +404,19 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
     settings["saved_data_sources"] = new_sources
     if deleted_was_default:
         if new_sources:
+            # 有剩余数据源：自动切换到第一个
             fallback_source = new_sources[0]
             settings["default_data_source_id"] = fallback_source.get("id", "")
             _connect_with_source_config(fallback_source, tenant_id)
         else:
+            # 无剩余数据源：清空状态
             settings["default_data_source_id"] = ""
             app_state.active_db_names[tenant_id] = ""
             app_state.active_db_types[tenant_id] = "sqlite"
 
     tenant.settings = settings
     db.commit()
-    
+
     return {
         "status": "success",
         "message": "数据源已删除",
@@ -311,14 +428,22 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
 
 @router.get("/api/tables")
 async def get_database_tables(current_user: dict = Depends(get_current_user)):
+    """
+    获取当前数据源的所有表列表。
+
+    根据数据库方言执行对应的 information_schema 查询，
+    返回表名、注释、类型（table/view）以及已训练的表的标记。
+    """
     tenant_id = current_user["tenant_id"]
     try:
         tenant_vn = app_state.get_vn(tenant_id)
         dialect = tenant_vn.config.get('dialect', 'sqlite')
         active_db_name = app_state.active_db_names.get(tenant_id, "")
+        # 从 "mysql: database_name" 格式中提取纯数据库名
         db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
-        
+
         tables = []
+        # 根据方言构建对应的查询 SQL
         if dialect == 'mysql':
             sql = f"SELECT TABLE_NAME, TABLE_COMMENT, TABLE_TYPE FROM information_schema.tables WHERE table_schema = '{db_name}' AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND TABLE_NAME NOT LIKE '%_bak%' AND TABLE_NAME NOT LIKE '%_temp%'"
         elif dialect == 'postgresql':
@@ -335,9 +460,11 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
         df = await asyncio.to_thread(tenant_vn.run_sql, sql)
         for _, row in df.iterrows():
             t_name, t_comment, t_type = str(row.iloc[0]), str(row.iloc[1]) if row.iloc[1] else "", str(row.iloc[2])
-            if t_comment.lower() in ["nan", "none", "null"]: t_comment = ""
+            if t_comment.lower() in ["nan", "none", "null"]:
+                t_comment = ""
             tables.append({"name": t_name, "comment": t_comment, "type": "view" if "VIEW" in t_type.upper() else "table"})
-            
+
+        # 从向量库训练数据中提取已训练的表名
         trained_tables = []
         try:
             td = tenant_vn.get_training_data()
@@ -345,13 +472,12 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
                 if 'training_data_type' in td.columns:
                     ddl_df = td[td['training_data_type'] == 'ddl']
                     for ddl in ddl_df['content'].tolist():
-                        # 匹配 `CREATE TABLE 任何非(的字符 (`
-                        # 防止表名带有特殊字符、下划线甚至空格被误伤过滤
+                        # 匹配 CREATE TABLE 表名 ( ... 模式，防止特殊字符误过滤
                         match = re.search(r"CREATE\s+TABLE\s+([^\(]+?)\s*\(", ddl, re.IGNORECASE)
                         if match:
                             t_name = match.group(1).strip(" `\"'[]\n\r\t")
                             trained_tables.append(t_name)
-        except Exception as e:
+        except Exception:
             pass
 
         return {"tables": tables, "trained_tables": trained_tables}
@@ -359,9 +485,20 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=f"拉取失败: {str(e)}")
 
 
-# 训练接口
+# ---- 表结构训练 ----
+
 @router.post("/api/train_tables")
 async def train_selected_tables(req: TrainTablesRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    训练选定表的结构到向量库。
+
+    处理流程：
+    1. 清空该数据源之前的 DDL 训练数据（避免旧表结构残留）
+    2. 按方言查询每张表的列信息（列名、类型、注释）
+    3. 构建 CREATE TABLE DDL 语句并训练到向量库
+
+    训练后 LLM 在生成 SQL 时可通过 RAG 检索到相关表结构。
+    """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     if not tenant:
@@ -371,6 +508,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
     saved_llms = settings.get("saved_llms", [])
     default_id = settings.get("default_llm_id", "")
 
+    # 选择用于训练的 LLM
     target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
     if not target_llm and saved_llms:
         target_llm = saved_llms[0]
@@ -380,10 +518,12 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
 
     def _train():
         tenant_vn = app_state.get_vn(tenant_id)
+        # 使用租户配置的 LLM 而非全局 client
         real_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         tenant_vn.client = real_client
         tenant_vn.config['model'] = target_llm["model"]
 
+        # 注入数据隔离条件
         normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
@@ -391,6 +531,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
             tenant_vn.config['isolation_field_name'] = 'CustomerId'
             tenant_vn.isolation_field_name = 'CustomerId'
 
+        # 清空旧 DDL 训练数据
         training_data = tenant_vn.get_training_data()
         if training_data is not None and not training_data.empty:
             if 'training_data_type' in training_data.columns:
@@ -409,7 +550,9 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         actual_tables_map = {t.lower(): t for t in req.tables}
         table_dict = {t: [] for t in req.tables}
 
+        # 按方言获取表结构
         if dialect == 'sqlite':
+            # SQLite: 使用 PRAGMA table_info 逐表查询字段
             for table_name in req.tables:
                 df_pragma = tenant_vn.run_sql(f"PRAGMA table_info('{table_name}')")
                 cols = []
@@ -421,6 +564,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
                 if cols:
                     table_dict[table_name] = cols
         else:
+            # 其他方言: 查询 information_schema.columns
             if dialect == 'mysql':
                 sql = f"SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE table_schema = '{db_name}' AND TABLE_NAME IN ({table_list_str})"
             elif dialect == 'postgresql':
@@ -438,9 +582,11 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
                 c_name = str(row.iloc[1])
                 c_type = str(row.iloc[2])
                 c_comment = str(row.iloc[3]) if pd.notna(row.iloc[3]) else ""
-                if c_comment.lower() in ["nan", "none", "null"]: c_comment = ""
+                if c_comment.lower() in ["nan", "none", "null"]:
+                    c_comment = ""
                 comment_str = f" -- {c_comment}" if c_comment else ""
 
+                # 表名大小写匹配修正
                 target_t = t
                 if t not in table_dict:
                     if t.lower() in actual_tables_map:
@@ -450,6 +596,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
 
                 table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
 
+        # 构建 DDL 并训练
         trained_count = 0
         for t_name, cols in table_dict.items():
             if not cols:
@@ -470,41 +617,67 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"训练报错: {str(e)}")
 
+
 @router.get("/api/system_settings")
 def get_system_settings(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前租户的系统设置。
+
+    返回完整的 settings JSON，包括 LLM 列表、温度参数、缓存配置、
+    RBAC 策略等。如果尚未设置 default_llm_id，自动补齐为第一个可用 LLM。
+    """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    
+
     settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
     has_llms = len(settings.get("saved_llms", [])) > 0
-    if has_llms and not settings.get("default_llm_id"): 
+    if has_llms and not settings.get("default_llm_id"):
         settings["default_llm_id"] = settings["saved_llms"][0]["id"]
-        
+
     return settings
+
 
 @router.post("/api/system_settings")
 def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    更新当前租户的系统设置。
+
+    仅更新请求中非 None 的字段，支持增量更新。
+    设置变更后，会清除旧的 VN 实例缓存并重新连接数据源，
+    确保新配置（如 LLM 变更）立即生效。
+    """
     tenant_id = current_user["tenant_id"]
     try:
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         if not tenant:
             raise HTTPException(status_code=404, detail="租户实体不存在")
-            
+
         settings = dict(tenant.settings) if tenant.settings else get_default_tenant_settings()
-        
-        if req.temperature is not None: settings["temperature"] = float(req.temperature)
-        if req.temperature_analyze is not None: settings["temperature_analyze"] = float(req.temperature_analyze)
-        if req.temperature_suggest is not None: settings["temperature_suggest"] = float(req.temperature_suggest)
-        if req.context_len is not None: settings["context_len"] = int(req.context_len)
-        if req.max_limit is not None: settings["max_limit"] = int(req.max_limit)
-        if req.timeout is not None: settings["timeout"] = int(req.timeout)
-        if req.rbac_policies is not None: settings["rbac_policies"] = req.rbac_policies
-        if req.saved_llms is not None: settings["saved_llms"] = req.saved_llms
-        if req.default_llm_id is not None: settings["default_llm_id"] = req.default_llm_id
-        
+
+        # 增量更新：仅更新请求中提供的字段
+        if req.temperature is not None:
+            settings["temperature"] = float(req.temperature)
+        if req.temperature_analyze is not None:
+            settings["temperature_analyze"] = float(req.temperature_analyze)
+        if req.temperature_suggest is not None:
+            settings["temperature_suggest"] = float(req.temperature_suggest)
+        if req.context_len is not None:
+            settings["context_len"] = int(req.context_len)
+        if req.max_limit is not None:
+            settings["max_limit"] = int(req.max_limit)
+        if req.timeout is not None:
+            settings["timeout"] = int(req.timeout)
+        if req.rbac_policies is not None:
+            settings["rbac_policies"] = req.rbac_policies
+        if req.saved_llms is not None:
+            settings["saved_llms"] = req.saved_llms
+        if req.default_llm_id is not None:
+            settings["default_llm_id"] = req.default_llm_id
+
         tenant.settings = settings
         db.commit()
-        
+
+        # 设置变更后清除旧 VN 缓存并重新连接
         active_name = app_state.active_db_names.get(tenant_id)
         if tenant_id in app_state.vn_instances:
             del app_state.vn_instances[tenant_id]
@@ -514,10 +687,10 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             default_source_id = tenant.settings.get("default_data_source_id")
             sources = tenant.settings.get("saved_data_sources", [])
             current_source = next((s for s in sources if s.get("id") == default_source_id), None)
-            
+
             if current_source:
                 _connect_with_source_config(current_source, tenant_id)
-            
+
         return {"status": "success", "message": "系统全局配置已生效！"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"配置保存失败: {str(e)}")

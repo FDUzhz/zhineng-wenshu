@@ -1,6 +1,17 @@
 """
-应用指标与健康检查端点。
+应用指标收集与暴露模块。
+
+提供 Prometheus 兼容格式的指标暴露，含：
+- SQL 生成耗时直方图
+- SQL 生成重试轮次计数器
+- 缓存命中率 gauge
+- LLM 调用失败计数器
+- 深度健康检查端点（DB + LLM 连通性）
+
+设计为不依赖 prometheus_client 库的轻量实现，
+指标存储在内存中（最近 1000 条记录）。
 """
+
 import time
 from fastapi import APIRouter, Depends
 
@@ -9,7 +20,11 @@ from core.state import app_state
 
 router = APIRouter()
 
-# Prometheus 风格的指标存储（简化版，不引入 prometheus_client 依赖）
+# 内存指标存储
+# sql_generation_duration_seconds: 保留最近 1000 条耗时记录，用于计算平均值
+# sql_generation_rounds_total: {"轮次数": 计数} 累计计数器
+# cache_hit_total / cache_miss_total: 缓存命中/未命中累加器
+# llm_call_errors_total: {"模型名": 错误次数} 按模型分组的错误计数器
 _metrics_store: dict[str, list] = {
     "sql_generation_duration_seconds": [],
     "sql_generation_rounds_total": {},
@@ -20,32 +35,57 @@ _metrics_store: dict[str, list] = {
 
 
 def record_sql_generation_duration(seconds: float):
+    """
+    记录一次 SQL 生成管线的耗时。
+
+    保留最近 1000 条记录，超过时自动淘汰最旧记录。
+    """
     _metrics_store["sql_generation_duration_seconds"].append(seconds)
-    # keep last 1000
     if len(_metrics_store["sql_generation_duration_seconds"]) > 1000:
         _metrics_store["sql_generation_duration_seconds"] = _metrics_store["sql_generation_duration_seconds"][-1000:]
 
 
 def record_sql_generation_rounds(rounds: int):
+    """
+    记录一次 SQL 生成的重试轮次数。
+
+    按轮次数分组计数，用于观察"几轮内能生成可执行 SQL"的分布。
+    """
     key = str(rounds)
     _metrics_store["sql_generation_rounds_total"][key] = _metrics_store["sql_generation_rounds_total"].get(key, 0) + 1
 
 
 def record_cache_hit():
+    """记录一次缓存命中。"""
     _metrics_store["cache_hit_total"] += 1
 
 
 def record_cache_miss():
+    """记录一次缓存未命中。"""
     _metrics_store["cache_miss_total"] += 1
 
 
 def record_llm_error(model: str):
+    """
+    记录一次 LLM 调用失败。
+
+    Args:
+        model: 发生错误的 LLM 模型名称
+    """
     _metrics_store["llm_call_errors_total"][model] = _metrics_store["llm_call_errors_total"].get(model, 0) + 1
 
 
 @router.get("/api/health")
 def health_check():
-    """深度健康检查：DB + LLM 连通性。"""
+    """
+    深度健康检查端点。
+
+    检查数据库连接（执行 SELECT 1）和 LLM API 连通性，
+    返回各组件状态。
+
+    Returns:
+        dict: {"status": "healthy"|"degraded", "checks": {"database": "ok"|"fail", "llm_api": "ok"|"fail"}}
+    """
     db_ok = False
     try:
         db = SessionLocal()
@@ -76,7 +116,19 @@ def health_check():
 
 @router.get("/metrics")
 def get_metrics():
-    """Prometheus 兼容格式的应用指标。"""
+    """
+    Prometheus 兼容格式的应用指标端点。
+
+    返回包含 HELP/TYPE/数据行的文本格式响应，
+    可用 Prometheus 或兼容的监控系统定期抓取。
+
+    暴露的指标：
+    - sql_generation_duration_seconds (summary): SQL 生成耗时分布
+    - sql_generation_rounds_total (counter): 按轮次的生成计数器
+    - cache_hit_total / cache_miss_total (counter): 缓存命中/未命中数
+    - cache_hit_ratio (gauge): 缓存命中率
+    - llm_call_errors_total (counter): 按模型的 LLM 错误计数
+    """
     lines = []
     now_ms = int(time.time() * 1000)
 

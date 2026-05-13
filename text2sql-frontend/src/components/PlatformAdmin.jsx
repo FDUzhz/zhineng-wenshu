@@ -1,3 +1,14 @@
+/**
+ * 平台管理员专属后台组件。
+ *
+ * 提供 SaaS 平台级别的租户生命周期管理功能：
+ * - 查看所有入驻企业的统计数据（租户数、用户数）
+ * - 新签企业入驻（创建隔离租户 + 超管账号）
+ * - 编辑企业信息（名称、超管账号、密码重置）
+ * - 停用/恢复企业租户（软删除机制，数据保留）
+ *
+ * 仅 platform_admin 角色可访问此组件。
+ */
 import React, { useState, useEffect } from 'react';
 import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col, Popconfirm } from 'antd';
 import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined, EditOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -16,6 +27,12 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
 
+  /**
+   * 从后端拉取全平台租户列表及统计数据。
+   *
+   * 返回数据包含每个租户的 tenant_id、name、root_user、user_count、
+   * llm_configured 状态、is_deleted 软删除标记等。
+   */
   const fetchTenants = async () => {
     setIsLoading(true);
     try {
@@ -32,18 +49,28 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     fetchTenants();
   }, []);
 
+  /**
+   * 创建新租户——同时开辟隔离数据孤岛并分配超管账号。
+   *
+   * 后端会执行：创建 Tenant 记录 + 创建 root_user + 初始化默认设置。
+   */
   const handleCreateTenant = async (values) => {
     try {
       const res = await axios.post(`${API_BASE}/api/platform/create_tenant`, values);
       message.success(res.data.message);
       setIsModalVisible(false);
       form.resetFields();
-      fetchTenants(); // 刷新大盘
+      fetchTenants();
     } catch (error) {
       message.error(error.response?.data?.detail || "开通失败");
     }
   };
 
+  /**
+   * 打开编辑弹窗并预填当前租户信息。
+   *
+   * @param {Object} record - 租户数据行（含 tenant_id, name, root_user 等字段）
+   */
   const handleOpenEdit = (record) => {
     setEditingTenant(record);
     editForm.setFieldsValue({
@@ -54,6 +81,11 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     setIsEditModalVisible(true);
   };
 
+  /**
+   * 提交租户信息更新。
+   *
+   * 密码字段留空表示保持原密码不变，仅当用户输入新密码时才传递。
+   */
   const handleUpdateTenant = async (values) => {
     if (!editingTenant) return;
     try {
@@ -76,6 +108,11 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     }
   };
 
+  /**
+   * 停用企业租户（软删除）。
+   *
+   * 停用后该企业所有用户无法登录，但数据完整保留。可通过恢复操作重新激活。
+   */
   const handleDeleteTenant = async (tenantId) => {
     try {
       const res = await axios.delete(`${API_BASE}/api/platform/tenants/${tenantId}`);
@@ -86,6 +123,11 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     }
   };
 
+  /**
+   * 恢复已停用的企业租户。
+   *
+   * 清除软删除标记，该企业所有用户恢复登录能力。
+   */
   const handleRestoreTenant = async (tenantId) => {
     try {
       const res = await axios.post(`${API_BASE}/api/platform/tenants/${tenantId}/restore`);
@@ -123,15 +165,15 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
           </Col>
         </Row>
 
-        <Card 
-          title="企业客户大盘 (Tenants Management)" 
-          bordered={false} 
+        <Card
+          title="企业客户大盘 (Tenants Management)"
+          bordered={false}
           style={{ borderRadius: 12, boxShadow: '0 2px 8px rgba(0,0,0,0.05)' }}
           extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setIsModalVisible(true)} style={{ background: '#faad14', borderColor: '#faad14', color: '#000', fontWeight: 'bold' }}>新签企业入驻</Button>}
         >
-          <Table 
-            dataSource={tenants} 
-            rowKey="tenant_id" 
+          <Table
+            dataSource={tenants}
+            rowKey="tenant_id"
             loading={isLoading}
             pagination={{ pageSize: 10 }}
             columns={[

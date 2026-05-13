@@ -1,3 +1,13 @@
+"""
+会话与仪表板持久化路由模块。
+
+提供对话记录和仪表板的云端同步 API：
+- 会话 (ChatSession)：存储用户与 AI 的完整对话历史，支持跨设备恢复
+- 仪表板 (Dashboard)：存储图表小部件的布局和数据源配置
+
+所有操作均基于复合主键 (tenant_id, username) 进行租户隔离。
+"""
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import List
@@ -10,22 +20,34 @@ from schemas.payloads import SessionSyncRequest, DashboardSyncRequest
 
 router = APIRouter()
 
+
 # ==========================================
 # 1. 对话记录云端同步 API
 # ==========================================
 
+
 @router.get("/api/sessions")
 def get_sessions(db_name: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前用户在指定数据源下的所有会话列表。
+
+    按更新时间倒序排列，返回前端可直接渲染的结构化数据。
+
+    Args:
+        db_name: 数据源名称（筛选特定数据库下的会话）
+
+    Returns:
+        list[dict]: 含 id, title, messages, timestamp 的会话数组
+    """
     tenant_id = current_user["tenant_id"]
     username = current_user["username"]
-    
+
     sessions = db.query(ChatSession).filter(
         ChatSession.tenant_id == tenant_id,
         ChatSession.username == username,
         ChatSession.db_name == db_name
     ).order_by(ChatSession.updated_at.desc()).all()
-    
-    # 格式化为前端 App.jsx 能直接用的结构
+
     result = []
     for s in sessions:
         result.append({
@@ -36,18 +58,29 @@ def get_sessions(db_name: str, current_user: dict = Depends(get_current_user), d
         })
     return result
 
+
 @router.post("/api/sessions/sync")
 def sync_session(req: SessionSyncRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    同步单个会话到云端。
+
+    若会话 ID 已存在则更新标题和消息，否则创建新会话记录。
+    通过 (id, tenant_id, username) 三元组确保会话归属正确。
+
+    Args:
+        req: 含 id, title, db_name, messages 的会话同步请求
+    """
     tenant_id = current_user["tenant_id"]
     username = current_user["username"]
-    
+
     session_db = db.query(ChatSession).filter(
         ChatSession.id == req.id,
         ChatSession.tenant_id == tenant_id,
         ChatSession.username == username
     ).first()
-    
+
     if not session_db:
+        # 新会话：创建记录
         session_db = ChatSession(
             id=req.id,
             title=req.title,
@@ -59,18 +92,25 @@ def sync_session(req: SessionSyncRequest, current_user: dict = Depends(get_curre
         )
         db.add(session_db)
     else:
+        # 已有会话：更新标题和消息
         session_db.title = req.title
         session_db.messages = req.messages
         session_db.updated_at = datetime.datetime.utcnow()
-        
+
     db.commit()
     return {"status": "success"}
 
+
 @router.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    删除指定会话。
+
+    通过 (id, tenant_id, username) 三重校验确保用户只能删除自己的会话。
+    """
     tenant_id = current_user["tenant_id"]
     username = current_user["username"]
-    
+
     db.query(ChatSession).filter(
         ChatSession.id == session_id,
         ChatSession.tenant_id == tenant_id,
@@ -79,21 +119,32 @@ def delete_session(session_id: str, current_user: dict = Depends(get_current_use
     db.commit()
     return {"status": "success"}
 
+
 # ==========================================
 # 2. 数据看板云端同步 API
 # ==========================================
 
+
 @router.get("/api/dashboards")
 def get_dashboards(db_name: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前用户在指定数据源下的所有仪表板。
+
+    Args:
+        db_name: 数据源名称
+
+    Returns:
+        list[dict]: 含 id, name, items 的仪表板数组
+    """
     tenant_id = current_user["tenant_id"]
     username = current_user["username"]
-    
+
     dashboards = db.query(Dashboard).filter(
         Dashboard.tenant_id == tenant_id,
         Dashboard.username == username,
         Dashboard.db_name == db_name
     ).all()
-    
+
     result = []
     for d in dashboards:
         result.append({
@@ -103,26 +154,38 @@ def get_dashboards(db_name: str, current_user: dict = Depends(get_current_user),
         })
     return result
 
+
 @router.post("/api/dashboards/sync")
 def sync_dashboards(db_name: str, req: List[DashboardSyncRequest], current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    批量同步仪表板到云端。
+
+    采用对比更新策略：
+    - 前端传来的仪表板：更新已有或创建新记录
+    - 前端未包含的已有仪表板：删除（前端已移除）
+
+    此策略确保前端为单一数据源，避免版本冲突。
+    """
     tenant_id = current_user["tenant_id"]
     username = current_user["username"]
-    
-    # 商业级同步策略：对比更新，多余的删除
+
+    # 获取当前已有的所有仪表板
     existing = db.query(Dashboard).filter(
         Dashboard.tenant_id == tenant_id,
         Dashboard.username == username,
         Dashboard.db_name == db_name
     ).all()
     existing_ids = {d.id: d for d in existing}
-    
+
     req_ids = set()
     for d_req in req:
         req_ids.add(d_req.id)
         if d_req.id in existing_ids:
+            # 更新已有仪表板
             existing_ids[d_req.id].name = d_req.name
             existing_ids[d_req.id].items = d_req.items
         else:
+            # 创建新仪表板
             new_d = Dashboard(
                 id=d_req.id,
                 name=d_req.name,
@@ -132,11 +195,11 @@ def sync_dashboards(db_name: str, req: List[DashboardSyncRequest], current_user:
                 items=d_req.items
             )
             db.add(new_d)
-            
-    # 删除前端已经删掉的看板
+
+    # 删除前端已移除的仪表板
     for e_id, e_obj in existing_ids.items():
         if e_id not in req_ids:
             db.delete(e_obj)
-            
+
     db.commit()
     return {"status": "success"}

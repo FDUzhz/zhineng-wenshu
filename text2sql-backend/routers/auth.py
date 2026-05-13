@@ -1,10 +1,16 @@
+"""
+认证与用户管理路由模块。
+
+提供登录鉴权、用户 CRUD、租户管理（平台管理员）等核心认证功能。
+所有非平台级接口均自动绑定当前用户的 tenant_id，确保租户隔离。
+"""
+
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
 from schemas.payloads import LoginRequest, RoleUpdateRequest, AddUserRequest, CreateTenantRequest, UpdateTenantRequest
 from core.security import create_access_token, get_current_user
 
-# 引入数据库核心引擎与实体模型
 from core.db import get_db
 from core.models import User, Tenant, ChatSession, Dashboard
 
@@ -12,6 +18,18 @@ router = APIRouter()
 
 
 def _tenant_deleted_meta(tenant: Tenant):
+    """
+    读取租户的软删除状态元数据。
+
+    从 Tenant.settings JSON 字段中提取 is_deleted 和 deleted_at 标记，
+    用于登录拦截和管理界面展示。
+
+    Args:
+        tenant: 租户 ORM 实例
+
+    Returns:
+        tuple[bool, str|None]: (是否已删除, 删除时间 ISO 字符串)
+    """
     settings = tenant.settings if tenant and tenant.settings else {}
     is_deleted = bool(settings.get("is_deleted", False))
     deleted_at = settings.get("deleted_at")
@@ -20,6 +38,17 @@ def _tenant_deleted_meta(tenant: Tenant):
 
 @router.post("/api/login")
 async def system_login(req: LoginRequest, db: Session = Depends(get_db)):
+    """
+    系统登录接口。
+
+    鉴权逻辑：
+    - 平台管理员 (xiaofeng_admin) 统一按 SYSTEM 租户鉴权
+    - 普通租户用户通过 tenant_id + username 精确定位，避免跨企业同名歧义
+    - 已停用企业（软删除）的用户禁止登录
+
+    Returns:
+        dict: 含 access_token、username、role、tenant_id 的登录响应
+    """
     # 平台管理员账号允许填写或留空 tenant_id，统一按 SYSTEM 租户鉴权
     if req.username == "xiaofeng_admin":
         user = db.query(User).filter(
@@ -56,57 +85,72 @@ async def system_login(req: LoginRequest, db: Session = Depends(get_db)):
         "username": user.username,
         "role": user.role,
         "tenant_id": user.tenant_id,
-        "access_token": access_token  
+        "access_token": access_token
     }
+
 
 @router.get("/api/users")
 async def get_system_users(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前租户的所有用户列表。
+
+    自动从 JWT Token 提取 tenant_id，仅返回本企业范围内的用户。
+    """
     tenant_id = current_user["tenant_id"]
-    # 只查询属于当前企业的用户
     users = db.query(User).filter(User.tenant_id == tenant_id).all()
     return [{"username": u.username, "role": u.role} for u in users]
 
 
 @router.put("/api/users/{username}/role")
 async def update_user_role(username: str, req: RoleUpdateRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    修改指定用户的角色。
+
+    使用复合主键 (tenant_id, username) 精确定位目标用户。
+    禁止降级初始超级管理员 (admin)。
+    """
     tenant_id = current_user["tenant_id"]
-    
-    # 【改进】同时过滤 tenant_id 和 username（因为主键现在是复合的）
+
+    # 同时过滤 tenant_id 和 username（复合主键定位）
     target_user = db.query(User).filter(
         User.username == username,
         User.tenant_id == tenant_id
     ).first()
-    
+
     if not target_user:
         raise HTTPException(status_code=404, detail="用户不存在或无权修改")
-        
+
+    # 保护初始 admin 账号不被降级
     if username == "admin" and req.role != "admin":
         raise HTTPException(status_code=403, detail="无法降级初始超级管理员")
-        
+
     target_user.role = req.role
-    db.commit() # 提交到数据库
-    
+    db.commit()
+
     return {"status": "success", "message": f"成功将 {username} 的权限修改为 {req.role}"}
 
 
 @router.post("/api/users")
 async def add_system_user(req: AddUserRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
-    real_tenant_id = current_user["tenant_id"] 
-    
-    # 【改进】只检查当前企业内是否存在该用户名，而不是全局检查
-    # 这样不同企业可以拥有相同的用户名
+    """
+    向当前租户添加新用户。
+
+    用户名仅需在本租户内唯一，不同租户可使用相同用户名。
+    """
+    real_tenant_id = current_user["tenant_id"]
+
+    # 只检查当前企业内是否存在该用户名（而非全局检查）
     existing_user = db.query(User).filter(
         User.username == req.username,
         User.tenant_id == real_tenant_id
     ).first()
-    
+
     if existing_user:
         raise HTTPException(
-            status_code=400, 
+            status_code=400,
             detail=f"账号名 [{req.username}] 在本企业内已存在。请使用其他账号名。"
         )
-        
-    # 创建新用户并写入数据库
+
     new_user = User(
         username=req.username,
         password_hash=req.password,
@@ -114,27 +158,34 @@ async def add_system_user(req: AddUserRequest, current_user: dict = Depends(get_
         tenant_id=real_tenant_id
     )
     db.add(new_user)
-    db.commit() # 落地到硬盘
-    
+    db.commit()
+
     return {"status": "success", "message": f"欢迎新成员！用户 {req.username} 已成功入库"}
+
 
 # ===================================================================
 # SaaS 平台运营 API (仅限 platform_admin 角色调用)
 # ===================================================================
 
+
 @router.get("/api/platform/tenants")
 async def get_all_tenants(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取所有租户列表（平台管理员专属）。
+
+    返回每个租户的用户数、管理员账号、LLM 配置状态及软删除状态。
+    """
     if current_user.get("role") != "platform_admin":
         raise HTTPException(status_code=403, detail="越权访问：该接口仅限平台超级管理员调用")
 
     tenants = db.query(Tenant).filter(Tenant.id != "SYSTEM").all()
     tenant_list = []
-    
+
     for t in tenants:
         users = db.query(User).filter(User.tenant_id == t.id).all()
         root_user = next((u.username for u in users if u.role == "admin"), "无")
         llm_configured = len(t.settings.get("saved_llms", [])) > 0 if t.settings else False
-        
+
         is_deleted, deleted_at = _tenant_deleted_meta(t)
 
         tenant_list.append({
@@ -146,19 +197,25 @@ async def get_all_tenants(current_user: dict = Depends(get_current_user), db: Se
             "is_deleted": is_deleted,
             "deleted_at": deleted_at
         })
-        
+
     return {"status": "success", "data": tenant_list}
+
 
 @router.post("/api/platform/create_tenant")
 async def create_new_tenant(req: CreateTenantRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    创建新租户（平台管理员专属）。
+
+    同步创建租户实体及其超级管理员账号，配置默认的 LLM 和 RBAC 设置。
+    """
     if current_user.get("role") != "platform_admin":
         raise HTTPException(status_code=403, detail="越权访问：该接口仅限平台超级管理员调用")
-        
+
     if db.query(Tenant).filter(Tenant.id == req.new_tenant_id).first():
         raise HTTPException(status_code=400, detail="该企业标识已存在，请换一个")
-    
+
     from core.config import get_default_tenant_settings
-    
+
     # 1. 创建租户实体
     new_tenant = Tenant(
         id=req.new_tenant_id,
@@ -166,20 +223,20 @@ async def create_new_tenant(req: CreateTenantRequest, current_user: dict = Depen
         settings=get_default_tenant_settings()
     )
     db.add(new_tenant)
-    
+
     # 2. 创建该租户的超级管理员
     new_root_user = User(
         username=req.root_username,
         password_hash=req.root_password,
-        role="admin", 
+        role="admin",
         tenant_id=req.new_tenant_id
     )
     db.add(new_root_user)
-    
-    db.commit() # 强一致性提交事务
-        
+
+    db.commit()
+
     return {
-        "status": "success", 
+        "status": "success",
         "message": f"企业 [{req.new_tenant_id}] 已成功开通！"
     }
 
@@ -191,6 +248,12 @@ async def update_tenant(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    """
+    更新租户信息（平台管理员专属）。
+
+    支持修改企业名称、管理员用户名和密码。
+    管理员用户名变更时自动同步更新 ChatSession 和 Dashboard 中的引用。
+    """
     if current_user.get("role") != "platform_admin":
         raise HTTPException(status_code=403, detail="越权访问：该接口仅限平台超级管理员调用")
 
@@ -214,6 +277,7 @@ async def update_tenant(
         if not root_user:
             raise HTTPException(status_code=404, detail="该企业未找到管理员账号")
 
+        # 检查新用户名是否已存在
         duplicated = db.query(User).filter(
             User.tenant_id == tenant_id,
             User.username == target_username
@@ -258,6 +322,12 @@ async def delete_tenant(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    """
+    停用租户（软删除，平台管理员专属）。
+
+    通过设置 Tenant.settings 中的 is_deleted 标记实现软删除，
+    保留数据以便后续恢复。
+    """
     if current_user.get("role") != "platform_admin":
         raise HTTPException(status_code=403, detail="越权访问：该接口仅限平台超级管理员调用")
 
@@ -286,6 +356,11 @@ async def restore_tenant(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    """
+    恢复已停用的租户（平台管理员专属）。
+
+    清除 is_deleted 标记和 deleted_at 时间戳，使租户恢复可用状态。
+    """
     if current_user.get("role") != "platform_admin":
         raise HTTPException(status_code=403, detail="越权访问：该接口仅限平台超级管理员调用")
 

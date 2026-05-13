@@ -1,7 +1,24 @@
+/**
+ * 主工作区组件——AI 数据探索的核心交互界面。
+ *
+ * 负责管理用户与 AI 的完整对话流程：
+ * - SSE 流式对话：通过 fetch + ReadableStream 消费后端 /api/ask 的 Server-Sent Events
+ * - 动态进度显示：实时展示"正在连接 AI 引擎/读取表结构/生成 SQL/执行查询"等阶段
+ * - 深度思考面板：折叠式展示 AI 的思考过程（业务意图→取数步骤→技术映射）
+ * - 上下文 Token 仪表盘：估算并可视化当前会话的 Token 占用量
+ * - 回答后操作工具栏：重新生成、点赞/点踩、存入知识库、提炼业务规则、AI 深度分析
+ * - 图表推送到看板：将当前回答的图表/数据推送到指定看板
+ * - 推荐问题系统：AI 根据数据源结构自动生成探索建议
+ *
+ * SSE 流式协议说明：
+ * data: {"type": "progress", "msg": "..."}    -- 阶段进度更新
+ * data: {"type": "done", "data": {...}}       -- 最终结果
+ * data: {"type": "error", "msg": "..."}       -- 错误信息
+ */
 import React, { useState, useEffect, useRef } from 'react';
 import { Input, Button, Spin, Modal, Checkbox,
   Divider, message, Tag, Space, Tooltip, Progress, Tabs } from 'antd';
-import { 
+import {
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
   LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined,
@@ -11,10 +28,19 @@ import ResultPanel from './ResultPanel';
 import ReactMarkdown from 'react-markdown';
 import API_BASE from '../config';
 
+/**
+ * 深度思考折叠面板组件。
+ *
+ * 用于展示 AI 生成 SQL 前的思考链（thought_process），
+ * 点击标题栏可展开/收起，首次收到思考内容时自动展开。
+ *
+ * @param {string} thoughtText - AI 思考过程的 Markdown 文本
+ */
 const DeepThink = ({ thoughtText }) => {
   const [expanded, setExpanded] = useState(false);
   const prevContent = useRef(thoughtText);
 
+  // 首次收到思考内容时自动展开
   useEffect(() => {
     if (thoughtText && !prevContent.current) {
       setExpanded(true);
@@ -68,12 +94,30 @@ const DeepThink = ({ thoughtText }) => {
   );
 };
 
-export default function MainWorkspace({ 
-  currentDb, 
+/**
+ * MainWorkspace 主组件。
+ *
+ * Props:
+ * @param {string}          currentDb       - 当前连接的数据库名称
+ * @param {string}          activeSessionId - 当前活跃会话 ID
+ * @param {Array}           messages        - 当前会话的消息数组
+ * @param {Function}        setMessages     - 更新消息数组的回调
+ * @param {Array}           dashboards      - 所有看板数据
+ * @param {Function}        setDashboards   - 更新看板数据的回调
+ * @param {string|null}     targetMsgId     - 需要高亮跳转的目标消息 ID
+ * @param {Function}        setTargetMsgId  - 清除高亮目标的回调
+ * @param {number}          contextLen      - 携带的历史对话轮数
+ * @param {boolean}         canViewSql      - 是否有权查看 SQL
+ * @param {boolean}         canEditSql      - 是否有权编辑并重新执行 SQL
+ * @param {string}          myLlmId         - 当前使用的 LLM 配置 ID
+ * @param {Object}          currentUser     - 当前登录用户信息
+ */
+export default function MainWorkspace({
+  currentDb,
   activeSessionId,
-  messages, 
-  setMessages, 
-  dashboards = [], 
+  messages,
+  setMessages,
+  dashboards = [],
   setDashboards,
   targetMsgId,
   setTargetMsgId,
@@ -87,6 +131,10 @@ export default function MainWorkspace({
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [loadingTextMap, setLoadingTextMap] = useState({});
 
+  /**
+   * 会话消息为空且已连接数据库时，自动拉取 AI 生成的推荐问题列表。
+   * 切换到有消息的会话时清空推荐，防止旧数据残留闪烁。
+   */
   useEffect(() => {
     if (messages.length === 0 && currentDb && currentDb !== "未连接数据库") {
       const fetchSuggestions = async () => {
@@ -94,8 +142,7 @@ export default function MainWorkspace({
         try {
           const currentTenant = currentUser?.tenant_id || 'default_tenant';
           const res = await axios.get(`${API_BASE}/api/suggestions?llm_id=${myLlmId}&tenant_id=${currentTenant}`);
-          
-          // 兼容后端返回 `{ status: "success", data: [...] }` 或直接返回数组
+
           let remoteData = [];
           if (Array.isArray(res.data)) {
             remoteData = res.data;
@@ -112,7 +159,6 @@ export default function MainWorkspace({
       };
       fetchSuggestions();
     } else if (messages.length > 0) {
-      // 切到有消息的会话时，主动清空推荐，防止切回新会话时出现旧数据残留闪烁
       setDynamicSuggestions([]);
     }
   }, [messages.length, currentDb, myLlmId, activeSessionId]);
@@ -133,12 +179,21 @@ export default function MainWorkspace({
   const [newDbName, setNewDbName] = useState('');
   const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
 
+  /**
+   * 格式化耗时显示。
+   *
+   * >= 1 秒显示两位小数秒，< 1 秒显示毫秒。
+   *
+   * @param {number|null} seconds - 耗时秒数
+   * @returns {string} 格式化后的耗时字符串
+   */
   const formatElapsedTime = (seconds) => {
     if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return '';
     const value = Number(seconds);
     return value >= 1 ? `${value.toFixed(2)}s` : `${Math.round(value * 1000)}ms`;
   };
 
+  // 构建发送给 AI 的上下文文本，包含最近 N 轮对话和最后一条 AI 生成的 SQL
   const recentMessages = messages.slice(-contextLen);
   let activeContextText = '';
   recentMessages.forEach(m => {
@@ -147,38 +202,44 @@ export default function MainWorkspace({
   });
   activeContextText += `基于上述上下文，请回答当前最新问题: ${inputValue}`;
 
-  // 使用系统自学习的系数进行乘法运算
-  const baseTextTokens = Math.ceil(activeContextText.length * 1.0); 
-  const estimatedTokens = baseTextTokens + ragOffset; 
-  
-  const maxTokens = 8000; 
+  // Token 用量估算（基础文本 + RAG 隐藏偏移量）
+  const baseTextTokens = Math.ceil(activeContextText.length * 1.0);
+  const estimatedTokens = baseTextTokens + ragOffset;
+
+  const maxTokens = 8000;
   const contextPercent = Math.min(100, Math.round((estimatedTokens / maxTokens) * 100));
   const progressColor = contextPercent > 90 ? '#ff4d4f' : contextPercent > 60 ? '#faad14' : '#52c41a';
 
+  /**
+   * 当设置 targetMsgId 时，滚动到目标消息并应用高亮闪烁动画。
+   * 高亮背景色在 1 秒后自动消退。
+   */
   useEffect(() => {
     if (targetMsgId) {
       setTimeout(() => {
         const el = document.getElementById(`msg-${targetMsgId}`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          // 加上过渡动画
           el.style.transition = 'background-color 0.8s ease';
-          // 设置高亮蓝
-          el.style.backgroundColor = '#e6f4ff'; 
-          
-          // 1 秒后，直接清空行内样式，让它完美回退到 CSS 默认状态
+          el.style.backgroundColor = '#e6f4ff';
+
           setTimeout(() => {
-            el.style.backgroundColor = ''; 
+            el.style.backgroundColor = '';
           }, 1000);
         }
-        setTargetMsgId(null); 
+        setTargetMsgId(null);
       }, 100);
     }
   }, [targetMsgId, setTargetMsgId]);
 
+  /**
+   * 平滑滚动到消息列表底部。
+   *
+   * 使用 requestAnimationFrame 实现 Ease-Out 缓动曲线（quartic-out），
+   * 动画时长 800ms。若找不到消息容器则回退到 scrollIntoView。
+   */
   const scrollToBottom = () => {
     setTimeout(() => {
-      // 获取包裹聊天气泡的那个滚动容器
       const container = document.querySelector('.message-list');
 
       if (container) {
@@ -186,7 +247,6 @@ export default function MainWorkspace({
         const startScroll = container.scrollTop;
         const distance = targetScroll - startScroll;
 
-        // 这里设置为 800 毫秒 (0.8秒)。数字越大越慢
         const duration = 800;
         let startTime = null;
 
@@ -195,12 +255,11 @@ export default function MainWorkspace({
           const timeElapsed = currentTime - startTime;
           const progress = Math.min(timeElapsed / duration, 1);
 
-          // 缓动曲线算法 (Ease-Out)：起步略快，快到终点时极其缓慢、柔和地停下
+          // Ease-Out 缓动曲线：起步略快，终点缓慢停下
           const easeProgress = 1 - Math.pow(1 - progress, 4);
 
           container.scrollTop = startScroll + distance * easeProgress;
 
-          // 如果还没到达设定时间，继续下一帧动画
           if (timeElapsed < duration) {
             requestAnimationFrame(animation);
           }
@@ -208,57 +267,68 @@ export default function MainWorkspace({
 
         requestAnimationFrame(animation);
       } else {
-        // 兜底方案
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
       }
     }, 100);
   };
 
+  // 新消息到达时自动滚动到底部（非跳转模式下）
   useEffect(() => {
-    // 在明确没有执行跳转任务时，才允许滚到底部
     if (!targetMsgId) {
       scrollToBottom();
     }
   }, [messages.length]);
 
+  // 独立监听 targetMsgId，确保图表居中显示
   useEffect(() => {
     if (targetMsgId) {
       setTimeout(() => {
         const el = document.getElementById(`msg-${targetMsgId}`);
         if (el) {
-          // block: 'center' 会让图表居中在屏幕上
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
           el.style.transition = 'background-color 0.8s ease';
           el.style.backgroundColor = '#e6f4ff';
           setTimeout(() => { el.style.backgroundColor = ''; }, 1000);
         }
-        // 高亮完成后，把 ID 清空，不触发任何其他滚动
         setTargetMsgId(null);
       }, 200);
     }
-  }, [targetMsgId]); // 依赖项仅为 targetMsgId
+  }, [targetMsgId]);
 
-  // 监听 activeSessionId，只要切换了左侧的对话，就把 RAG 预估补偿值清零
+  // 切换会话时清零 RAG Token 偏移量
   useEffect(() => {
     setRagOffset(0);
   }, [activeSessionId]);
 
+  /**
+   * 发送消息到 AI 并处理 SSE 流式响应。
+   *
+   * 完整流程：
+   * 1. 构造包含历史上下文的消息数组
+   * 2. 通过 fetch 发送 POST 到 /api/ask，设置 AbortController 支持取消
+   * 3. 使用 ReadableStream + TextDecoder 逐行解析 SSE 事件
+   * 4. 根据 event.type 处理 progress / done / error 三种事件
+   * 5. done 事件中提取所有结果数据（SQL/数据/图表/思考过程/Token 用量等）并更新消息列表
+   * 6. 异常时根据错误类型生成友好的系统消息
+   *
+   * @param {string}  text            - 发送的文本内容，默认使用 inputValue
+   * @param {Array}   historyOverride - 可选的历史覆盖（用于重新编辑发送场景）
+   * @param {boolean} isForced        - 是否强制刷新（跳过缓存）
+   */
   const handleSend = async (text = null, historyOverride = null, isForced = false) => {
     const query = text || inputValue;
     if (!query.trim()) return;
 
     const currentHistory = historyOverride !== null ? historyOverride : messages;
     const newMessages = [...currentHistory, { id: Date.now(), role: 'user', content: query }];
-    
+
     setMessages(newMessages);
     setInputValue('');
 
     const reqSessionId = activeSessionId;
-    setLoadingMap(prev => ({ ...prev, [reqSessionId]: true })); // 开启当前会话的 loading
+    setLoadingMap(prev => ({ ...prev, [reqSessionId]: true }));
 
-    // ==========================================
-    // 动态进度：后端通过 SSE 推送实时进度
-    // ==========================================
+    // SSE 动态进度文本
     setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在连接 AI 引擎…" }));
 
     if (abortControllerRef.current) {
@@ -304,7 +374,7 @@ export default function MainWorkspace({
         throw new Error(errMsg);
       }
 
-      // 读取 SSE 流
+      // 逐行解析 SSE 流
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -346,7 +416,7 @@ export default function MainWorkspace({
                 mode
               } = data;
 
-              // 自动校准 Token 估算系数
+              // 自动校准 Token 估算系数：真实用量减去文本估算值 = RAG 隐藏开销
               if (real_usage && sentTextLength > 0) {
                 const expectedTextTokens = Math.ceil(sentTextLength * 1.0);
                 const hiddenRagTokens = Math.max(0, real_usage - expectedTextTokens);
@@ -410,6 +480,9 @@ export default function MainWorkspace({
     }
   };
 
+  /**
+   * 手动停止正在进行的 AI 生成（通过 AbortController 取消 fetch）。
+   */
   const handleStop = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -417,16 +490,22 @@ export default function MainWorkspace({
     }
   };
 
+  /**
+   * 提交编辑后的用户消息——截断到该消息之前的历史并重新发送。
+   */
   const handleEditSubmit = (msgId) => {
     if (!editContent.trim()) return;
     const msgIndex = messages.findIndex(m => m.id === msgId);
     if (msgIndex === -1) return;
-    
+
     const newHistory = messages.slice(0, msgIndex);
     setEditingMsgId(null);
     handleSend(editContent, newHistory);
   };
 
+  /**
+   * 复制文本到剪贴板（兼容不支持 Clipboard API 的旧浏览器）。
+   */
   const handleCopyText = async (text) => {
     const content = String(text || '').trim();
     if (!content) {
@@ -454,15 +533,21 @@ export default function MainWorkspace({
     }
   };
 
+  /**
+   * 以同一用户问题重新生成 AI 回答（强制刷新，跳过缓存）。
+   */
   const handleRegenerate = (systemMsgId) => {
     const msgIndex = messages.findIndex(m => m.id === systemMsgId);
-    if (msgIndex <= 0) return; 
+    if (msgIndex <= 0) return;
     const userMsg = messages[msgIndex - 1];
     if (userMsg.role !== 'user') return;
     const newHistory = messages.slice(0, msgIndex - 1);
     handleSend(userMsg.content, newHistory, true);
   };
 
+  /**
+   * 将当前问答对存入向量知识库，作为 Few-Shot 示例提升未来查询准确率。
+   */
   const handleSaveToKB = async (systemMsgId) => {
     const msgIndex = messages.findIndex(m => m.id === systemMsgId);
     if (msgIndex <= 0) return;
@@ -485,6 +570,13 @@ export default function MainWorkspace({
     }
   };
 
+  /**
+   * 调用 AI 对当前查询结果进行深度分析。
+   *
+   * 支持两种模式：
+   * - 简单模式：将 data 字段中前 50 条数据发送给 /api/analyze
+   * - 复杂多维度模式：将 sub_results 数组发送给 /api/analyze 进行跨维度整合分析
+   */
   const handleAnalyzeData = async (systemMsgId) => {
     const msgIndex = messages.findIndex(m => m.id === systemMsgId);
     if (msgIndex === -1) return;
@@ -531,7 +623,7 @@ export default function MainWorkspace({
     }
 
     const analysisQuery = "请结合业务背景，对上方的数据结果进行深度总结与分析。";
-    const userMsgId = Date.now(); // 固定下 ID
+    const userMsgId = Date.now();
     const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
     setMessages(newMessages);
     setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
@@ -543,31 +635,37 @@ export default function MainWorkspace({
         llm_id: myLlmId
       });
 
-      const finalMessages = newMessages.map(m => 
+      const finalMessages = newMessages.map(m =>
         m.id === userMsgId ? { ...m, tokens: response.data.token_usage?.user } : m
       );
-      setMessages([...finalMessages, { 
-        id: Date.now() + 1, 
-        role: 'system', 
+      setMessages([...finalMessages, {
+        id: Date.now() + 1,
+        role: 'system',
         message: response.data.insight || response.data.message,
-        tokens: response.data.token_usage?.ai // <--- 新增分析结果的 AI Token
+        tokens: response.data.token_usage?.ai
       }]);
     } catch (error) {
-      setMessages([...newMessages, { 
-        id: Date.now() + 1, 
-        role: 'system', 
-        message: `AI 数据洞察生成失败: ${error.message}` 
+      setMessages([...newMessages, {
+        id: Date.now() + 1,
+        role: 'system',
+        message: `AI 数据洞察生成失败: ${error.message}`
       }]);
     } finally {
       setLoadingMap(prev => ({ ...prev, [activeSessionId]: false }));
     }
   };
 
+  /**
+   * 从对话历史中自动提炼可复用的业务规则。
+   *
+   * 调用后端 /api/extract_rule 接口，LLM 阅读上下文后
+   * 自动识别业务术语定义（如"高价值客户"的判定标准），
+   * 存入向量库供后续查询检索。
+   */
   const handleExtractRule = async (systemMsgId) => {
     const msgIndex = messages.findIndex(m => m.id === systemMsgId);
     if (msgIndex === -1) return;
 
-    // 截取到当前消息为止的历史上下文，发给后端分析
     const historyToAnalyze = messages.slice(0, msgIndex + 1);
 
     const hide = message.loading('AI 正在深度阅读上下文，提炼业务规则...', 0);
@@ -575,28 +673,27 @@ export default function MainWorkspace({
       const res = await axios.post(`${API_BASE}/api/extract_rule`, {
         history: historyToAnalyze,
         llm_id: myLlmId,
-        username: currentUser?.username || 'default_user', 
+        username: currentUser?.username || 'default_user',
         scope: 'personal',
         tenant_id: currentUser?.tenant_id || 'default_tenant'
       });
       hide();
 
       const extractedRules = res.data.rules || [];
-      
+
       if (extractedRules.length === 0) {
         message.info("上下文中没有检测到明确的业务规则定义。");
       } else {
-        // 构建优雅的多行弹窗提示
         Modal.success({
           title: `提炼成功！AI 已独立保存了 ${extractedRules.length} 条业务规则`,
           content: (
             <div style={{ marginTop: '16px', maxHeight: '300px', overflowY: 'auto' }}>
               {extractedRules.map((rule, idx) => (
-                <div key={idx} style={{ 
-                  padding: '10px 14px', 
-                  backgroundColor: '#f6ffed', 
-                  border: '1px solid #b7eb8f', 
-                  borderRadius: '6px', 
+                <div key={idx} style={{
+                  padding: '10px 14px',
+                  backgroundColor: '#f6ffed',
+                  border: '1px solid #b7eb8f',
+                  borderRadius: '6px',
                   marginBottom: '10px',
                   color: '#389e0d'
                 }}>
@@ -617,6 +714,9 @@ export default function MainWorkspace({
     }
   };
 
+  /**
+   * SQL 编辑后数据更新回调——同步更新消息中的 sql/data/chart_suggestion。
+   */
   const handleDataUpdate = (msgId, newSql, newData, newChartType) => {
     const updatedMessages = messages.map(msg =>
       msg.id === msgId ? { ...msg, sql: newSql, data: newData, chart_suggestion: newChartType } : msg
@@ -624,6 +724,9 @@ export default function MainWorkspace({
     setMessages(updatedMessages);
   };
 
+  /**
+   * 复杂查询子任务数据更新回调。
+   */
   const handleSubDataUpdate = (msgId, updatedSubResults) => {
     const updatedMessages = messages.map(msg =>
       msg.id === msgId ? { ...msg, sub_results: updatedSubResults } : msg
@@ -631,6 +734,9 @@ export default function MainWorkspace({
     setMessages(updatedMessages);
   };
 
+  /**
+   * 思考过程文本更新回调（用于流式追加 thought_process）。
+   */
   const handleThoughtProcessUpdate = (msgId, text) => {
     const updatedMessages = messages.map(msg =>
       msg.id === msgId ? { ...msg, thought_process: text } : msg
@@ -638,13 +744,22 @@ export default function MainWorkspace({
     setMessages(updatedMessages);
   };
 
+  /**
+   * 图表类型变更回调。
+   */
   const handleChartTypeChange = (msgId, newChartType) => {
-    const updatedMessages = messages.map(msg => 
+    const updatedMessages = messages.map(msg =>
       msg.id === msgId ? { ...msg, chart_suggestion: newChartType } : msg
     );
     setMessages(updatedMessages);
   };
 
+  /**
+   * 处理用户对 AI 回答的反馈（点赞/点踩）。
+   *
+   * 点赞：系统固化该正确逻辑用于后续优化
+   * 点踩：系统即时抹除对应的错误记忆
+   */
   const handleAnswerFeedback = async (systemMsgId, feedbackType) => {
     const msgIndex = messages.findIndex(m => m.id === systemMsgId);
     if (msgIndex <= 0) return;
@@ -653,7 +768,7 @@ export default function MainWorkspace({
     const userMsg = messages[msgIndex - 1];
     if (!systemMsg || !userMsg || userMsg.role !== 'user') return;
 
-    const updatedMessages = messages.map(msg => 
+    const updatedMessages = messages.map(msg =>
       msg.id === systemMsgId ? { ...msg, feedback: feedbackType } : msg
     );
     setMessages(updatedMessages);
@@ -676,6 +791,9 @@ export default function MainWorkspace({
     }
   };
 
+  /**
+   * 打开推送图表到看板的弹窗。
+   */
   const handleOpenPushModal = (msg) => {
     setMsgToPush(msg);
     setSelectedDashboards([]);
@@ -683,6 +801,16 @@ export default function MainWorkspace({
     setIsPushModalVisible(true);
   };
 
+  /**
+   * 确认将图表推送到选中的看板或新看板。
+   *
+   * 根据图表类型和数据量自动计算卡片尺寸：
+   * - 纯文本/表格：2x1 网格单位
+   * - 小数据集（≤6 条）：2x2
+   * - 大数据集（>15 条）：4x2
+   *
+   * 同时记录 originalQuestion 以供后续"复活"图表时恢复用户原问题。
+   */
   const handleConfirmPush = () => {
     if (selectedDashboards.length === 0 && !newDbName.trim()) {
       return message.warning("请至少选择一个已有看板，或输入新看板的名称！");
@@ -690,13 +818,13 @@ export default function MainWorkspace({
 
     const isText = msgToPush.chart_suggestion === 'text_only' || msgToPush.chart_suggestion === 'table';
     const dataLength = msgToPush.data ? msgToPush.data.length : 0;
-    
+
     let widgetW = 6;
     let widgetH = 2;
 
     if (isText) {
-      widgetW = 2; 
-      widgetH = 1; 
+      widgetW = 2;
+      widgetH = 1;
     } else {
       if (dataLength > 15) {
         widgetW = 4;
@@ -710,8 +838,7 @@ export default function MainWorkspace({
       }
     }
 
-    // 直接用 App 传进来的真实 ID
-    let currentSessionId = activeSessionId; 
+    let currentSessionId = activeSessionId;
     let chartTitle = msgToPush.title;
     let originalQuestion = "分析看盘图表";
 
@@ -719,12 +846,12 @@ export default function MainWorkspace({
     if (msgIndex !== -1) {
       for (let i = msgIndex - 1; i >= 0; i--) {
         if (messages[i].role === 'user') {
-          originalQuestion = messages[i].content; // 1. 强制记录原话
+          originalQuestion = messages[i].content;
 
           if (!chartTitle) {
-            chartTitle = messages[i].content; // 2. 如果碰巧大模型没给标题，就用原话兜底做标题
+            chartTitle = messages[i].content;
           }
-          break; // 找到最近的一句提问就停止寻找
+          break;
         }
       }
     }
@@ -737,7 +864,7 @@ export default function MainWorkspace({
     updatedDashboards = updatedDashboards.map(db => {
       if (selectedDashboards.includes(db.id)) {
         const newWidget = {
-          id: `${newWidgetIdBase}_${db.id}`, 
+          id: `${newWidgetIdBase}_${db.id}`,
           title: chartTitle,
           originalQuestion: originalQuestion,
           chartType: msgToPush.chart_suggestion,
@@ -773,11 +900,14 @@ export default function MainWorkspace({
     setIsPushModalVisible(false);
   };
 
+  /**
+   * 强制刷新推荐问题列表——让 AI 重新根据当前数据源结构生成探索建议。
+   */
   const handleForceRefreshSuggestions = async () => {
     setIsRefreshingSugg(true);
     try {
       const res = await axios.post(`${API_BASE}/api/refresh_suggestions`, { llm_id: myLlmId });
-      setDynamicSuggestions(res.data.data); // 更新前端的推荐问题列表
+      setDynamicSuggestions(res.data.data);
       message.success("AI 已成功为您重新生成专属探索问题！");
     } catch (error) {
       message.error(`生成失败: ${error.response?.data?.detail || error.message}`);
@@ -790,26 +920,24 @@ export default function MainWorkspace({
     <div className="workspace-container" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <div className="message-list" style={{ flex: 1, overflowY: 'auto', padding: '20px', backgroundColor: '#fff', borderRadius: '12px', boxShadow: '0 2px 12px rgba(0,0,0,0.04)', marginBottom: '20px' }}>
         {messages.length === 0 ? (
-          /* ==========================================
-           * 美化升级：居中的空状态 (Empty State) 欢迎页
-           * ========================================== */
+          /* 空状态欢迎页——居中展示 Logo、品牌语和推荐问题网格 */
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: '85%', padding: '40px 20px' }}>
 
-            {/* 1. 品牌 Logo 与欢迎语 */}
+            {/* 品牌 Logo */}
             <img
               src="/logo.png"
               alt="Logo"
               style={{ width: '80px', height: '80px', marginBottom: '20px', objectFit: 'contain', filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.08))' }}
-              onError={(e) => e.target.style.display = 'none'} // 防止图片丢失时显示破图图标
+              onError={(e) => e.target.style.display = 'none'}
             />
             <h2 style={{ fontSize: '24px', fontWeight: 600, color: '#1f2937', marginBottom: '48px', letterSpacing: '1px' }}>
               今天想探索什么业务数据？
             </h2>
 
-            {/* 2. 居中的推荐问题区域 (限制最大宽度，保证排版优雅) */}
+            {/* 推荐问题区域 */}
             <div style={{ width: '100%', maxWidth: '800px' }}>
 
-                {/* 头部标题与操作区 */}
+                {/* 头部：标题 + 刷新按钮 */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', padding: '0 8px' }}>
                   <div style={{ fontSize: '15px', fontWeight: 600, color: '#333' }}>
                     <BulbOutlined style={{ color: '#faad14', marginRight: 6 }} />
@@ -827,7 +955,7 @@ export default function MainWorkspace({
                   </Button>
                 </div>
 
-                {/* 内容渲染区 */}
+                {/* 推荐问题内容渲染 */}
                 {loadingSuggestions ? (
                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: '#888', marginTop: '40px' }}>
                       <Spin size="large" style={{ marginBottom: '16px' }} />
@@ -875,27 +1003,27 @@ export default function MainWorkspace({
                 <div className="avatar" style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: item.role === 'user' ? '#1677ff' : '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0' }}>
                   {item.role === 'user' ? <UserOutlined /> : <RobotOutlined />}
                 </div>
-                
+
                 <div className="message-content" style={{ maxWidth: '80%', display: 'flex', flexDirection: 'column', alignItems: item.role === 'user' ? 'flex-end' : 'flex-start' }}>
-                  
-                  <div style={{ 
-                    position: 'relative', // <--- 关键新增：为底部角标提供相对定位
-                    backgroundColor: item.role === 'user' ? '#1677ff' : '#f5f7fa', 
-                    color: item.role === 'user' ? '#fff' : '#333', 
-                    padding: item.tokens !== undefined ? '12px 16px 24px 16px' : '12px 16px', // <--- 关键新增：如果有 token，底部 padding 加大到 24px
-                    borderRadius: '12px', 
-                    borderTopRightRadius: item.role === 'user' ? '2px' : '12px', 
-                    borderTopLeftRadius: item.role === 'user' ? '12px' : '2px', 
-                    fontSize: '15px', 
-                    lineHeight: '1.6', 
-                    boxShadow: '0 2px 6px rgba(0,0,0,0.05)' 
+
+                  <div style={{
+                    position: 'relative',
+                    backgroundColor: item.role === 'user' ? '#1677ff' : '#f5f7fa',
+                    color: item.role === 'user' ? '#fff' : '#333',
+                    padding: item.tokens !== undefined ? '12px 16px 24px 16px' : '12px 16px',
+                    borderRadius: '12px',
+                    borderTopRightRadius: item.role === 'user' ? '2px' : '12px',
+                    borderTopLeftRadius: item.role === 'user' ? '12px' : '2px',
+                    fontSize: '15px',
+                    lineHeight: '1.6',
+                    boxShadow: '0 2px 6px rgba(0,0,0,0.05)'
                   }}>
                     {item.role === 'user' ? (
                       editingMsgId === item.id ? (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '300px' }}>
-                          <Input.TextArea 
-                            value={editContent} 
-                            onChange={e => setEditContent(e.target.value)} 
+                          <Input.TextArea
+                            value={editContent}
+                            onChange={e => setEditContent(e.target.value)}
                             autoSize={{ minRows: 1, maxRows: 5 }}
                             style={{ color: '#333', borderRadius: '6px' }}
                           />
@@ -918,7 +1046,7 @@ export default function MainWorkspace({
                       </div>
                     )}
 
-                    {/* 🌟 核心新增：Token 角标 UI */}
+                    {/* Token 用量角标 */}
                     {item.tokens !== undefined && (
                       <div style={{
                         position: 'absolute',
@@ -926,7 +1054,7 @@ export default function MainWorkspace({
                         right: '8px',
                         fontSize: '11px',
                         color: item.role === 'user' ? 'rgba(255,255,255,0.65)' : '#a3a3a3',
-                        userSelect: 'none',   // 防止框选复制时带入文字
+                        userSelect: 'none',
                         pointerEvents: 'none',
                         fontFamily: 'Consolas, Monaco, monospace'
                       }}>
@@ -977,7 +1105,7 @@ export default function MainWorkspace({
                     </div>
                   )}
 
-                  {/* 复杂问题多子结果渲染 — 同时适配 mode 判断和 sub_results 兜底 */}
+                  {/* 复杂问题多子结果渲染 */}
                   {(item.mode === 'complex' || item.sub_results?.length > 0) && (
                     <div style={{ marginTop: '16px', width: '100%', overflow: 'hidden' }}>
                       <div style={{ marginBottom: 8, fontSize: 13, color: '#888' }}>
@@ -1027,7 +1155,7 @@ export default function MainWorkspace({
                                   },
                                   {
                                     key: 'rules',
-                                    label: <span style={{ fontWeight: 500 }}>📋 匹配规则</span>,
+                                    label: <span style={{ fontWeight: 500 }}>匹配规则</span>,
                                     children: (
                                       <div style={{ padding: '16px 0' }}>
                                         <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap' }}>
@@ -1040,7 +1168,7 @@ export default function MainWorkspace({
                                   },
                                   {
                                     key: 'prompt',
-                                    label: <span style={{ fontWeight: 500 }}>📝 Prompt</span>,
+                                    label: <span style={{ fontWeight: 500 }}>Prompt</span>,
                                     children: (
                                       <div style={{ padding: '16px 0' }}>
                                         <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 8, fontSize: 12, lineHeight: 1.5, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, border: '1px solid #e8e8e8', maxHeight: '300px', overflowY: 'auto' }}>
@@ -1083,7 +1211,7 @@ export default function MainWorkspace({
                             />
                             <details style={{ marginTop: 12 }}>
                               <summary style={{ cursor: 'pointer', fontSize: 13, color: '#666', fontWeight: 500 }}>
-                                📋 匹配规则 & Prompt
+                                匹配规则 & Prompt
                               </summary>
                               <div style={{ marginTop: 8, border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                                 <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
@@ -1115,13 +1243,13 @@ export default function MainWorkspace({
                           <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                             <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
                             <div style={{ fontSize: '12px', color: '#888', lineHeight: '1.6' }}>
-                              📊 各子任务独立召回业务规则与术语，请在下方各维度标签页中查看
+                              各子任务独立召回业务规则与术语，请在下方各维度标签页中查看
                             </div>
                           </div>
                           <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                             <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
                             <div style={{ fontSize: '12px', color: '#888', lineHeight: '1.6' }}>
-                              📊 各子任务独立拼接 Prompt，请在下方各维度标签页中查看
+                              各子任务独立拼接 Prompt，请在下方各维度标签页中查看
                             </div>
                           </div>
                         </>
@@ -1144,10 +1272,10 @@ export default function MainWorkspace({
                         </>
                       )}
 
-                      {/* 将 justifyContent 改为 space-between，让左边放按钮，右边放模型标签 */}
+                      {/* 操作按钮栏 + 模型防伪标签 */}
                       <div style={{ display: 'flex', gap: '16px', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px dashed #e5e7eb', paddingTop: '10px' }}>
-                        
-                        {/* 左侧：原有的操作按钮组 */}
+
+                        {/* 左侧：操作按钮组 */}
                         <div style={{ display: 'flex', gap: '16px' }}>
                           <Tooltip title="对图表或数据不满意？换个姿势重新生成">
                             <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => handleRegenerate(item.id)} style={{ color: '#888', fontSize: '13px' }}>
@@ -1178,7 +1306,7 @@ export default function MainWorkspace({
                               点踩
                             </Button>
                           </Tooltip>
-                          
+
                           {item.sql && (
                             <Tooltip title="将此问答对加入 Vanna 向量库，提升未来查询准确率">
                               <Button type="text" size="small" icon={<SaveOutlined />} onClick={() => handleSaveToKB(item.id)} style={{ color: '#52c41a', fontSize: '13px' }}>
@@ -1202,12 +1330,12 @@ export default function MainWorkspace({
                           )}
                         </div>
 
-                        {/* 右侧新增的 AI 防伪标签 */}
+                        {/* 右侧：模型防伪标签 + 总耗时 */}
                         {item.actual_model && (
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <Tooltip title="此名称由 AI 提供商服务器真实返回，不可篡改">
-                              <Tag 
-                                color="cyan" 
+                              <Tag
+                                color="cyan"
                                 style={{ border: 'none', background: '#e6fffc', color: '#08979c', fontSize: '12px', borderRadius: '4px', margin: 0 }}
                               >
                                 <VerifiedOutlined style={{ marginRight: '4px' }} />
@@ -1217,8 +1345,8 @@ export default function MainWorkspace({
 
                             {item.total_elapsed_time !== undefined && item.total_elapsed_time !== null && (
                               <Tooltip title="从请求进入到答案返回的总耗时">
-                                <Tag 
-                                  color="geekblue" 
+                                <Tag
+                                  color="geekblue"
                                   style={{ border: 'none', background: '#f0f5ff', color: '#2f54eb', fontSize: '12px', borderRadius: '4px', margin: 0 }}
                                 >
                                   总耗时 {formatElapsedTime(item.total_elapsed_time)}
@@ -1227,7 +1355,7 @@ export default function MainWorkspace({
                             )}
                           </div>
                         )}
-                        
+
                       </div>
                     </div>
                   )}
@@ -1236,9 +1364,9 @@ export default function MainWorkspace({
                     <div style={{ marginTop: '12px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                       <span style={{ color: '#888', fontSize: '13px', lineHeight: '24px' }}>猜你想问：</span>
                       {item.suggestions.map((sug, i) => (
-                        <Tag 
-                          key={i} 
-                          color="blue" 
+                        <Tag
+                          key={i}
+                          color="blue"
                           style={{ cursor: 'pointer', padding: '4px 10px', borderRadius: '12px' }}
                           onClick={() => handleSend(sug)}
                         >
@@ -1267,12 +1395,12 @@ export default function MainWorkspace({
       </div>
 
       <div className="input-area" style={{ backgroundColor: '#fff', padding: '16px 20px', borderRadius: '16px', boxShadow: '0 -4px 20px rgba(0,0,0,0.06)', margin: '0 20px 20px 20px', border: '1px solid #e5e7eb' }}>
-        
-        {/* 整体改为垂直堆叠布局 */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}> 
-          
-          {/* 置顶的无边框输入框，随内容自然向上撑开 */}
-          <Input.TextArea 
+
+        {/* 垂直堆叠布局：输入框 + 底部工具栏 */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+
+          {/* 无边框输入框，随内容向上撑开 */}
+          <Input.TextArea
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
             onPressEnter={(e) => {
@@ -1282,25 +1410,25 @@ export default function MainWorkspace({
               }
             }}
             placeholder={`在 [${currentDb}] 数据库中提问，例如：分析上个月的各省份销售额趋势（按 Shift+Enter 换行）`}
-            autoSize={{ minRows: 1, maxRows: 5 }} // 最小1行，最大5行
-            style={{ 
-              borderRadius: 0, 
-              padding: 0, 
-              fontSize: '15px', 
-              border: 'none',       // 去掉原本的边框
-              boxShadow: 'none',    // 去掉发光阴影
-              resize: 'none',       // 禁止手动拉伸
+            autoSize={{ minRows: 1, maxRows: 5 }}
+            style={{
+              borderRadius: 0,
+              padding: 0,
+              fontSize: '15px',
+              border: 'none',
+              boxShadow: 'none',
+              resize: 'none',
               backgroundColor: 'transparent'
             }}
             disabled={currentLoading}
           />
-          
-          {/* 底部工具栏 */}
+
+          {/* 底部工具栏：Token 仪表盘 + 发送按钮 */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            
-            {/* 左侧：仪表盘和未来可能拓展的工具（如清空记忆、上传文件等） */}
+
+            {/* 左侧：Token 用量胶囊仪表盘 */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <Tooltip 
+              <Tooltip
                 title={
                   <div>
                     <div><strong>活跃上下文占用:</strong> 约 {estimatedTokens} / {maxTokens} Tokens</div>
@@ -1309,45 +1437,41 @@ export default function MainWorkspace({
                 }
                 placement="topLeft"
               >
-                {/* 胶囊样式仪表盘 */}
                 <div style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 10px', background: '#f5f7fa', borderRadius: '20px', border: '1px solid #f0f0f0' }}>
-                  <Progress 
-                    type="dashboard" 
-                    percent={contextPercent} 
-                    size={20} // 缩小仪表盘本身
+                  <Progress
+                    type="dashboard"
+                    percent={contextPercent}
+                    size={20}
                     strokeColor={progressColor}
                     strokeWidth={16}
-                    format={() => ''} // 隐藏中间的数字
-                    style={{ margin: 0 }} 
+                    format={() => ''}
+                    style={{ margin: 0 }}
                   />
                   <span style={{ fontSize: '13px', color: '#666', fontWeight: 500, fontFamily: 'monospace' }}>
                     {contextPercent}%
                   </span>
                 </div>
               </Tooltip>
-
-              {/* 未来可以在这里继续添加：<Button type="text" icon={<PaperClipOutlined />} /> */}
             </div>
 
             {/* 右侧：发送/停止按钮 */}
             <div style={{ display: 'flex', gap: '12px' }}>
               {currentLoading ? (
-                <Button 
-                  danger 
+                <Button
+                  danger
                   type="primary"
-                  icon={<StopOutlined />} 
-                  onClick={handleStop} 
+                  icon={<StopOutlined />}
+                  onClick={handleStop}
                   style={{ borderRadius: '20px', padding: '0 20px', fontSize: '14px', background: '#ff4d4f' }}
                 >
                   停止生成
                 </Button>
               ) : (
-                <Button 
-                  type="primary" 
-                  icon={<SendOutlined />} 
-                  onClick={() => handleSend()} 
-                  // 如果输入框全是空格或为空，发送按钮变灰不可点
-                  disabled={!inputValue.trim()} 
+                <Button
+                  type="primary"
+                  icon={<SendOutlined />}
+                  onClick={() => handleSend()}
+                  disabled={!inputValue.trim()}
                   style={{ borderRadius: '20px', padding: '0 20px', fontSize: '14px', background: inputValue.trim() ? '#1677ff' : '#d9d9d9', border: 'none' }}
                 >
                   发送
@@ -1360,7 +1484,7 @@ export default function MainWorkspace({
       </div>
 
       <Modal
-        title="📌 将图表推送到数据看板"
+        title="将图表推送到数据看板"
         open={isPushModalVisible}
         onOk={handleConfirmPush}
         onCancel={() => setIsPushModalVisible(false)}
@@ -1372,7 +1496,7 @@ export default function MainWorkspace({
         <div style={{ padding: '10px 0' }}>
           <h4>1. 选择要追加的现有看板 (可多选)</h4>
           {dashboards.length > 0 ? (
-            <Checkbox.Group 
+            <Checkbox.Group
               style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '8px' }}
               value={selectedDashboards}
               onChange={setSelectedDashboards}
@@ -1390,8 +1514,8 @@ export default function MainWorkspace({
           <Divider style={{ margin: '20px 0' }}>或者</Divider>
 
           <h4>2. 创建一个新看板并存入</h4>
-          <Input 
-            placeholder="输入新看板的名称 (如：Q3 华东区销售大盘)" 
+          <Input
+            placeholder="输入新看板的名称 (如：Q3 华东区销售大盘)"
             value={newDbName}
             onChange={e => setNewDbName(e.target.value)}
             onPressEnter={handleConfirmPush}

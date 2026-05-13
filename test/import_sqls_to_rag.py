@@ -159,10 +159,10 @@ if __name__ == "__main__":
     # --- 分步执行区 ---
     
     # 步骤 1: 清理旧数据 (调试时建议开启)
-    # clear_existing_sqls()
+    clear_existing_sqls()
 
     # 步骤 2: 提取 SQL
-    # extract_sqls_to_json()
+    extract_sqls_to_json()
 
     # 步骤 3: 注入 80% 的经验到 RAG 训练集
     import_sqls_from_json(ratio=0.8)

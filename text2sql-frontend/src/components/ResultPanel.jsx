@@ -1,7 +1,19 @@
+/**
+ * 查询结果面板组件。
+ *
+ * 以多标签页形式展示 AI 查询的三类产出：
+ * - 图表分析（柱状图/条形图/折线图/饼图，基于 ECharts）
+ * - 数据明细（Ant Design Table + CSV 导出）
+ * - SQL 源码（查看 + 可选编辑 + 重新执行）
+ *
+ * 支持图表滚动位置的跨组件同步广播机制：
+ * 通过 window 上的自定义事件 echarts-sync-zoom 和 __CHART_ZOOM_CACHE__ 缓存，
+ * 实现对话区和看板区同一数据源的图表缩放位置实时联动。
+ */
 import React, { useState, useRef, useEffect } from 'react';
 import { Tabs, Table, Button, Space, Select, Input, message, Modal } from 'antd';
-import { 
-  CodeOutlined, TableOutlined, BarChartOutlined, 
+import {
+  CodeOutlined, TableOutlined, BarChartOutlined,
   DownloadOutlined, PlayCircleOutlined, FileExcelOutlined,
   PushpinOutlined, FullscreenOutlined
 } from '@ant-design/icons';
@@ -24,15 +36,18 @@ export default function ResultPanel({
   const [localData, setLocalData] = useState(initialData);
   const [localChartType, setLocalChartType] = useState(initialChartType || 'bar');
   const [isRunning, setIsRunning] = useState(false);
-  
+
   const isTableOnly = localChartType === 'table' || localChartType === 'text_only';
   const [activeTab, setActiveTab] = useState(isTableOnly ? 'data' : 'chart');
-  
+
   const chartRef = useRef(null);
   const enlargedChartRef = useRef(null);
   const [isEnlarged, setIsEnlarged] = useState(false);
 
-  // 生成当前组件实例的唯一 ID，防止事件总线引起无限死循环
+  /**
+   * 当前组件实例的唯一标识，用于 echarts-sync-zoom 广播中识别发送者，
+   * 防止收到自己发出的事件后形成无限死循环。
+   */
   const instanceId = useRef(Math.random().toString(36).substring(2, 9)).current;
 
   useEffect(() => {
@@ -42,13 +57,20 @@ export default function ResultPanel({
     setActiveTab((initialChartType === 'table' || initialChartType === 'text_only') ? 'data' : 'chart');
   }, [initialSql, initialData, initialChartType]);
 
-  const columns = localData && localData.length > 0 
+  const columns = localData && localData.length > 0
     ? Object.keys(localData[0]).map(key => ({ title: key, dataIndex: key, key: key }))
     : [];
 
-  // ==========================================
-  // 全局滚动记忆：广播中心与恢复中心
-  // ==========================================
+  /**
+   * ECharts dataZoom 事件处理——广播滚动位置到所有监听同一 msgId 的图表实例。
+   *
+   * 实现原理：
+   * 1. 将当前 start/end 写入 window.__CHART_ZOOM_CACHE__[msg_{msgId}]
+   * 2. 通过 window.dispatchEvent 触发自定义 echarts-sync-zoom 事件
+   * 3. 所有渲染同一数据源的图表组件（包括看板中的副本）收到事件后同步缩放位置
+   *
+   * @param {Object} params - ECharts datazoom 事件参数，含 start/end 滚动位置
+   */
   const handleDataZoom = (params) => {
     let start = params.batch ? params.batch[0].start : params.start;
     let end = params.batch ? params.batch[0].end : params.end;
@@ -57,10 +79,9 @@ export default function ResultPanel({
        if (!window.__CHART_ZOOM_CACHE__) window.__CHART_ZOOM_CACHE__ = {};
        const currentCache = window.__CHART_ZOOM_CACHE__[cacheKey];
 
-       // 仅在滚动数值真发生变化时才广播，阻断无限死循环
+       // 仅在滚动数值真正发生变化时才广播，阻断无限死循环
        if (!currentCache || currentCache.start !== start || currentCache.end !== end) {
            window.__CHART_ZOOM_CACHE__[cacheKey] = { start, end };
-           // 抛出自定义事件：让看板里所有监听同一个 cacheKey 的图表动起来
            window.dispatchEvent(new CustomEvent('echarts-sync-zoom', {
              detail: { cacheKey, start, end, senderId: instanceId }
            }));
@@ -69,11 +90,15 @@ export default function ResultPanel({
   };
   const onEvents = { datazoom: handleDataZoom };
 
-  // 监听来自看板的同步广播
+  /**
+   * 监听来自其他组件（看板等）的 echarts-sync-zoom 广播事件。
+   *
+   * 当收到属于当前 msgId 的同步事件且发送者不是自己时，
+   * 调用 ECharts 实例的 dispatchAction 同步缩放位置。
+   */
   useEffect(() => {
     const onSyncZoom = (e) => {
       const { cacheKey, start, end, senderId } = e.detail;
-      // 如果收到的广播属于我这个消息 ID，且发送者不是我自己
       if (cacheKey === `msg_${msgId}` && senderId !== instanceId) {
         const chart = chartRef.current?.getEchartsInstance();
         if (chart) chart.dispatchAction({ type: 'dataZoom', start, end });
@@ -86,12 +111,15 @@ export default function ResultPanel({
     return () => window.removeEventListener('echarts-sync-zoom', onSyncZoom);
   }, [msgId, instanceId]);
 
-  // 组件挂载/切回页面时，瞬间恢复到之前的滚动位置
+  /**
+   * 组件挂载或切换到图表标签页时，从缓存恢复上次的滚动位置。
+   *
+   * 保证用户在对话区和看板之间切换时图表缩放状态不丢失。
+   */
   useEffect(() => {
     if (msgId && activeTab === 'chart') {
        const cache = window.__CHART_ZOOM_CACHE__?.[`msg_${msgId}`];
        if (cache) {
-         // 给 ECharts 50ms 的实例化时间，然后强行执行滚动动作
          setTimeout(() => {
            chartRef.current?.getEchartsInstance()?.dispatchAction({ type: 'dataZoom', start: cache.start, end: cache.end });
            enlargedChartRef.current?.getEchartsInstance()?.dispatchAction({ type: 'dataZoom', start: cache.start, end: cache.end });
@@ -100,6 +128,15 @@ export default function ResultPanel({
     }
   }, [msgId, localChartType, localData, activeTab, isEnlarged]);
 
+  /**
+   * 根据当前数据和图表类型动态构建 ECharts 配置对象。
+   *
+   * 自动识别数据中的 X 轴（字符串列）和 Y 轴（数值列），
+   * 当数据超过 12 条时自动启用 dataZoom 滑块，
+   * 支持 bar / line / pie / horizontal_bar 四种图表类型。
+   *
+   * @returns {Object} ECharts option 配置对象
+   */
   const getEChartsOption = () => {
     if (!localData || localData.length === 0) return {};
 
@@ -160,11 +197,10 @@ export default function ResultPanel({
       return {
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
         legend: { data: yAxisKeys, top: 0, type: 'scroll' },
-        // 统一向内收紧 8%，防止左边文字和右侧滚动条越界
         grid: { left: '8%', right: showDataZoom ? 55 : 20, bottom: '8%', top: 40, containLabel: true },
         xAxis: { type: 'value' },
-        yAxis: { 
-          type: 'category', 
+        yAxis: {
+          type: 'category',
           data: xData,
           axisLabel: { interval: 0, rotate: 45, width: 100, overflow: 'truncate', hideOverlap: true },
           inverse: true
@@ -179,11 +215,10 @@ export default function ResultPanel({
     return {
       tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
       legend: { data: yAxisKeys, top: 0, type: 'scroll' },
-      // 统一向内收紧 8%
       grid: { left: '8%', right: 20, bottom: showDataZoom ? 60 : 30, top: 40, containLabel: true },
-      xAxis: { 
-        type: 'category', 
-        data: xData, 
+      xAxis: {
+        type: 'category',
+        data: xData,
         axisLabel: { interval: 'auto', rotate: 45, overflow: 'truncate', width: 80, hideOverlap: true }
       },
       yAxis: { type: 'value' },
@@ -194,12 +229,14 @@ export default function ResultPanel({
     };
   };
 
-  // 高清单图导出
+  /**
+   * 将当前图表以 4 倍像素比导出为 PNG 图片并触发浏览器下载。
+   */
   const exportChart = () => {
     if (chartRef.current) {
       const base64 = chartRef.current.getEchartsInstance().getDataURL({
         type: 'png',
-        pixelRatio: 4,  // 设置极高像素比
+        pixelRatio: 4,
         backgroundColor: '#fff'
       });
       const link = document.createElement('a');
@@ -209,6 +246,9 @@ export default function ResultPanel({
     }
   };
 
+  /**
+   * 将当前数据导出为 CSV 文件（UTF-8 BOM 头，兼容 Excel 直接打开）。
+   */
   const exportCSV = () => {
     if (!localData || localData.length === 0) return message.warning("没有可导出的数据");
     const keys = Object.keys(localData[0]);
@@ -216,11 +256,17 @@ export default function ResultPanel({
       keys.join(','),
       ...localData.map(row => keys.map(k => `"${row[k] !== null && row[k] !== undefined ? row[k] : ''}"`).join(','))
     ].join('\n');
-    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(['﻿' + csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = `data_export_${Date.now()}.csv`; link.click();
     message.success("CSV 导出成功！");
   };
 
+  /**
+   * 执行修改后的 SQL 并更新图表数据。
+   *
+   * 将当前 SQL 文本提交给后端 run_sql 接口，
+   * 成功后将返回的数据和图表建议更新到本地状态并通过 onDataUpdate 回调通知父组件。
+   */
   const handleRunSQL = async () => {
     if (!localSql.trim()) return message.warning("SQL 不能为空");
     setIsRunning(true);
@@ -238,6 +284,9 @@ export default function ResultPanel({
     finally { setIsRunning(false); }
   };
 
+  /**
+   * 切换图表类型，同步更新本地状态并通知父组件。
+   */
   const handleTypeChange = (val) => {
     setLocalChartType(val);
     if (onChartTypeChange) onChartTypeChange(val);

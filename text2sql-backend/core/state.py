@@ -1,3 +1,10 @@
+"""
+应用全局状态管理模块。
+
+维护单例 AppState，管理各租户的 Vanna 实例、活跃数据库连接、
+LLM 客户端初始化等应用级共享状态。
+"""
+
 import os
 import urllib.request
 from openai import OpenAI
@@ -11,17 +18,48 @@ logger = get_logger()
 
 
 class AppState:
+    """
+    应用全局状态单例。
+
+    职责：
+    - 管理各租户的 CustomizedVanna 实例（懒加载 + 租户隔离 ChromaDB 路径）
+    - 维护当前活跃的数据源名称和类型映射
+    - 初始化示例数据库供演示体验
+    - 持有全局 OpenAI 客户端供非租户级 API 调用
+
+    Attributes:
+        vn_instances: {tenant_id: CustomizedVanna} 租户级 Vanna 实例缓存
+        active_db_names: {tenant_id: str} 租户当前激活的数据源名称
+        active_db_types: {tenant_id: str} 租户当前激活的数据源类型（sqlite/mysql/pg 等）
+        client: 全局 OpenAI 客户端（用于 LLM 调用，各租户可通过配置覆盖）
+        CURRENT_LLM_MODEL: 全局默认 LLM 模型名
+    """
+
     def __init__(self):
         self.vn_instances = {}
         self.active_db_names = {}
         self.active_db_types = {}
 
+        # 初始化全局 OpenAI 客户端，使用占位 API Key（实际调用时由租户配置覆盖）
         self.client = OpenAI(api_key="REDACTED_CREDENTIAL", base_url="https://api.openai.com/v1")
         self.CURRENT_LLM_MODEL = "gpt-4o-mini"
 
+        # 为默认租户初始化 Chinook 示例数据库
         self._init_sample_db("default_tenant")
 
     def get_vn(self, tenant_id: str):
+        """
+        获取租户专属的 Vanna 实例（懒加载）。
+
+        首次调用时创建独立的 ChromaDB 向量存储路径，确保租户间数据完全隔离。
+        后续调用返回已缓存的实例。
+
+        Args:
+            tenant_id: 租户唯一标识
+
+        Returns:
+            CustomizedVanna: 租户专属的 VN 实例，已配置独立向量库路径
+        """
         if tenant_id not in self.vn_instances:
             logger.info("正在为企业租户挂载专属向量隔离区", tenant_id=tenant_id)
             tenant_vector_path = os.path.join(DATA_DIR, f'chroma_{tenant_id}')
@@ -38,6 +76,15 @@ class AppState:
         return self.vn_instances[tenant_id]
 
     def _init_sample_db(self, tenant_id: str):
+        """
+        初始化示例 Chinook 数据库。
+
+        下载 Chinook.sqlite 并自动训练表结构到向量库，
+        供默认租户快速体验功能。
+
+        Args:
+            tenant_id: 需要初始化示例数据库的租户 ID
+        """
         sqlite_path = os.path.join(DATA_DIR, "Chinook.sqlite")
         if not os.path.exists(sqlite_path):
             logger.info("正在下载示例数据库 Chinook.sqlite...")
@@ -49,6 +96,7 @@ class AppState:
         self.active_db_names[tenant_id] = "示例音乐库 (Chinook)"
         self.active_db_types[tenant_id] = "sqlite"
 
+        # 自动提取所有表的 DDL 并训练到向量库
         logger.info("正在加载基础表结构到向量库", tenant_id=tenant_id)
         try:
             df_ddl = vn.run_sql("SELECT type, sql FROM sqlite_master WHERE sql is not null")
@@ -59,4 +107,5 @@ class AppState:
             logger.warning("表结构加载跳过或失败", error=str(e))
 
 
+# 全局应用状态单例
 app_state = AppState()

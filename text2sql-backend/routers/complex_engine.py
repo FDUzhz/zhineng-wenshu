@@ -1,7 +1,18 @@
 """
-复杂问题多智能体管线
-流程: 规划(Plan) → 拆解(Decompose) → 调度(Dispatch) → 执行(Execute) → 验证(Verify) → 汇总(Summarize)
+复杂问题多智能体管线引擎。
+
+将用户提出的复杂数据查询问题拆解为多个独立的子任务，
+通过规划(Plan) → 拆解(Decompose) → 调度(Dispatch) → 执行(Execute)
+→ 验证(Verify) → 汇总(Summarize) 六阶段管线协作完成查询。
+
+核心设计：
+- 规划阶段由 LLM 判断问题是否为复杂问题（需拆解）
+- 拆解阶段强调"原样截取"用户问题，禁止术语改写
+- 调度阶段使用 Kahn 拓扑排序对子任务分组并行
+- 执行阶段复用 chat.py 的 run_sql_generation_pipeline 共享管线
+- 汇总阶段由 LLM 将各子结果合并为连贯的业务分析报告
 """
+
 import json
 import re
 import time
@@ -16,6 +27,10 @@ from routers.chat import (
 from core.logging import get_logger
 
 logger = get_logger()
+
+# ==========================================================================
+# 提示词模板 (Prompts)
+# ==========================================================================
 
 PLANNER_PROMPT = """\
 你是一个智能查询规划器。判断用户提问是否需要拆解为多个独立子查询。
@@ -41,25 +56,35 @@ PLANNER_PROMPT = """\
 """
 
 DECOMPOSER_PROMPT = """\
-你是一个任务分解专家。请将以下复杂问题拆解为多个独立子问题。
+你是一个任务拆分器。你的任务是从用户提问中识别出多个独立的子问题，然后**原样提取**出来。
+
+⚠️ 核心原则（最高优先级）：
+- 你的工作是"切割"，不是"翻译"或"总结"
+- 每个子问题的 query 必须**直接从用户原始提问中原样截取**，一字不改
+- 唯一允许的改动：如果业务规则中定义了某个术语的具体过滤条件（如"流失会员 = 180天未登录"），可以在原句后追加括号补充，例如"有多少流失会员（超过180天未登录的用户）"
+- 严禁自行总结、改写、近义词替换、扩展用户原话
+- title 字段也从用户原话中提取关键词，不要自己概括
+
+示例：
+  用户: "2025年有多少新增会员，有多少流失会员"
+  正确拆解：
+    - id:1, query:"2025年有多少新增会员", title:"新增会员数"
+    - id:2, query:"2025年有多少流失会员", title:"流失会员数"
+  错误拆解：
+    - query:"2025年新增会员数量统计"（擅自改写）
+    - query:"2025年会员增长情况"（擅自总结）
+    - query:"异常积分查询数"（凭空创造）
 
 要求：
-1. 每个子问题必须是一个完整、可以独立去数据库查询的请求
+1. 每个子问题应包含完整的限定条件（时间范围、维度筛选等），使其可以独立查询
 2. 子问题之间如果存在依赖关系（B 需要 A 的结果才能计算），请在 dependencies 中标注 A 的 id
-3. 每个子问题给予简洁的业务标题
-4. 无依赖的子问题应并列，以便并行执行
-5. 拆解数量建议 2~4 个，不要过多
-
-⚠️ 术语保真（最高优先级）：
-- 子问题的 query 必须逐字保留用户原始问题中的业务术语（如"流失会员""高价值用户""复购率"等），严禁替换为近义词、自行扩展或创造新概念
-- 如果业务规则中定义了某个术语（如"流失会员 = 超过180天未登录的用户"），请在 query 中引用该术语名称，不要用定义展开替代
-- 严禁在子问题中引入原始问题和业务规则中都未出现的新术语或新概念
-- title 字段也应与原始问题的用语保持一致
+3. 无依赖的子问题应并列，以便并行执行
+4. 拆解数量建议 2~4 个，不要过多
 
 相关表结构参考：
 {ddl}
 
-已命中的业务规则与术语定义（非常重要！请在子问题中直接引用这些业务术语，而不要用模糊的日常用语）：
+已命中的业务规则与术语定义（如有匹配请在必要时以括号补充）：
 {matched_rules}
 
 用户原始问题：
@@ -67,9 +92,9 @@ DECOMPOSER_PROMPT = """\
 
 输出严格 JSON 数组，不要包含任何其他文字。其中 query 字段请用自然语言描述取数逻辑，不要出现 SQL：
 [
-  {{"id": 1, "query": "用自然语言描述子问题1的取数逻辑", "dependencies": [], "title": "业务标题1"}},
-  {{"id": 2, "query": "用自然语言描述子问题2的取数逻辑", "dependencies": [], "title": "业务标题2"}},
-  {{"id": 3, "query": "用自然语言描述子问题3的取数逻辑（依赖子问题1的结果）", "dependencies": [1], "title": "业务标题3"}}
+  {{"id": 1, "query": "原样截取的用户问题片段", "dependencies": [], "title": "简洁标题"}},
+  {{"id": 2, "query": "原样截取的用户问题片段", "dependencies": [], "title": "简洁标题"}},
+  {{"id": 3, "query": "原样截取的用户问题片段（依赖子问题1的结果）", "dependencies": [1], "title": "简洁标题"}}
 ]
 """
 
@@ -94,7 +119,20 @@ SUMMARIZER_PROMPT = """\
 
 
 class ComplexQueryEngine:
-    """复杂问题多智能体管线引擎"""
+    """
+    复杂问题多智能体管线引擎。
+
+    将复杂的自然语言数据查询问题自动拆解为多个独立的子任务，
+    通过拓扑排序分组并行执行，最后汇总为连贯的业务分析报告。
+
+    属性总览：
+    - tenant_vn: 租户专属的 Vanna 实例（含向量检索和 SQL 执行能力）
+    - client/model: LLM 客户端及模型名，用于所有 LLM 调用
+    - settings: 租户配置（温度、超时、max_limit 等）
+    - dialect: 数据库方言（sqlite/mysql/pg 等）
+    - isolation_customer_id: 数据隔离所需的 CustomerId 值
+    - sub_task_prompt_base: 每个子任务 prompt 的基础部分（含隔离/语法规则）
+    """
 
     def __init__(self, tenant_vn, llm_client, llm_model, tenant_settings,
                  dialect, isolation_customer_id, tenant_id, username,
@@ -113,11 +151,23 @@ class ComplexQueryEngine:
         self.sub_task_prompt_base = sub_task_prompt_base
 
     # =========================================================
-    #  LLM 辅助
+    #  LLM 调用辅助
     # =========================================================
 
     def _call_llm(self, prompt: str, temperature: float = 0.0) -> str:
-        """调用 LLM 并返回原始响应文本"""
+        """
+        调用 LLM 并返回原始响应文本。
+
+        所有阶段（规划、拆解、汇总）均通过此方法调用 LLM，
+        统一异常处理和 temperature 控制。
+
+        Args:
+            prompt: 完整的提示词文本
+            temperature: LLM 采样温度，默认 0.0（确定性输出，防止术语漂移）
+
+        Returns:
+            str: LLM 的原始响应文本（已去除首尾空白）
+        """
         try:
             resp = self.client.chat.completions.create(
                 model=self.model,
@@ -129,11 +179,23 @@ class ComplexQueryEngine:
             raise RuntimeError(f"LLM 调用失败: {str(e)}")
 
     # =========================================================
-    #  ① 规划 (Plan)
+    #  Phase 1: 规划 (Plan) — 判断问题复杂度
     # =========================================================
 
     def plan(self, question: str, context_str: str = "") -> dict:
-        """判断问题是否为复杂问题"""
+        """
+        判断用户问题是否为需要拆解的复杂问题。
+
+        使用 PLANNER_PROMPT 模板让 LLM 分析问题的结构特征，
+        返回复杂度和预计子查询数量。
+
+        Args:
+            question: 用户的自然语言问题
+            context_str: 历史对话上下文（可选）
+
+        Returns:
+            dict: {"is_complex": bool, "reason": str, "estimated_sub_queries": int}
+        """
         prompt = PLANNER_PROMPT.format(
             question=question,
             context_str=context_str or "无历史上下文",
@@ -152,12 +214,27 @@ class ComplexQueryEngine:
             return {"is_complex": False, "reason": f"规划异常: {str(e)}", "estimated_sub_queries": 1}
 
     # =========================================================
-    #  ② 拆解 (Decompose)
+    #  Phase 2: 拆解 (Decompose) — 分解为子任务
     # =========================================================
 
     def decompose(self, question: str, context_str: str = "", ddl: str = "",
                   matched_rules_text: str = "") -> list:
-        """将复杂问题拆解为子任务列表"""
+        """
+        将复杂问题拆解为独立的子任务列表。
+
+        使用 DECOMPOSER_PROMPT 模板（temperature=0.0），
+        强调"原样截取"用户问题，禁止术语改写和自行总结。
+
+        Args:
+            question: 用户原始问题
+            context_str: 历史对话上下文
+            ddl: 相关表的 DDL 信息，帮助 LLM 理解表结构
+            matched_rules_text: 已匹配的业务规则文本
+
+        Returns:
+            list[dict]: 子任务列表 [{"id", "query", "dependencies", "title"}, ...]
+                        拆解失败时降级为单个综合查询任务
+        """
         prompt = DECOMPOSER_PROMPT.format(
             question=question,
             context_str=context_str or "无历史上下文",
@@ -167,6 +244,7 @@ class ComplexQueryEngine:
         try:
             raw = self._call_llm(prompt, 0.0)
             raw = raw.replace("```json", "").replace("```", "").strip()
+            # 从响应中提取 JSON 数组
             array_match = re.search(r'\[.*\]', raw, re.DOTALL)
             if not array_match:
                 raise ValueError("未找到 JSON 数组")
@@ -176,18 +254,35 @@ class ComplexQueryEngine:
             return sub_tasks
         except Exception as e:
             logger.warning(f"拆解失败: {e}")
+            # 降级：整个问题作为一个无依赖的子任务
             return [{"id": 1, "query": question, "dependencies": [], "title": "综合查询"}]
 
     # =========================================================
-    #  ③ 调度 (Dispatch) — 拓扑排序
+    #  Phase 3: 调度 (Dispatch) — 拓扑排序分组
     # =========================================================
 
     def dispatch(self, sub_tasks: list) -> list:
-        """拓扑排序，返回按依赖分组的批次列表（每批可并行）"""
+        """
+        对子任务进行拓扑排序，按依赖关系分组为批次。
+
+        算法：
+        1. 基于 dependencies 计算每个任务的入度
+        2. 使用 Kahn 算法进行拓扑排序
+        3. 按拓扑层级分组：无依赖的任务为批次 0，
+           依赖批次 0 的任务为批次 1，以此类推
+        4. 同一批次内的任务可安全并行执行
+
+        Args:
+            sub_tasks: 含 dependencies 的子任务列表
+
+        Returns:
+            list[list[dict]]: 按拓扑层级分组的批次列表，
+                              每个批次是一个可并行执行的子任务列表
+        """
         n = len(sub_tasks)
         task_map = {t["id"]: t for t in sub_tasks}
 
-        # 入度计算
+        # 计算每个任务的入度
         in_degree = {t["id"]: 0 for t in sub_tasks}
         for t in sub_tasks:
             for dep in t.get("dependencies", []):
@@ -228,20 +323,33 @@ class ComplexQueryEngine:
         return batches
 
     # =========================================================
-    #  ④ 执行 (Execute) — 单子任务
+    #  Phase 4: 执行 (Execute) — 单子任务处理
     # =========================================================
 
     def execute_single_sub_task(self, sub_task: dict) -> dict:
-        """单个子任务：SQL 生成 → 审查 → 执行"""
+        """
+        执行单个子任务：独立召回 → SQL 生成 → 审查 → 执行。
+
+        每个子任务独立进行：
+        1. RAG 召回：为该子任务的 query 单独检索 DDL 和业务规则
+        2. SQL 生成：构建 task_prompt 并调用共享管线 run_sql_generation_pipeline
+        3. 结果组装：返回标准化的 SubTaskResult 结构
+
+        Args:
+            sub_task: {"id", "query", "dependencies", "title"}
+
+        Returns:
+            dict: 含 sql, data, error, elapsed_time, matched_rules 等字段的结果
+        """
         query = sub_task["query"]
         title = sub_task.get("title", "")
         start_time = time.time()
 
-        # 为该子任务单独召回 DDL 和业务规则
+        # 为该子任务独立召回 DDL 和业务规则
         related_ddl = self.tenant_vn.get_related_ddl(query) or ""
         ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
-        # 为子任务单独召回业务规则（非复用原始问题的规则）
+        # 为子任务独立召回业务规则（不复用原始问题的规则，确保相关性）
         matched_rules_prompt = ""
         top_rules = []  # 保存原始规则列表，供前端展示
         try:
@@ -256,6 +364,7 @@ class ComplexQueryEngine:
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
 
+        # 构建子任务专用 prompt
         task_prompt = f"""{ddl_section}
 {matched_rules_prompt}
 {self.sub_task_prompt_base}
@@ -263,7 +372,7 @@ class ComplexQueryEngine:
 
 子问题：{query}"""
 
-        # ====== 调用共享 SQL 生成管线 ======
+        # 调用共享 SQL 生成管线
         pipeline_result = run_sql_generation_pipeline(
             question=query,
             full_prompt=task_prompt,
@@ -273,7 +382,7 @@ class ComplexQueryEngine:
             dialect=self.dialect,
             isolation_customer_id=self.isolation_customer_id,
             temperature=0.1,
-            max_rounds=2,
+            max_rounds=2,  # 子任务最多重试 2 轮（总管线已够稳健）
             max_limit=self.settings.get("max_limit", 500),
             timeout_sec=float(self.settings.get("timeout", 30)),
             enable_isolation_injection=False,  # Prompt 中已含隔离条件
@@ -283,6 +392,7 @@ class ComplexQueryEngine:
         elapsed = time.time() - start_time
         thought_process = pipeline_result.get("thought_process", "")
 
+        # 构建标准化的子结果
         if pipeline_result["error"]:
             return {
                 "id": sub_task["id"],
@@ -314,22 +424,46 @@ class ComplexQueryEngine:
         }
 
     # =========================================================
-    #  ⑤ 验证 (Verify)
+    #  Phase 5: 验证 (Verify) — 记录失败信息
     # =========================================================
 
     def verify_and_retry(self, results: list) -> list:
-        """验证结果，记录失败信息"""
+        """
+        验证所有子任务的执行结果。
+
+        当前实现为记录失败信息到日志，
+        后续可扩展为自动重试失败的子任务。
+
+        Args:
+            results: 子任务结果列表
+
+        Returns:
+            list: 原样返回结果列表（已记录失败日志）
+        """
         for r in results:
             if r.get("error"):
                 logger.warning(f"子任务 {r['id']} 失败: {r['error']}")
         return results
 
     # =========================================================
-    #  ⑥ 汇总 (Summarize)
+    #  Phase 6: 汇总 (Summarize) — 合并为业务报告
     # =========================================================
 
     def summarize(self, original_question: str, sub_results: list) -> str:
-        """合并所有子结果为一个连贯的业务分析回答"""
+        """
+        将多个子查询结果汇总为连贯的业务分析回答。
+
+        使用 SUMMARIZER_PROMPT 模板让 LLM 将分散的子结果
+        合并为核心结论 + 详细分析 + 业务建议的三段式报告。
+
+        Args:
+            original_question: 用户原始提问
+            sub_results: 各子任务的执行结果列表
+
+        Returns:
+            str: Markdown 格式的综合分析报告
+        """
+        # 将子结果格式化为结构化文本
         lines = []
         for r in sub_results:
             title = r.get("title", f"子查询 {r['id']}")
@@ -354,6 +488,7 @@ class ComplexQueryEngine:
         try:
             return self._call_llm(prompt, 0.3)
         except Exception as e:
+            # 降级：手动拼接结果
             parts = [
                 f"## 综合分析",
                 f"针对您的问题「{original_question}」，以下是各维度数据：\n",
@@ -370,12 +505,26 @@ class ComplexQueryEngine:
             return "\n\n".join(parts)
 
     # =========================================================
-    #  深度思考生成（聚合各子任务的 <think> 内容，与简单问题格式一致）
+    #  深度思考生成（聚合各子任务的 <think> 内容）
     # =========================================================
 
     def _generate_thought_process(self, question: str, plan_reason: str,
                                    sub_tasks: list, all_results: list) -> str:
-        """直接聚合各子任务的 <think> 内容，不发起额外 LLM 调用，保持与简单问题一致的格式"""
+        """
+        聚合各子任务的 <think> 内容，生成与简单问题格式一致的深度思考报告。
+
+        不发起额外 LLM 调用，直接从各子任务结果中提取和拼接已有的思考内容，
+        按"业务意图 → 取数步骤 → 技术映射"三段式组织。
+
+        Args:
+            question: 用户原始问题
+            plan_reason: 规划阶段的复杂度判断原因
+            sub_tasks: 拆解后的子任务列表
+            all_results: 各子任务的执行结果列表
+
+        Returns:
+            str: 三段式深度思考报告
+        """
         parts = []
 
         # 1. 业务意图：汇总规划理由 + 各子任务 LLM 对术语的理解
@@ -425,12 +574,38 @@ class ComplexQueryEngine:
         return "\n\n".join(parts)
 
     # =========================================================
-    #  完整管线
+    #  完整管线入口
     # =========================================================
 
     def run(self, question: str, context_str: str = "", ddl: str = "",
             matched_rules_text: str = "", on_progress=None) -> dict:
-        """执行完整的多智能体管线。on_progress(stage, msg) 用于 SSE 进度推送。"""
+        """
+        执行完整的多智能体管线。
+
+        六阶段流程：
+        1. Plan: 判断问题复杂度，简单问题直接降级
+        2. Decompose: 拆解为子任务列表
+        3. Dispatch: Kahn 拓扑排序分组
+        4. Execute: 按批次并行执行子任务（ThreadPoolExecutor）
+        5. Verify: 记录失败信息
+        6. Summarize: 构建深度思考报告
+
+        Args:
+            question: 用户原始问题
+            context_str: 历史对话上下文
+            ddl: 相关表的 DDL 信息
+            matched_rules_text: 预召回的业务规则文本
+            on_progress: 回调函数 (stage, message)，用于 SSE 进度推送
+
+        Returns:
+            dict: {
+                "mode": "complex" | "simple",
+                "thought_process": str,
+                "sub_results": list[SubTaskResult],
+                "total_elapsed_time": float,
+                "plan_reason": str,
+            }
+        """
         pipeline_start = time.time()
         _p = on_progress or (lambda s, m: None)
 

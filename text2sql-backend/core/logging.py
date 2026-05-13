@@ -1,7 +1,16 @@
 """
-结构化日志：基于 structlog，自动绑定 request_id / tenant_id / username。
-替换全代码库的 print() 调用。
+结构化日志模块。
+
+基于 structlog 提供统一的结构化日志输出，替代全代码库中的 print() 调用。
+每条日志自动附加 request_id、tenant_id、username 等上下文信息，
+支持 JSON 格式输出以便日志采集系统索引。
+
+用法:
+    from core.logging import get_logger, RequestLogger
+    logger = get_logger()
+    logger.info("处理请求", tenant_id="xxx")
 """
+
 import logging
 import sys
 import uuid
@@ -12,10 +21,19 @@ from core.settings import get_settings
 
 
 def setup_logging():
+    """
+    初始化全局日志配置。
+
+    在 main.py 启动时调用一次，设置 structlog 的处理链：
+    - 按日志级别过滤
+    - 添加 ISO 时间戳
+    - 格式化异常堆栈
+    - 控制台输出（无 ANSI 颜色，便于容器环境采集）
+    """
     settings = get_settings()
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
 
-    # stdlib logging → stdout（structlog 通过 LoggerFactory 桥接到此）
+    # 标准库 logging 桥接到 stdout，structlog 通过 LoggerFactory 使用此配置
     root = logging.getLogger()
     root.setLevel(level)
     handler = logging.StreamHandler(sys.stdout)
@@ -39,15 +57,33 @@ def setup_logging():
 
 
 def get_logger(**kwargs) -> structlog.stdlib.BoundLogger:
+    """
+    获取一个 structlog 日志器。
+
+    所有模块通过此函数获取日志器，确保统一的结构化日志格式。
+
+    Returns:
+        structlog.stdlib.BoundLogger: 可绑定额外上下文的日志器
+    """
     return structlog.get_logger(**kwargs)
 
 
 class RequestLogger:
-    """请求级日志器，绑定 request_id、tenant_id、username。"""
+    """
+    请求级日志器。
+
+    每次 API 请求创建独立的 RequestLogger 实例，
+    自动生成唯一的 request_id 并绑定 tenant_id 和 username，
+    确保同一请求的所有日志可被追踪和关联。
+
+    用法:
+        req_logger = RequestLogger(tenant_id="xxx", username="admin")
+        req_logger.info("开始执行 SQL 生成管线")
+    """
 
     def __init__(self, tenant_id: str = "", username: str = ""):
         self.logger = structlog.get_logger().bind(
-            request_id=str(uuid.uuid4())[:8],
+            request_id=str(uuid.uuid4())[:8],  # 8 位短 UUID，足够在单次部署中唯一
             tenant_id=tenant_id,
             username=username,
         )
