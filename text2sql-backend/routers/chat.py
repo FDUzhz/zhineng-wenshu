@@ -387,7 +387,7 @@ def build_feedback_instruction(username: str) -> str:
 # =====================================================================
 
 
-def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
+def enforce_sql_limit(sql: str, max_limit: int = 500, dialect: str = "mysql") -> str:
     """
     对无 LIMIT 的 SELECT 语句自动追加 LIMIT 限制。
 
@@ -414,6 +414,12 @@ def enforce_sql_limit(sql: str, max_limit: int = 500) -> str:
         return clean_sql
 
     print(f"[安全防御] 拦截到无限制查询，已自动追加 LIMIT {max_limit}")
+    if (dialect or "").lower() == "clickhouse":
+        marker_match = re.search(r"\b(SETTINGS|FORMAT)\b", clean_sql, re.IGNORECASE)
+        if marker_match:
+            before = clean_sql[:marker_match.start()].rstrip()
+            after = clean_sql[marker_match.start():].lstrip()
+            return f"{before} LIMIT {max_limit} {after}"
     return f"{clean_sql} LIMIT {max_limit}"
 
 
@@ -427,6 +433,42 @@ def strip_sql_fence(raw_sql: str) -> str:
     if not raw_sql:
         return ""
     return re.sub(r'```sql\\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
+
+
+def fix_clickhouse_sql(sql: str) -> str:
+    """
+    ClickHouse SQL 预执行修正：修复 LLM 常见的 MySQL 惯性写法。
+
+    仅做安全、语义等价的转换：
+    1. IFNULL(a, b) → ifNull(a, b)
+    2. 多表 JOIN 未带 SETTINGS 时自动追加 distributed_product_mode = 'allow'
+
+    不处理复杂函数替换（如 DATE_SUB → subtractDays），
+    这些由 prompt 中的方言规则引导 LLM 生成正确写法。
+
+    Args:
+        sql: 原始 SQL 语句
+
+    Returns:
+        str: 修正后的 SQL
+    """
+    if not sql:
+        return sql
+
+    fixed = sql
+
+    # 1. IFNULL( → ifNull( （大小写不敏感，保留括号内参数不变）
+    fixed = re.sub(r'\bIFNULL\s*\(', 'ifNull(', fixed, flags=re.IGNORECASE)
+
+    # 2. 多表 JOIN 未带 SETTINGS 时自动追加
+    upper = fixed.upper()
+    has_join = bool(re.search(r'\bJOIN\b', upper))
+    has_settings = bool(re.search(r'\bSETTINGS\b', upper))
+    if has_join and not has_settings:
+        fixed = fixed.rstrip().rstrip(';').rstrip()
+        fixed += '\nSETTINGS distributed_product_mode = \'allow\''
+
+    return fixed
 
 
 def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: str = "mysql") -> dict:
@@ -1027,9 +1069,13 @@ def run_sql_generation_pipeline(
                 last_failure_reason = f"第 {round_no} 轮越权风险：隔离注入失败，已物理拦截。"
                 continue
 
+        # ---- ClickHouse SQL 预执行修正 ----
+        if (dialect or "").lower() == "clickhouse":
+            clean_sql = fix_clickhouse_sql(clean_sql)
+
         # ---- SQL 执行 ----
         try:
-            safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit)
+            safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit, dialect=dialect)
             future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
             df = future.result(timeout=timeout_sec)
             break  # 执行成功，退出重试循环
@@ -1037,7 +1083,24 @@ def run_sql_generation_pipeline(
             last_failure_reason = f"第 {round_no} 轮执行超时（{timeout_sec}s）"
             continue
         except Exception as exec_err:
-            last_failure_reason = f"第 {round_no} 轮执行失败: {str(exec_err)}"
+            err_msg = str(exec_err)
+            # ClickHouse 错误增强：附加常见修复提示，帮助 LLM 在重试时自我纠正
+            if (dialect or "").lower() == "clickhouse":
+                hints = []
+                if "Unknown function" in err_msg or "unknown function" in err_msg.lower():
+                    hints.append("可能使用了 MySQL 特有函数，请对照 ClickHouse 函数名映射替换")
+                if "Unknown table expression identifier" in err_msg or "Missing columns" in err_msg:
+                    hints.append("列名或别名可能不存在于表中，请检查 DDL 确认列名拼写与大小写")
+                if "distributed_product_mode" in err_msg:
+                    hints.append("多表 JOIN 需追加 SETTINGS distributed_product_mode = 'allow'")
+                if "Cannot resolve" in err_msg:
+                    hints.append("子查询或 JOIN 引用可能不被 ClickHouse 支持，尝试重写为简单 JOIN")
+                if "doesn't exist" in err_msg or "does not exist" in err_msg.lower():
+                    hints.append("表名或字段名大小写可能与实际不符，请使用 DDL 中的精确名称")
+                if hints:
+                    hint_text = "；".join(hints)
+                    err_msg = f"{err_msg} [ClickHouse诊断: {hint_text}]"
+            last_failure_reason = f"第 {round_no} 轮执行失败: {err_msg}"
             continue
 
     # ---- 结果处理 ----
@@ -1293,11 +1356,25 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 """
             elif active_db_type == "clickhouse":
                 dialect_rule = """
-            - 【ClickHouse 语法红线】：你当前连接的是 ClickHouse 分析型数据库，必须严格遵守以下语法：
-              a. 绝不可使用 MySQL 特有的 `DATE_SUB` 或 `DATEDIFF`，必须替换为 `subtractDays(now(), X)`、`dateDiff('day', A, B)`。
-              b. 如果进行多表 JOIN，由于分布式架构，请务必在 SQL 末尾加上 `SETTINGS distributed_product_mode = 'allow'`。
-              c. 完美支持窗口函数 `ROW_NUMBER()` 等，可以自由使用。
-              d. 使用 `UNION ALL` 代替 `UNION`。
+            - 【ClickHouse 语法红线】：你当前连接的是 ClickHouse 分析型数据库，必须严格遵守以下语法。ClickHouse 与 MySQL 有本质差异，绝不可照搬 MySQL 写法。
+            - 【函数名映射（常见错误，必须对照替换）】：
+              a. `IFNULL(a, b)` 必须写成 `ifNull(a, b)`
+              b. `DATE_SUB(date, INTERVAL n DAY)` 必须写成 `subtractDays(date, n)`；按月用 `subtractMonths(date, n)`
+              c. `DATEDIFF(date1, date2)` 必须写成 `dateDiff('day', date2, date1)`，注意参数顺序与 MySQL 相反
+              d. `GROUP_CONCAT(col SEPARATOR ',')` 必须写成 `arrayStringConcat(groupArray(col), ',')`
+              e. `REPLACE(str, old, new)`（字符串替换）必须写成 `replaceAll(str, old, new)` 或 `replaceRegexpAll(str, pattern, replacement)`
+              f. `NOW()` 返回 DateTime，如需日期比较请用 `today()` 或 `toDate(now())`；`CURDATE()` 必须写成 `today()`
+              g. `CONCAT(a, b)` 要求参数均为 String 类型，非字符串列需用 `toString()` 包裹，如 `CONCAT(toString(id), name)`
+              h. `CAST(x AS SIGNED)` 必须写成 `toInt64(x)`；`CAST(x AS CHAR)` 必须写成 `toString(x)`；`CAST(x AS DECIMAL)` 必须写成 `toDecimal64(x, scale)`
+              i. `YEAR(date_col)` 必须写成 `toYear(date_col)`；`MONTH(date_col)` 必须写成 `toMonth(date_col)`
+            - 【多表 JOIN 强制规则】：如果查询涉及两张及以上表，必须在 SQL 末尾追加 `SETTINGS distributed_product_mode = 'allow'`，否则分布式 JOIN 会直接报错。
+            - 【列别名不可用于 WHERE】：SELECT 中定义的别名不能在 WHERE 子句中引用，只能在 ORDER BY 和 HAVING 中使用。WHERE 中必须使用原始表达式或子查询。
+            - 【GROUP BY 严格模式】：SELECT 中的所有非聚合字段必须出现在 GROUP BY 中。
+            - 【大小写敏感】：ClickHouse 默认大小写敏感。表名、列名必须与数据库中的实际名称完全一致。如不确定，优先使用原始 DDL 中出现的拼写。
+            - 【字符串比较】：ClickHouse 默认大小写敏感，`WHERE name = 'abc'` 不会匹配 'ABC'。如需忽略大小写，使用 `lower(name) = lower('abc')`。
+            - 【UNION ALL 替代 UNION】：使用 `UNION ALL` 代替 `UNION`。
+            - 【窗口函数】：支持 `ROW_NUMBER()`、`RANK()` 等窗口函数，可自由使用。
+            - 【子查询关联限制】：ClickHouse 对关联子查询支持有限，优先使用 JOIN 代替 WHERE 中的子查询关联。
                 """
 
             # ---- 系统级 Prompt 组件 ----
@@ -1821,6 +1898,102 @@ async def analyze_data(request: AnalyzeRequest, current_user: dict = Depends(get
     return {"analysis": resp.choices[0].message.content}
 
 
+@router.get("/api/suggestions")
+def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    获取当前数据源的动态推荐问题列表。
+
+    优先级：磁盘缓存 > LLM 即时生成 > 内置兜底模板。
+    返回 4 个推荐问题，每个包含 icon/title/desc 供前端卡片展示。
+    当 LLM 不可用或数据源无表信息时，返回通用兜底问题。
+    """
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+
+    saved_llms = tenant_settings.get("saved_llms", [])
+    default_id = tenant_settings.get("default_llm_id", "")
+
+    target_llm = next((llm for llm in saved_llms if llm["id"] == llm_id), None)
+    if not target_llm:
+        target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
+
+    # 内置兜底推荐问题（无 LLM 可用时展示）
+    default_suggestions = [
+        {"icon": "", "title": "数据概览", "desc": "查询全表总数或核心指标的总和"},
+        {"icon": "", "title": "趋势分析", "desc": "按时间维度展示核心业务的数据走势"},
+        {"icon": "", "title": "排行榜单", "desc": "列出表现最好的 Top 10 数据"},
+        {"icon": "", "title": "异常预警", "desc": "查找低于平均值或状态异常的记录"}
+    ]
+
+    try:
+        current_db = app_state.active_db_names.get(tenant_id)
+        if not current_db:
+            return default_suggestions
+
+        safe_db_name = current_db.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
+        cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{tenant_id}_{safe_db_name}.json")
+
+        # 优先从缓存读取
+        if os.path.exists(cache_file):
+            with open(cache_file, "r", encoding="utf-8") as f:
+                cached_suggestions = json.load(f)
+            if len(cached_suggestions) >= 4:
+                return random.sample(cached_suggestions, 4)
+            elif len(cached_suggestions) > 0:
+                return cached_suggestions
+
+        if not saved_llms:
+            return default_suggestions
+
+        # LLM 即时生成推荐问题
+        schema_summary = ""
+        try:
+            df_schema = app_state.get_vn(tenant_id).run_sql(
+                "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() AND TABLE_TYPE = 'BASE TABLE' LIMIT 20"
+            )
+            schema_summary = df_schema.to_string()
+        except Exception:
+            try:
+                df_schema = app_state.get_vn(tenant_id).run_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table' LIMIT 20"
+                )
+                schema_summary = df_schema.to_string()
+            except Exception:
+                schema_summary = "无法读取底层表名。请基于通用的企业商业、销售或运营管理场景，盲猜并生成常见的分析问题。"
+
+        prompt = f"""
+        你是一个资深数据分析师。当前数据库的表结构如下：\n{schema_summary}\n
+        请推测 12 个高质量的业务分析问题，输出严格的 JSON 数组。
+
+        【出题红线与原则（极度重要）】：
+        1. 防超时熔断：每一个问题必须自带明确且合理的时间范围限制（如"近30天"、"今年"、"上个月"、"最近一周"等），绝对禁止询问全量历史数据
+        2. 图表完美渲染：为了能画出漂亮的柱状图或饼图，每个问题只能询问 1 个核心数值指标（例如：只能问"参与人数"，或只能问"积分总额"，绝对不能在同一个问题里同时问两者），并且搭配 1 到 2 个分类维度（如：按省份、按渠道、按日期分类）
+        3. 规避语法错误：问题中尽量避免需要复杂同环比的提问（因为低版本数据库不支持窗口函数）
+        4. JSON 格式：包含 icon (1个Emoji), title (10字内短标题), desc (能被直接转化为极简 SQL 的提问文字)
+        """
+
+        local_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        suggest_temp = tenant_settings.get("temperature_suggest", 0.8)
+        response = local_client.chat.completions.create(
+            model=target_llm["model"],
+            messages=[{"role": "user", "content": prompt}],
+            temperature=suggest_temp,
+        )
+        json_str = re.search(r'\[.*\]', response.choices[0].message.content, re.DOTALL)
+        if json_str:
+            suggestions = json.loads(json_str.group(0))
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(suggestions, f, ensure_ascii=False, indent=2)
+            return random.sample(suggestions, 4) if len(suggestions) >= 4 else suggestions
+
+        return default_suggestions
+
+    except Exception as e:
+        print(f"自动生成推荐问题失败: {e}")
+        return default_suggestions
+
+
 @router.post("/api/refresh_suggestions")
 async def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """
@@ -1862,18 +2035,41 @@ async def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: 
 
     tables_str = ", ".join(table_names) if table_names else "未知表"
 
-    prompt = f"数据源 {active_db_name} 有以下表：{tables_str}。请生成 5 条典型的自然语言查询建议。输出严格 JSON 数组，格式：[{{'query': '问题', 'label': '标签'}}]"
+    # 生成与 GET /api/suggestions 一致的 {icon, title, desc} 格式
+    prompt = f"""数据源 {active_db_name} 有以下表：{tables_str}。
+请生成 6~8 条高质量的业务分析问题。
+输出严格 JSON 数组，格式：
+[{{"icon": "🎯", "title": "10字内短标题", "desc": "可被直接转化为极简 SQL 的自然语言提问，必须包含时间范围限制"}}]
+
+出题原则：
+1. 每个问题必须自带明确的时间范围限制（如"近30天"、"今年"等），禁止全量查询
+2. 每个问题只能询问 1 个核心数值指标，搭配 1~2 个分类维度
+3. 问题用词须与表结构中的列名术语保持一致
+4. icon 字段必须使用一个与其提问内容高度匹配的 Emoji，如：数据总览→📊，趋势分析→📈，排行榜→🏆，用户/会员→👤，销售额/金额→💰，订单→📦，转化率/百分比→📉，异常/预警→⚠️，时间/日期→📅，地理位置→📍，评分/等级→⭐，产品/商品→🛒"""
+
     resp = client.chat.completions.create(
         model=target_llm["model"],
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.7
+        temperature=0.7,
     )
     try:
         json_match = re.search(r'\[.*\]', resp.choices[0].message.content, re.DOTALL)
         suggestions = json.loads(json_match.group()) if json_match else []
     except Exception:
         suggestions = []
-    return {"suggestions": suggestions}
+
+    # 写入缓存（全量），供 GET /api/suggestions 随机抽样复用
+    if suggestions:
+        try:
+            safe_db_name = active_db_name.replace(":", "_").replace(" ", "").replace(".", "_").replace("-", "_")
+            cache_file = os.path.join(DATA_DIR, f"suggestions_cache_{tenant_id}_{safe_db_name}.json")
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(suggestions, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    # 前端每次只展示 4 条——缓存全量、响应抽样
+    return {"suggestions": random.sample(suggestions, min(4, len(suggestions))) if len(suggestions) >= 4 else suggestions}
 
 
 @router.post("/api/extract_rule")

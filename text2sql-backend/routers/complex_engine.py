@@ -78,8 +78,16 @@ DECOMPOSER_PROMPT = """\
 要求：
 1. 每个子问题应包含完整的限定条件（时间范围、维度筛选等），使其可以独立查询
 2. 子问题之间如果存在依赖关系（B 需要 A 的结果才能计算），请在 dependencies 中标注 A 的 id
-3. 无依赖的子问题应并列，以便并行执行
-4. 拆解数量建议 2~4 个，不要过多
+3. 每个子问题给予简洁的业务标题
+4. 无依赖的子问题应并列，以便并行执行
+5. 拆解数量建议 2~4 个，不要过多
+6. 如果某个子问题只需要基于其他子结果做二次计算，不需要新 SQL，请设置 execution="derived"，并给出 post_process
+
+⚠️ 术语保真（最高优先级）：
+- 子问题的 query 必须逐字保留用户原始问题中的业务术语（如"流失会员""高价值用户""复购率"等），严禁替换为近义词、自行扩展或创造新概念
+- 如果业务规则中定义了某个术语（如"流失会员 = 超过180天未登录的用户"），请在 query 中引用该术语名称，不要用定义展开替代
+- 严禁在子问题中引入原始问题和业务规则中都未出现的新术语或新概念
+- title 字段也应与原始问题的用语保持一致
 
 相关表结构参考：
 {ddl}
@@ -92,9 +100,10 @@ DECOMPOSER_PROMPT = """\
 
 输出严格 JSON 数组，不要包含任何其他文字。其中 query 字段请用自然语言描述取数逻辑，不要出现 SQL：
 [
-  {{"id": 1, "query": "原样截取的用户问题片段", "dependencies": [], "title": "简洁标题"}},
-  {{"id": 2, "query": "原样截取的用户问题片段", "dependencies": [], "title": "简洁标题"}},
-  {{"id": 3, "query": "原样截取的用户问题片段（依赖子问题1的结果）", "dependencies": [1], "title": "简洁标题"}}
+    {{"id": 1, "query": "用自然语言描述子问题1的取数逻辑", "dependencies": [], "title": "业务标题1", "execution": "sql"}},
+    {{"id": 2, "query": "用自然语言描述子问题2的取数逻辑", "dependencies": [], "title": "业务标题2", "execution": "sql"}},
+    {{"id": 3, "query": "用自然语言描述子问题3的取数逻辑（依赖子问题1的结果）", "dependencies": [1], "title": "业务标题3", "execution": "derived",
+        "post_process": {{"type": "ratio", "numerator_id": 2, "denominator_id": 1, "description": "子问题2与子问题1的占比"}}}}
 ]
 """
 
@@ -177,6 +186,178 @@ class ComplexQueryEngine:
             return resp.choices[0].message.content.strip()
         except Exception as e:
             raise RuntimeError(f"LLM 调用失败: {str(e)}")
+
+    def _normalize_sub_tasks(self, sub_tasks: list) -> list:
+        """修正子任务字段，避免缺失或类型错误"""
+        normalized = []
+        seen_ids = set()
+        for idx, t in enumerate(sub_tasks or [], start=1):
+            task_id = t.get("id", idx)
+            if task_id in seen_ids:
+                task_id = max(seen_ids) + 1
+            seen_ids.add(task_id)
+
+            dependencies = t.get("dependencies") or []
+            if not isinstance(dependencies, list):
+                dependencies = []
+
+            execution = t.get("execution") or "sql"
+            if execution not in {"sql", "derived"}:
+                execution = "sql"
+
+            normalized.append({
+                "id": task_id,
+                "query": str(t.get("query") or ""),
+                "dependencies": dependencies,
+                "title": str(t.get("title") or ""),
+                "execution": execution,
+                "post_process": t.get("post_process") if isinstance(t.get("post_process"), dict) else None,
+            })
+        return normalized
+
+    def _extract_numeric_value(self, data):
+        """尝试从子任务结果中提取单个数值"""
+        if data is None:
+            return None
+        if isinstance(data, (int, float, decimal.Decimal)):
+            return float(data)
+        if isinstance(data, list):
+            if not data:
+                return None
+            if all(isinstance(x, (int, float, decimal.Decimal)) for x in data):
+                return float(sum(data))
+            if len(data) == 1 and isinstance(data[0], dict):
+                return self._extract_numeric_value(data[0])
+            # 尝试从第一行找数值列
+            if isinstance(data[0], dict):
+                return self._extract_numeric_value(data[0])
+        if isinstance(data, dict):
+            # 优先常见字段名
+            for key in ("value", "count", "total", "amount", "num"):
+                if key in data and isinstance(data[key], (int, float, decimal.Decimal)):
+                    return float(data[key])
+            # 退化到第一个数值字段
+            for value in data.values():
+                if isinstance(value, (int, float, decimal.Decimal)):
+                    return float(value)
+        return None
+
+    def _build_dependency_context(self, dep_ids: list, completed: dict) -> str:
+        """构建上游依赖结果摘要，注入到下游提示词"""
+        if not dep_ids:
+            return ""
+        lines = []
+        for dep_id in dep_ids:
+            dep = completed.get(dep_id)
+            if not dep:
+                lines.append(f"- 子任务 {dep_id}：未找到结果")
+                continue
+            title = dep.get("title", f"子任务 {dep_id}")
+            query = dep.get("query", "")
+            data = dep.get("data") or []
+            error = dep.get("error")
+            if error:
+                lines.append(f"- {title}：执行失败 - {error}")
+                continue
+            row_count = len(data) if isinstance(data, list) else 0
+            preview = ""
+            if isinstance(data, list) and data:
+                preview = json.dumps(data[:3], ensure_ascii=False, default=str)
+            numeric_value = self._extract_numeric_value(data)
+            numeric_summary = f"；提取到数值={numeric_value}" if numeric_value is not None else ""
+            lines.append(f"- {title}：{query}（{row_count} 行）{numeric_summary}\n  示例: {preview}")
+        return "\n".join(lines)
+
+    def _infer_post_process_type(self, query: str) -> str:
+        if re.search(r"占比|比例|率", query):
+            return "ratio"
+        if re.search(r"增长|提升|下降|减少", query):
+            return "growth_rate"
+        if re.search(r"差值|差额|对比", query):
+            return "difference"
+        return "sum"
+
+    def _compute_derived_sub_task(self, sub_task: dict, completed: dict) -> dict:
+        """基于依赖结果做二次计算"""
+        start_time = time.time()
+        dep_ids = sub_task.get("dependencies") or []
+        if not dep_ids:
+            return {
+                "id": sub_task["id"],
+                "query": sub_task.get("query", ""),
+                "title": sub_task.get("title", ""),
+                "sql": None,
+                "data": [],
+                "chart_suggestion": "text_only",
+                "error": "派生任务缺少 dependencies",
+                "elapsed_time": time.time() - start_time,
+                "derived_from": [],
+                "post_process": sub_task.get("post_process"),
+                "dependencies": dep_ids,
+                "execution": "derived",
+            }
+
+        spec = sub_task.get("post_process") or {}
+        process_type = spec.get("type") or self._infer_post_process_type(sub_task.get("query", ""))
+
+        def get_value_by_id(task_id):
+            dep = completed.get(task_id)
+            if not dep or dep.get("error"):
+                return None
+            return self._extract_numeric_value(dep.get("data"))
+
+        result_value = None
+        error = None
+
+        if process_type in {"ratio", "growth_rate", "difference"}:
+            numerator_id = spec.get("numerator_id")
+            denominator_id = spec.get("denominator_id")
+            if not numerator_id or not denominator_id:
+                if len(dep_ids) >= 2:
+                    numerator_id, denominator_id = dep_ids[:2]
+            numerator = get_value_by_id(numerator_id) if numerator_id else None
+            denominator = get_value_by_id(denominator_id) if denominator_id else None
+            if numerator is None or denominator is None:
+                error = "派生计算缺少可用的数值结果"
+            else:
+                if process_type == "ratio":
+                    result_value = round(numerator / denominator, 4) if denominator != 0 else None
+                elif process_type == "growth_rate":
+                    result_value = round((numerator - denominator) / denominator, 4) if denominator != 0 else None
+                else:
+                    result_value = round(numerator - denominator, 4)
+        elif process_type == "sum":
+            values = []
+            for dep_id in dep_ids:
+                v = get_value_by_id(dep_id)
+                if v is not None:
+                    values.append(v)
+            if values:
+                result_value = round(sum(values), 4)
+            else:
+                error = "派生计算未找到可用数值"
+        else:
+            error = f"不支持的派生计算类型: {process_type}"
+
+        if result_value is None and not error:
+            error = "派生计算结果为空"
+
+        data = [] if error else [{"metric": sub_task.get("title") or "派生指标", "value": result_value}]
+
+        return {
+            "id": sub_task["id"],
+            "query": sub_task.get("query", ""),
+            "title": sub_task.get("title", ""),
+            "sql": None,
+            "data": data,
+            "chart_suggestion": "text_only",
+            "error": error,
+            "elapsed_time": time.time() - start_time,
+            "derived_from": dep_ids,
+            "post_process": spec,
+            "dependencies": dep_ids,
+            "execution": "derived",
+        }
 
     # =========================================================
     #  Phase 1: 规划 (Plan) — 判断问题复杂度
@@ -326,7 +507,7 @@ class ComplexQueryEngine:
     #  Phase 4: 执行 (Execute) — 单子任务处理
     # =========================================================
 
-    def execute_single_sub_task(self, sub_task: dict) -> dict:
+    def execute_single_sub_task(self, sub_task: dict, dependency_context: str = "") -> dict:
         """
         执行单个子任务：独立召回 → SQL 生成 → 审查 → 执行。
 
@@ -364,13 +545,17 @@ class ComplexQueryEngine:
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
 
-        # 构建子任务专用 prompt
+        dependency_section = ""
+        if dependency_context:
+            dependency_section = f"\n【上游子任务结果（可用于本任务二次筛选/计算）】\n{dependency_context}\n"
+
         task_prompt = f"""{ddl_section}
-{matched_rules_prompt}
-{self.sub_task_prompt_base}
+    {matched_rules_prompt}
+    {self.sub_task_prompt_base}
+    {dependency_section}
 
 
-子问题：{query}"""
+    子问题：{query}"""
 
         # 调用共享 SQL 生成管线
         pipeline_result = run_sql_generation_pipeline(
@@ -398,6 +583,9 @@ class ComplexQueryEngine:
                 "id": sub_task["id"],
                 "query": query,
                 "title": title,
+                "dependencies": sub_task.get("dependencies"),
+                "execution": sub_task.get("execution"),
+                "post_process": sub_task.get("post_process"),
                 "sql": pipeline_result["sql"],
                 "data": [],
                 "chart_suggestion": "text_only",
@@ -412,6 +600,9 @@ class ComplexQueryEngine:
             "id": sub_task["id"],
             "query": query,
             "title": title,
+            "dependencies": sub_task.get("dependencies"),
+            "execution": sub_task.get("execution"),
+            "post_process": sub_task.get("post_process"),
             "sql": pipeline_result["sql"],
             "data": pipeline_result["data"],
             "chart_suggestion": pipeline_result["chart_suggestion"],
@@ -626,6 +817,7 @@ class ComplexQueryEngine:
         logger.info("[Complex] ② 拆解阶段: 将问题分解为子任务")
         _p("decomposing", "正在将问题拆解为独立子查询…")
         sub_tasks = self.decompose(question, context_str, ddl, matched_rules_text)
+        sub_tasks = self._normalize_sub_tasks(sub_tasks)
         logger.info(f"拆解为 {len(sub_tasks)} 个子任务")
         _p("decomposed", f"已拆解为 {len(sub_tasks)} 个子任务：{', '.join(t['title'] for t in sub_tasks)}")
 
@@ -644,18 +836,34 @@ class ComplexQueryEngine:
             logger.info(f"  批次 {batch_idx + 1}/{len(batches)} 开始")
             _p("executing", f"正在执行批次 {batch_idx + 1}/{len(batches)}：{', '.join(batch_titles)}")
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                fut_map = {executor.submit(self.execute_single_sub_task, t): t for t in batch}
-                for future in concurrent.futures.as_completed(fut_map):
-                    result = future.result()
-                    completed[result["id"]] = result
-                    sub_title = result.get("title", "")
-                    if result.get("error"):
-                        _p("subtask_done", f"子任务「{sub_title}」执行失败：{result['error']}")
-                    else:
-                        _p("subtask_done", f"子任务「{sub_title}」执行完成")
+            sql_tasks = [t for t in batch if t.get("execution") != "derived" and not t.get("post_process")]
+            derived_tasks = [t for t in batch if t.get("execution") == "derived" or t.get("post_process")]
 
-        all_results = [completed[t["id"]] for t in sub_tasks]
+            if sql_tasks:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(sql_tasks)) as executor:
+                    fut_map = {}
+                    for t in sql_tasks:
+                        dep_context = self._build_dependency_context(t.get("dependencies") or [], completed)
+                        fut_map[executor.submit(self.execute_single_sub_task, t, dep_context)] = t
+                    for future in concurrent.futures.as_completed(fut_map):
+                        result = future.result()
+                        completed[result["id"]] = result
+                        sub_title = result.get("title", "")
+                        if result.get("error"):
+                            _p("subtask_done", f"子任务「{sub_title}」执行失败：{result['error']}")
+                        else:
+                            _p("subtask_done", f"子任务「{sub_title}」执行完成")
+
+            for t in derived_tasks:
+                result = self._compute_derived_sub_task(t, completed)
+                completed[result["id"]] = result
+                sub_title = result.get("title", "")
+                if result.get("error"):
+                    _p("subtask_done", f"子任务「{sub_title}」派生失败：{result['error']}")
+                else:
+                    _p("subtask_done", f"子任务「{sub_title}」派生完成")
+
+        all_results = [completed[t["id"]] for t in sub_tasks if t["id"] in completed]
 
         # ⑤ 验证
         logger.info("[Complex] ⑤ 验证阶段")

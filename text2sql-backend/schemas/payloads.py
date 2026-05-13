@@ -367,6 +367,10 @@ class SubTaskResult(BaseModel):
     id: int
     query: str
     title: str = ""
+    dependencies: Optional[list] = None
+    execution: Optional[str] = None
+    post_process: Optional[dict] = None
+    derived_from: Optional[list] = None
     sql: Optional[str] = None
     data: Optional[list] = None
     chart_suggestion: Optional[str] = None
