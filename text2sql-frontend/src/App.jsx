@@ -776,12 +776,9 @@ export default function App() {
       setIsAssetModalVisible(false);
       
       message.loading({ content: '资产挂载成功！AI 正在为您阅读表结构并生成专属推荐问题，请稍候...', key: 'refreshSugg', duration: 0 });
-      try {
-        await axios.post(`${API_BASE}/api/refresh_suggestions`, {});
-        message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 });
-      } catch (e) {
-        message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 });
-      }
+      axios.post(`${API_BASE}/api/refresh_suggestions`, {})
+        .then(() => message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 }))
+        .catch(() => message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 }));
     } catch (error) {
       setIsTrainingAssets(false);
       message.error(`同步失败`);

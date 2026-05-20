@@ -1995,7 +1995,7 @@ def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get
 
 
 @router.post("/api/refresh_suggestions")
-async def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """
     根据活跃数据源的表结构，生成推荐问题列表。
 

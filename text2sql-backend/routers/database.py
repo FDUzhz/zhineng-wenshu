@@ -572,7 +572,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
             elif dialect == 'sqlserver':
                 sql = f"SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, '' FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ({table_list_str})"
             elif dialect == 'clickhouse':
-                sql = f"SELECT table AS TABLE_NAME, name AS COLUMN_NAME, type AS DATA_TYPE, '' FROM system.columns WHERE database = currentDatabase() AND table IN ({table_list_str})"
+                sql = f"SELECT table AS TABLE_NAME, name AS COLUMN_NAME, type AS DATA_TYPE, comment FROM system.columns WHERE database = currentDatabase() AND table IN ({table_list_str})"
             else:
                 raise HTTPException(status_code=400, detail="不支持的数据库")
 
