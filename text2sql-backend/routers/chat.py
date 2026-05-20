@@ -27,6 +27,20 @@ from core.state import app_state
 from core.config import DATA_DIR, get_default_tenant_settings
 from core.security import get_current_user
 from core.vanna_custom import normalize_customer_id
+from services.context_gate import compact_history_for_context_gate, should_use_conversation_context
+from services.query_context import QueryContext, QueryTrace, RetrievedContext
+from services.rag_retriever import (
+    _filter_rule_docs_by_scope,
+    _load_ddl_docs_from_training_data,
+    _load_keyword_docs_from_training_data,
+    build_matched_rules_prompt,
+    build_similar_sql_hint,
+    estimate_retrieval_confidence,
+    extract_table_names_from_ddl,
+    filter_similar_sql_items,
+    hybrid_retrieve_ddl,
+    hybrid_retrieve_rule_docs,
+)
 
 from core.db import get_db
 from core.models import Tenant
@@ -43,6 +57,7 @@ import sqlite3
 import datetime
 
 QA_LOG_DB = os.path.join(DATA_DIR, "qa_audit_log.db")
+SQL_FAILURE_LOG_FILE = os.path.join(DATA_DIR, "sql_failure_samples.jsonl")
 
 
 def get_token_count(text: str, model="gpt-3.5-turbo"):
@@ -92,12 +107,15 @@ def init_audit_db():
                 created_at DATETIME
             )
         """)
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(qa_logs)").fetchall()]
+        if "query_trace" not in cols:
+            conn.execute("ALTER TABLE qa_logs ADD COLUMN query_trace TEXT")
 
 
 init_audit_db()
 
 
-def log_qa_record(tenant_id, username, query, answer, sql, tables, elapsed_time, model, enable=True):
+def log_qa_record(tenant_id, username, query, answer, sql, tables, elapsed_time, model, query_trace=None, enable=True):
     """
     增量写入一条问答审计记录。
 
@@ -115,11 +133,48 @@ def log_qa_record(tenant_id, username, query, answer, sql, tables, elapsed_time,
         with sqlite3.connect(QA_LOG_DB) as conn:
             conn.execute("""
                 INSERT INTO qa_logs
-                (tenant_id, username, query, answer, generated_sql, used_tables, elapsed_time, actual_model, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (tenant_id, username, query, answer, sql or "", tables_str, elapsed_time, model, created_at))
+                (tenant_id, username, query, answer, generated_sql, used_tables, elapsed_time, actual_model, created_at, query_trace)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                tenant_id, username, query, answer, sql or "", tables_str, elapsed_time,
+                model, created_at, json.dumps(query_trace or [], ensure_ascii=False, default=str)
+            ))
     except Exception as e:
         print(f"[审计日志] 记录问答失败: {e}")
+
+
+def log_sql_failure_sample(
+    tenant_id: str,
+    username: str,
+    query: str,
+    dialect: str,
+    error: str,
+    sql: str | None = None,
+    query_trace=None,
+    matched_rules=None,
+    matched_experiences=None,
+    enable=True,
+):
+    """将 SQL 失败样本写入 JSONL，便于后续批量分析和补测试。"""
+    if not enable:
+        return
+    sample = {
+        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "tenant_id": tenant_id,
+        "username": username,
+        "query": query,
+        "dialect": dialect,
+        "error": error,
+        "sql": sql or "",
+        "matched_rules_count": len(matched_rules or []),
+        "matched_experiences_count": len(matched_experiences or []),
+        "query_trace": query_trace or [],
+    }
+    try:
+        with open(SQL_FAILURE_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(sample, ensure_ascii=False, default=str) + "\n")
+    except Exception as e:
+        print(f"[失败样本] 记录失败样本失败: {e}")
 
 
 def update_qa_feedback_log(tenant_id, username, query, feedback_type, enable=True):
@@ -154,7 +209,63 @@ def update_qa_feedback_log(tenant_id, username, query, feedback_type, enable=Tru
 # =====================================================================
 
 
-def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str = "CustomerId", dialect: str = "mysql") -> str:
+def _quote_sql_literal(value: str) -> str:
+    """Quote a string literal for generated SQL conditions."""
+    return str(value).replace("'", "''")
+
+
+def extract_tables_with_column_from_ddl(ddl_text: str, column_name: str = "CustomerId") -> set[str]:
+    """
+    从 prompt/DDL 文本中识别包含指定字段的物理表。
+
+    只依赖 CREATE TABLE 片段，避免把租户条件注入到没有 CustomerId 的
+    派生表、聚合子查询或维表上。
+    """
+    tables = set()
+    if not ddl_text:
+        return tables
+
+    create_pattern = re.compile(
+        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?\s*\((.*?)\)\s*;",
+        re.IGNORECASE | re.DOTALL,
+    )
+    col_pattern = re.compile(rf"^[\s`\"\[]*{re.escape(column_name)}[\]`\"\s]+", re.IGNORECASE | re.MULTILINE)
+
+    for match in create_pattern.finditer(ddl_text):
+        table_name = match.group(1)
+        column_block = match.group(2) or ""
+        if col_pattern.search(column_block):
+            tables.add(table_name.lower())
+
+    return tables
+
+
+def _select_from_expression(select: exp.Select):
+    return select.args.get("from") or select.args.get("from_")
+
+
+def _immediate_table_refs(select: exp.Select) -> list[tuple[str, str]]:
+    """Return (alias_or_name, table_name) for physical tables directly used by a SELECT."""
+    refs = []
+    from_exp = _select_from_expression(select)
+    if from_exp and isinstance(from_exp.this, exp.Table):
+        refs.append((from_exp.this.alias_or_name, from_exp.this.name))
+
+    for join in select.args.get("joins") or []:
+        join_target = getattr(join, "this", None)
+        if isinstance(join_target, exp.Table):
+            refs.append((join_target.alias_or_name, join_target.name))
+
+    return [(alias, name) for alias, name in refs if alias and name]
+
+
+def auto_inject_tenant_isolation(
+    raw_sql: str,
+    tenant_id: str,
+    isolate_col: str = "CustomerId",
+    dialect: str = "mysql",
+    eligible_tables: set[str] | None = None,
+) -> str:
     """
     使用 AST 解析器为 SQL 中的每个查询块注入租户隔离条件。
 
@@ -180,22 +291,21 @@ def auto_inject_tenant_isolation(raw_sql: str, tenant_id: str, isolate_col: str 
         # 将字符串解析为 AST 语法树
         expression = sqlglot.parse_one(raw_sql, read=dialect)
 
+        eligible_tables = {t.lower() for t in eligible_tables} if eligible_tables is not None else None
+        injected_count = 0
+
         # 遍历所有的 SELECT 查询块（包括主查询和所有子查询）
         for select in expression.find_all(exp.Select):
-            # 找到当前 SELECT 块中 FROM 的主表别名（如果没有别名，就用表名）
-            # 这可以防止 JOIN 时出现 "Column is ambiguous" (列名歧义) 报错
-            table_alias = None
-            if select.args.get("from"):
-                from_exp = select.args["from"].this
-                table_alias = from_exp.alias_or_name
+            for table_alias, table_name in _immediate_table_refs(select):
+                if eligible_tables is not None and table_name.lower() not in eligible_tables:
+                    continue
 
-            # 如果这是一个针对具体表的查询，强行注入 WHERE 条件
-            if table_alias:
-                # 构造条件：别名.CustomerId = 'tenant_id'
-                isolation_condition = f"{table_alias}.{isolate_col} = '{tenant_id}'"
-
-                # sqlglot 的 where() 方法自动处理 AND 逻辑和优先级括号
+                isolation_condition = f"{table_alias}.{isolate_col} = '{_quote_sql_literal(tenant_id)}'"
                 select.where(isolation_condition, copy=False, append=True)
+                injected_count += 1
+
+        if eligible_tables is not None and injected_count == 0:
+            print(f"[AST 隔离] SQL 未引用带 {isolate_col} 的物理表，跳过租户条件注入。")
 
         # 将修改后的语法树重新转回 SQL 字符串
         return expression.sql(dialect=dialect, pretty=True)
@@ -406,7 +516,7 @@ def enforce_sql_limit(sql: str, max_limit: int = 500, dialect: str = "mysql") ->
     clean_sql = sql.strip().strip(";")
     upper_sql = clean_sql.upper()
 
-    if not upper_sql.startswith("SELECT") or "LIMIT" in upper_sql:
+    if not re.match(r"^(SELECT|WITH)\b", upper_sql) or re.search(r"\bLIMIT\b", upper_sql):
         return clean_sql
 
     # 聚合函数无 GROUP BY 时只返回一行，无需 LIMIT
@@ -415,11 +525,8 @@ def enforce_sql_limit(sql: str, max_limit: int = 500, dialect: str = "mysql") ->
 
     print(f"[安全防御] 拦截到无限制查询，已自动追加 LIMIT {max_limit}")
     if (dialect or "").lower() == "clickhouse":
-        marker_match = re.search(r"\b(SETTINGS|FORMAT)\b", clean_sql, re.IGNORECASE)
-        if marker_match:
-            before = clean_sql[:marker_match.start()].rstrip()
-            after = clean_sql[marker_match.start():].lstrip()
-            return f"{before} LIMIT {max_limit} {after}"
+        body, settings_tail, format_tail = _split_clickhouse_tail(clean_sql)
+        return _join_clickhouse_tail(f"{body} LIMIT {max_limit}", settings_tail, format_tail)
     return f"{clean_sql} LIMIT {max_limit}"
 
 
@@ -435,16 +542,43 @@ def strip_sql_fence(raw_sql: str) -> str:
     return re.sub(r'```sql\\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
 
 
+def _replace_simple_function(sql: str, mysql_name: str, clickhouse_name: str) -> str:
+    return re.sub(rf'\b{mysql_name}\s*\(', f'{clickhouse_name}(', sql, flags=re.IGNORECASE)
+
+
+def _split_clickhouse_tail(sql: str) -> tuple[str, str, str]:
+    """Split ClickHouse SQL into body, SETTINGS tail, FORMAT tail."""
+    body = sql.strip().rstrip(";").rstrip()
+    format_tail = ""
+    settings_tail = ""
+
+    format_match = re.search(r"\s+(FORMAT\s+[A-Za-z0-9_]+)\s*$", body, flags=re.IGNORECASE)
+    if format_match:
+        format_tail = format_match.group(1).strip()
+        body = body[:format_match.start()].rstrip()
+
+    settings_match = re.search(r"\s+(SETTINGS\s+.+?)\s*$", body, flags=re.IGNORECASE | re.DOTALL)
+    if settings_match:
+        settings_tail = settings_match.group(1).strip()
+        body = body[:settings_match.start()].rstrip()
+
+    return body, settings_tail, format_tail
+
+
+def _join_clickhouse_tail(body: str, settings_tail: str = "", format_tail: str = "") -> str:
+    parts = [body.strip()]
+    if settings_tail:
+        parts.append(settings_tail.strip())
+    if format_tail:
+        parts.append(format_tail.strip())
+    return "\n".join(parts).strip()
+
+
 def fix_clickhouse_sql(sql: str) -> str:
     """
     ClickHouse SQL 预执行修正：修复 LLM 常见的 MySQL 惯性写法。
 
-    仅做安全、语义等价的转换：
-    1. IFNULL(a, b) → ifNull(a, b)
-    2. 多表 JOIN 未带 SETTINGS 时自动追加 distributed_product_mode = 'allow'
-
-    不处理复杂函数替换（如 DATE_SUB → subtractDays），
-    这些由 prompt 中的方言规则引导 LLM 生成正确写法。
+    仅做常见且语义基本等价的转换，并规整 SETTINGS / FORMAT 的顺序。
 
     Args:
         sql: 原始 SQL 语句
@@ -455,20 +589,61 @@ def fix_clickhouse_sql(sql: str) -> str:
     if not sql:
         return sql
 
-    fixed = sql
+    body, settings_tail, format_tail = _split_clickhouse_tail(sql)
+    fixed = body
 
-    # 1. IFNULL( → ifNull( （大小写不敏感，保留括号内参数不变）
-    fixed = re.sub(r'\bIFNULL\s*\(', 'ifNull(', fixed, flags=re.IGNORECASE)
+    fixed = _replace_simple_function(fixed, "IFNULL", "ifNull")
+    fixed = _replace_simple_function(fixed, "CURDATE", "today")
+    fixed = _replace_simple_function(fixed, "YEAR", "toYear")
+    fixed = _replace_simple_function(fixed, "MONTH", "toMonth")
+    fixed = _replace_simple_function(fixed, "REPLACE", "replaceAll")
+    fixed = _replace_simple_function(fixed, "CONCAT", "concat")
 
-    # 2. 多表 JOIN 未带 SETTINGS 时自动追加
+    fixed = re.sub(r"\bNOW\s*\(\s*\)", "now()", fixed, flags=re.IGNORECASE)
+
+    # DATE_SUB(col, INTERVAL 7 DAY) -> subtractDays(col, 7)
+    fixed = re.sub(
+        r"\bDATE_SUB\s*\(\s*([^,()]+(?:\([^)]*\))?)\s*,\s*INTERVAL\s+(\d+)\s+DAY\s*\)",
+        r"subtractDays(\1, \2)",
+        fixed,
+        flags=re.IGNORECASE,
+    )
+    fixed = re.sub(
+        r"\bDATE_SUB\s*\(\s*([^,()]+(?:\([^)]*\))?)\s*,\s*INTERVAL\s+(\d+)\s+MONTH\s*\)",
+        r"subtractMonths(\1, \2)",
+        fixed,
+        flags=re.IGNORECASE,
+    )
+
+    # DATEDIFF(end, start) -> dateDiff('day', start, end)
+    fixed = re.sub(
+        r"\bDATEDIFF\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)",
+        r"dateDiff('day', \2, \1)",
+        fixed,
+        flags=re.IGNORECASE,
+    )
+
+    fixed = re.sub(
+        r"\bGROUP_CONCAT\s*\(\s*(.+?)\s+SEPARATOR\s+('.*?'|\".*?\")\s*\)",
+        r"arrayStringConcat(groupArray(\1), \2)",
+        fixed,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    fixed = re.sub(r"\bCAST\s*\((.+?)\s+AS\s+SIGNED\s*\)", r"toInt64(\1)", fixed, flags=re.IGNORECASE | re.DOTALL)
+    fixed = re.sub(r"\bCAST\s*\((.+?)\s+AS\s+CHAR\s*\)", r"toString(\1)", fixed, flags=re.IGNORECASE | re.DOTALL)
+    fixed = re.sub(
+        r"\bCAST\s*\((.+?)\s+AS\s+DECIMAL(?:\s*\(\s*\d+\s*,\s*(\d+)\s*\))?\s*\)",
+        lambda m: f"toDecimal64({m.group(1)}, {m.group(2) or '2'})",
+        fixed,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
     upper = fixed.upper()
     has_join = bool(re.search(r'\bJOIN\b', upper))
-    has_settings = bool(re.search(r'\bSETTINGS\b', upper))
-    if has_join and not has_settings:
-        fixed = fixed.rstrip().rstrip(';').rstrip()
-        fixed += '\nSETTINGS distributed_product_mode = \'allow\''
+    if has_join and not settings_tail:
+        settings_tail = "SETTINGS distributed_product_mode = 'allow'"
 
-    return fixed
+    return _join_clickhouse_tail(fixed, settings_tail, format_tail)
 
 
 def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: str = "mysql") -> dict:
@@ -557,6 +732,37 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
         return {"passed": False, "sql": sql, "reason": f"语法审查异常: {str(e)}"}
 
 
+def validate_final_sql_before_execution(tenant_vn, sql: str, dialect: str, timeout_sec: float = 10) -> tuple[bool, str]:
+    """
+    对最终将执行的 SQL 做本地解析与轻量真实方言校验。
+
+    LLM 审查发生在后处理之前，因此这里校验的是已经完成租户注入、
+    ClickHouse 修正和 LIMIT 注入后的最终 SQL。
+    """
+    dialect_name = (dialect or "").lower()
+    parse_sql = sql
+    if dialect_name == "clickhouse":
+        parse_sql, _, _ = _split_clickhouse_tail(sql)
+
+    try:
+        sqlglot.parse_one(parse_sql, read=dialect)
+    except Exception as e:
+        return False, f"最终 SQL 本地语法解析失败: {str(e)}"
+
+    if dialect_name != "clickhouse":
+        return True, ""
+
+    try:
+        explain_sql = f"EXPLAIN SYNTAX {sql}"
+        future = SQL_EXECUTOR.submit(tenant_vn.run_sql, explain_sql)
+        future.result(timeout=min(float(timeout_sec or 10), 10.0))
+        return True, ""
+    except concurrent.futures.TimeoutError:
+        return False, "ClickHouse EXPLAIN SYNTAX 校验超时"
+    except Exception as e:
+        return False, f"ClickHouse EXPLAIN SYNTAX 校验失败: {str(e)}"
+
+
 def extract_forced_table_candidates(docs: list[str]) -> set[str]:
     """
     从命中的业务规则文档中提取强约束的表名候选。
@@ -636,241 +842,6 @@ def extract_sql_table_names(sql: str) -> set[str]:
     return names
 
 
-def _build_query_match_terms(query: str) -> set[str]:
-    """
-    从查询文本中构造用于规则重排序的关键词集合。
-
-    支持中英文混合分词：
-    - 英文/数字词：2 字符以上的连续字母数字串
-    - 中文词：2 字以上连续汉字片段，并自动拆分为 2~4 字短词子串
-    - 过滤常见停用词（"请"、"帮我"、"查询"等）
-
-    Args:
-        query: 用户查询文本
-
-    Returns:
-        set[str]: 归一化后的关键词集合
-    """
-    text = (query or "").strip().lower()
-    if not text:
-        return set()
-
-    stop_terms = {
-        "请", "帮我", "帮忙", "查询", "统计", "分析", "当前", "现在", "一下", "一下子",
-        "数据", "情况", "是什么", "多少", "请问", "给我", "看看"
-    }
-
-    terms = set()
-
-    # 英文/数字词（含下划线）
-    for token in re.findall(r"[a-z0-9_]{2,}", text):
-        terms.add(token)
-
-    # 中文连续片段
-    for chunk in re.findall(r"[一-鿿]{2,}", text):
-        if chunk not in stop_terms:
-            terms.add(chunk)
-
-        # 追加 2~4 字短词，提升中文匹配召回
-        max_n = min(4, len(chunk))
-        for n in range(2, max_n + 1):
-            for i in range(0, len(chunk) - n + 1):
-                sub = chunk[i:i + n]
-                if sub not in stop_terms:
-                    terms.add(sub)
-
-    return terms
-
-
-def filter_rule_docs_by_relevance(query: str, docs: list[str], max_items: int = 6) -> list[str]:
-    """
-    按问题相关性过滤业务规则文档。
-
-    对每条规则按关键词命中打分，过滤低分（< 3 分）的文档。
-    对"全局架构"和"数据表规则"类型的文档做轻微降权，
-    避免无关的大段文本挤占 LLM 上下文窗口。
-
-    Args:
-        query: 用户查询文本
-        docs: 完整的业务规则文档列表
-        max_items: 最多返回的规则数量
-
-    Returns:
-        list[str]: 按相关性从高到低排列的规则文档
-    """
-    if not docs:
-        return []
-
-    terms = _build_query_match_terms(query)
-    if not terms:
-        return docs[:max_items]
-
-    scored = []
-    for doc in docs:
-        raw_doc = (doc or "").strip()
-        if not raw_doc:
-            continue
-
-        normalized_doc = raw_doc.lower()
-        score = 0
-        for term in terms:
-            if term and term in normalized_doc:
-                score += len(term)
-
-        # 对泛规则文档轻微降权
-        if "全局架构" in raw_doc:
-            score -= 2
-        if "数据表规则" in raw_doc:
-            score -= 1
-
-        scored.append((score, raw_doc))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    filtered = [doc for score, doc in scored if score >= 3][:max_items]
-
-    # 若全部低分，宁缺毋滥
-    return filtered
-
-
-def _keyword_score_doc(terms: set[str], doc: str) -> int:
-    """
-    计算文档的关键词命中得分。
-
-    对文档中每个关键词的出现次数乘以关键词长度求和，
-    命中次数越多、关键词越长，得分越高。
-    """
-    if not terms or not doc:
-        return 0
-    normalized_doc = doc.lower()
-    score = 0
-    for term in terms:
-        if not term:
-            continue
-        hit_count = normalized_doc.count(term)
-        if hit_count > 0:
-            score += len(term) * hit_count
-    return score
-
-
-def _filter_rule_docs_by_scope(docs: list[str], username: str) -> list[str]:
-    """
-    按作用域过滤业务规则文档。
-
-    规则文档有三种前缀：
-    - [USER:username]: 个人规则，仅该用户可见
-    - [GLOBAL]: 全局规则，所有用户可见
-    - 无前缀: 旧格式兼容，所有人可见
-    """
-    valid_docs = []
-    for d in docs or []:
-        text = (d or "").strip()
-        if not text:
-            continue
-        if text.startswith(f"[USER:{username}]"):
-            valid_docs.append(text)
-        elif text.startswith("[GLOBAL]"):
-            valid_docs.append(text)
-        elif not text.startswith("[USER:"):
-            # 无前缀的旧格式规则，向后兼容
-            valid_docs.append(text)
-    return valid_docs
-
-
-def _load_keyword_docs_from_training_data(tenant_vn, username: str) -> list[str]:
-    """
-    从向量库训练数据中加载所有文档类数据的全文。
-
-    作为关键词检索的候选池，与向量检索结果合并后统一重排序。
-    """
-    try:
-        td = tenant_vn.get_training_data()
-        if td is None or td.empty:
-            return []
-
-        if 'training_data_type' in td.columns:
-            td = td[td['training_data_type'] == 'documentation']
-        if td is None or td.empty or 'content' not in td.columns:
-            return []
-
-        raw_docs = [str(x).strip() for x in td['content'].tolist() if str(x).strip()]
-        return _filter_rule_docs_by_scope(raw_docs, username)
-    except Exception:
-        return []
-
-
-def hybrid_retrieve_rule_docs(
-    query: str,
-    vector_docs: list[str],
-    keyword_corpus_docs: list[str],
-    max_items: int = 8
-) -> list[str]:
-    """
-    混合检索：向量召回 + 关键词召回，统一重排序。
-
-    检索流程：
-    1. 关键词召回：从完整文档池中按词频选出 top candidates
-    2. 合并：向量结果 + 关键词结果去重
-    3. 重排序：综合来源权重、关键词命中、用户作用域等因子重新打分
-       - 向量命中: +8
-       - 关键词命中: +4
-       - 用户个人规则: +2
-       - 全局架构文档: -2
-       - 数据表规则文档: -1
-    4. 过滤低分 (< 3) 并限长
-
-    Args:
-        query: 用户查询文本
-        vector_docs: 向量检索（语义相似度）返回的文档列表
-        keyword_corpus_docs: 关键词检索候选池（完整文档列表）
-        max_items: 最多返回的文档数
-
-    Returns:
-        list[str]: 重排序后的 top-N 规则文档
-    """
-    terms = _build_query_match_terms(query)
-
-    # 关键词召回候选（从完整文档池中选 top）
-    keyword_candidates_scored = []
-    for doc in keyword_corpus_docs or []:
-        score = _keyword_score_doc(terms, doc)
-        if score > 0:
-            keyword_candidates_scored.append((score, doc))
-    keyword_candidates_scored.sort(key=lambda x: x[0], reverse=True)
-    keyword_candidates = [d for _, d in keyword_candidates_scored[: max_items * 3]]
-
-    # 合并去重
-    vector_set = set(vector_docs or [])
-    keyword_set = set(keyword_candidates)
-
-    merged_docs = []
-    seen = set()
-    for doc in (vector_docs or []) + keyword_candidates:
-        if doc not in seen:
-            seen.add(doc)
-            merged_docs.append(doc)
-
-    # 统一重排序
-    reranked = []
-    for doc in merged_docs:
-        lexical_score = _keyword_score_doc(terms, doc)
-        score = lexical_score
-        if doc in vector_set:
-            score += 8       # 向量命中权重
-        if doc in keyword_set:
-            score += 4       # 关键词命中权重
-        if doc.startswith("[USER:"):
-            score += 2       # 用户个人规则加分
-        if "全局架构" in doc:
-            score -= 2       # 全局架构降权
-        if "数据表规则" in doc:
-            score -= 1       # 数据表规则降权
-        reranked.append((score, doc))
-
-    reranked.sort(key=lambda x: x[0], reverse=True)
-    filtered = [doc for score, doc in reranked if score >= 3][:max_items]
-    return filtered
-
-
 # =====================================================================
 # 共享 SQL 生成管线 — 供 ask_database 和复杂管线共同调用
 # =====================================================================
@@ -942,6 +913,9 @@ def run_sql_generation_pipeline(
     safe_sql = None
     df = None
     last_failure_reason = ""
+    isolation_eligible_tables = None
+    if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in (full_prompt or "").upper():
+        isolation_eligible_tables = extract_tables_with_column_from_ddl(full_prompt)
 
     for round_no in range(1, max_rounds + 1):
         # 构建重试提示：告知 LLM 上一轮失败的具体原因
@@ -1062,8 +1036,13 @@ def run_sql_generation_pipeline(
 
         # ---- AST 隔离注入 ----
         if enable_isolation_injection and isolation_customer_id:
-            fixed_sql = auto_inject_tenant_isolation(clean_sql, str(isolation_customer_id), dialect=dialect)
-            if fixed_sql and str(isolation_customer_id) in fixed_sql:
+            fixed_sql = auto_inject_tenant_isolation(
+                clean_sql,
+                str(isolation_customer_id),
+                dialect=dialect,
+                eligible_tables=isolation_eligible_tables,
+            )
+            if fixed_sql and (str(isolation_customer_id) in fixed_sql or isolation_eligible_tables == set()):
                 clean_sql = fixed_sql
             else:
                 last_failure_reason = f"第 {round_no} 轮越权风险：隔离注入失败，已物理拦截。"
@@ -1076,6 +1055,16 @@ def run_sql_generation_pipeline(
         # ---- SQL 执行 ----
         try:
             safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit, dialect=dialect)
+            valid, validation_reason = validate_final_sql_before_execution(
+                tenant_vn=tenant_vn,
+                sql=safe_sql,
+                dialect=dialect,
+                timeout_sec=timeout_sec,
+            )
+            if not valid:
+                last_failure_reason = f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}"
+                continue
+
             future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
             df = future.result(timeout=timeout_sec)
             break  # 执行成功，退出重试循环
@@ -1197,6 +1186,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         matched_rule_docs = []
         similar_items = []
         sql_generation_prompt = ""
+        query_trace = QueryTrace()
 
         def add_total_elapsed(payload: dict):
             """为响应 payload 注入总耗时和调试信息。"""
@@ -1204,6 +1194,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             payload["matched_rules"] = matched_rule_docs
             payload["matched_experiences"] = similar_items
             payload["sql_generation_prompt"] = sql_generation_prompt
+            payload["query_trace"] = query_trace.events
             return payload
 
         tenant_id = current_user["tenant_id"]
@@ -1218,13 +1209,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         # 选择 LLM：优先用户指定 > 租户默认 > 第一个可用
         target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
-        user_bubble_tokens = get_token_count(request.query, target_llm["model"])
         if not target_llm:
             target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
 
         if not target_llm:
             raise HTTPException(status_code=400, detail="系统未配置可用大模型，请联系管理员。")
 
+        user_bubble_tokens = get_token_count(request.query, target_llm["model"])
         new_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
 
         # ---- 初始化租户 VN 实例 ----
@@ -1250,24 +1241,47 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         active_db_name = app_state.active_db_names.get(tenant_id, "")
         selected_llm_id = request.llm_id or default_id or target_llm.get("id", "")
-
-        # ---- 构建历史对话上下文 ----
-        context_lines = []
-        for m in request.history[-tenant_settings.get("context_len", 4):]:
-            if m.get('role') == 'user':
-                context_lines.append(f"用户提问: {m.get('content', '')}")
-            elif m.get('role') == 'system' and m.get('sql'):
-                context_lines.append(f"AI上一次生成的SQL: {m.get('sql')}")
-
-        context_str = "【历史对话上下文】\n" + "\n".join(context_lines) + "\n================\n" if context_lines else ""
+        query_context = QueryContext(
+            tenant_id=tenant_id,
+            username=username,
+            role=current_user.get("role", ""),
+            active_db_name=active_db_name,
+            active_db_type=active_db_type,
+            selected_llm_id=selected_llm_id,
+            llm_model=target_llm["model"],
+            isolation_customer_id=normalized_customer_id,
+            original_query=request.query,
+            rewritten_query=request.query,
+            force_refresh=getattr(request, 'force_refresh', False),
+        )
+        query_trace.add("query_context_ready", query_context.to_trace())
 
         feedback_instruction = build_feedback_instruction(username)
 
-        # ====== 多轮对话大模型意图重写 (LLM Query Rewriting) ======
-        # 当用户在当前对话中省略了主语/条件时，由 LLM 根据上下文补全
+        # ====== 对话上下文 Gate + 必要时意图重写 ======
         actual_search_query = request.query
+        use_context, context_reason, context_source = should_use_conversation_context(
+            client=new_client,
+            model=target_llm["model"],
+            query=request.query,
+            history=request.history,
+        )
+        query_trace.add("context_gate", {
+            "use_context": use_context,
+            "reason": context_reason,
+            "source": context_source,
+            "history_count": len(request.history or []),
+        })
 
-        if request.history:
+        context_str = ""
+        if use_context:
+            context_text = compact_history_for_context_gate(
+                request.history,
+                max_turns=min(tenant_settings.get("context_len", 4), 2),
+                include_sql=True,
+            )
+            context_str = f"【历史对话上下文】\n{context_text}\n================\n" if context_text else ""
+
             rewrite_prompt = f"""
             你是一个底层的搜索意图重写引擎。
             请根据用户的【历史对话上下文】，判断用户的【最新提问】是否省略了主语、指标名称或前提条件。
@@ -1292,6 +1306,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             except Exception as e:
                 print(f"[大模型重写意图失败] 降级使用原提问: {e}")
                 actual_search_query = request.query
+        query_context.rewritten_query = actual_search_query
+        query_trace.add("intent_rewritten", {
+            "original_query": request.query,
+            "rewritten_query": actual_search_query,
+            "changed": actual_search_query != request.query,
+        })
 
         # ---- 缓存 Key 构建 ----
         question_cache_key = build_question_cache_key(
@@ -1305,6 +1325,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         # 临时替换 get_related_documentation 方法，加入混合检索和重排序逻辑
         original_get_docs = tenant_vn.get_related_documentation
         keyword_docs_cache = None
+        retrieved_context = RetrievedContext()
 
         def filtered_get_docs(*args, **kwargs):
             nonlocal keyword_docs_cache
@@ -1332,21 +1353,22 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
             # 召回并过滤业务规则
             matched_rule_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
+            retrieved_context.rule_docs = matched_rule_docs
             forced_table_candidates = set()
             if ENABLE_RULE_STRICT_TABLE_CHECK:
                 forced_table_candidates = extract_forced_table_candidates(matched_rule_docs)
                 if forced_table_candidates:
                     print(f"[规则约束] 命中强规则候选表: {sorted(forced_table_candidates)}")
+            retrieved_context.forced_table_candidates = forced_table_candidates
 
             # 构建 Top 3 规则提示
-            matched_rules_prompt = ""
-            if matched_rule_docs:
-                top_prompt_rules = matched_rule_docs[:3]
-                rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_prompt_rules)])
-                matched_rules_prompt = (
-                    "\n【命中业务规则（Top 3，按相关性重排，必须优先遵守）】\n"
-                    f"{rules_text}\n"
-                )
+            matched_rules_prompt = build_matched_rules_prompt(matched_rule_docs, max_items=3)
+            retrieved_context.rule_prompt = matched_rules_prompt
+            query_trace.add("rules_retrieved", {
+                "rule_count": len(matched_rule_docs),
+                "prompt_rule_count": min(3, len(matched_rule_docs)),
+                "forced_tables": sorted(forced_table_candidates),
+            })
 
             # ---- 数据库方言约束 ----
             dialect_rule = ""
@@ -1452,7 +1474,54 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             """
 
             # 获取相关表 DDL
-            related_ddl = tenant_vn.get_related_ddl(actual_search_query)
+            vector_related_ddl = tenant_vn.get_related_ddl(actual_search_query)
+            ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
+            related_ddl = hybrid_retrieve_ddl(
+                query=actual_search_query,
+                vector_ddl=vector_related_ddl or "",
+                ddl_corpus=ddl_corpus,
+                max_items=8,
+            )
+            retrieved_context.ddl = related_ddl or ""
+            if not related_ddl:
+                retrieved_context.missing_slots.append("ddl")
+            query_trace.add("ddl_retrieved", {
+                "ddl_chars": len(related_ddl or ""),
+                "vector_ddl_chars": len(vector_related_ddl or ""),
+                "ddl_corpus_count": len(ddl_corpus),
+                "tables_with_customer_id": sorted(extract_tables_with_column_from_ddl(related_ddl or "")),
+                "table_count": len(extract_table_names_from_ddl(related_ddl or "")),
+            })
+
+            if not related_ddl:
+                retrieved_context.confidence = estimate_retrieval_confidence(retrieved_context)
+                query_trace.add("rag_quality_gate_blocked", {
+                    "reason": "missing_ddl",
+                    "retrieval": retrieved_context.to_trace(),
+                })
+                log_sql_failure_sample(
+                    tenant_id=tenant_id,
+                    username=username,
+                    query=request.query,
+                    dialect=active_db_type,
+                    error="RAG 质量闸门拦截：未召回到 DDL",
+                    sql=None,
+                    query_trace=query_trace.events,
+                    matched_rules=matched_rule_docs,
+                    matched_experiences=similar_items,
+                )
+                await emit_done(add_total_elapsed({
+                    "title": "缺少表结构",
+                    "message": "当前问题没有召回到可用表结构，系统已停止生成 SQL，避免猜表或猜字段。请先在知识库中训练相关表，或换一种包含明确业务对象/表含义的问法。",
+                    "sql": None,
+                    "data": [],
+                    "error": "RAG 质量闸门拦截：未召回到 DDL",
+                    "chart_suggestion": "text_only",
+                    "suggestions": [],
+                    "thought_process": "",
+                    "token_usage": {"user": user_bubble_tokens, "ai": 0},
+                }))
+                return
             ddl_reminder = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
             # 组装最终 prompt
@@ -1490,6 +1559,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         matched_rules_text=matched_rules_prompt,
                         on_progress=emit_threadsafe,
                     )
+                    query_trace.add("complex_planner_finished", {
+                        "mode": complex_result.get("mode"),
+                        "sub_result_count": len(complex_result.get("sub_results") or []),
+                    })
 
                     if complex_result.get("mode") == "complex":
                         sub_results = complex_result["sub_results"]
@@ -1514,9 +1587,23 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                                 tables=list(set(used_tables)),
                                 elapsed_time=round(time.time() - request_start_time, 4),
                                 model=target_llm["model"],
+                                query_trace=query_trace.events,
                             )
                         except Exception as log_err:
                             print(f"[Complex] 审计日志异常: {log_err}")
+
+                        if fail_count > 0:
+                            log_sql_failure_sample(
+                                tenant_id=tenant_id,
+                                username=username,
+                                query=request.query,
+                                dialect=active_db_type,
+                                error=f"复杂问题子任务失败 {fail_count}/{len(sub_results)}",
+                                sql="; ".join([r.sql or "" for r in sub_results if r.sql]),
+                                query_trace=query_trace.events,
+                                matched_rules=matched_rule_docs,
+                                matched_experiences=similar_items,
+                            )
 
                         total_ai_tokens = sum((r.token_usage or {}).get("ai", 0) for r in sub_results)
                         complex_payload = add_total_elapsed({
@@ -1564,9 +1651,14 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 cached_sql = get_cached_exact_sql(question_cache_key)
                 if cached_sql:
                     print("[缓存命中] 完全相同问题命中 SQL 缓存，跳过大模型生成")
+            query_trace.add("exact_sql_cache_checked", {
+                "hit": bool(cached_sql),
+                "force_refresh": getattr(request, 'force_refresh', False),
+            })
 
             # 二级缓存：RAG 相似问题召回，提供 Few-Shot 参考
             similar_sql_hint = ""
+            raw_similar_count = 0
             if not cached_sql:
                 is_force_refresh = getattr(request, 'force_refresh', False)
                 similar_items = None if is_force_refresh else get_cached_rag_similar(question_cache_key)
@@ -1577,26 +1669,32 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     except Exception:
                         similar_items = []
                     set_cached_rag_similar(question_cache_key, similar_items)
+                raw_similar_count = len(similar_items or [])
+                similar_items = filter_similar_sql_items(
+                    similar_items=similar_items or [],
+                    current_ddl=related_ddl or "",
+                    dialect=active_db_type,
+                    max_items=3,
+                )
+                retrieved_context.similar_items = similar_items or []
 
                 if similar_items:
-                    # 优先匹配完全一致的问题，否则取第一个相似结果作为 Few-Shot
-                    top_item = next(
-                        (item for item in similar_items
-                         if normalize_question_text(item.get("question", "")) == normalize_question_text(request.query) and item.get("sql")),
-                        similar_items[0]
+                    similar_sql_hint, _top_item = build_similar_sql_hint(
+                        similar_items,
+                        actual_search_query,
+                        request.query,
+                        dialect=active_db_type,
                     )
-                    q_demo = (top_item.get("question") or "").strip()
-                    sql_demo = strip_sql_fence(top_item.get("sql") or "")
+                    retrieved_context.similar_sql_hint = similar_sql_hint
 
-                    if q_demo and sql_demo:
-                        similar_sql_hint = (
-                            "\n\n【RAG 标准经验库参考（非常重要）】\n"
-                            f"知识库中匹配到高度类似的问题: {q_demo}\n"
-                            f"对应的标准 SQL 模板:\n{sql_demo}\n"
-                            "必须严格遵守：\n"
-                            "1. 如果这条参考 SQL 与用户问题相关，请优先复用这条参考 SQL 的表关联逻辑、聚合结构和方言函数。\n"
-                            "2. 标准 SQL 模板中可能包含 '?' 作为参数占位符，请你【务必】根据当前用户的实际提问，将所有的 '?' 替换为真实的数值或过滤条件，输出一条可直接在数据库中跑通的成品 SQL！"
-                        )
+            retrieved_context.confidence = estimate_retrieval_confidence(retrieved_context)
+            query_trace.add("similar_sql_retrieved", {
+                "raw_similar_count": raw_similar_count,
+                "similar_count": len(retrieved_context.similar_items),
+                "hint_chars": len(similar_sql_hint or ""),
+                "confidence": retrieved_context.confidence,
+                "missing_slots": retrieved_context.missing_slots,
+            })
 
             # ====== 调用共享 SQL 生成管线 ======
             await emit_progress("generating_sql", "正在生成并审查 SQL…")
@@ -1616,6 +1714,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 pre_generated_sql=cached_sql,
                 forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
             )
+            query_trace.add("sql_pipeline_finished", {
+                "error": bool(pipeline_result.get("error")),
+                "is_pseudo_sql": bool(pipeline_result.get("is_pseudo_sql")),
+                "has_sql": bool(pipeline_result.get("sql")),
+                "row_count": len(pipeline_result.get("data") or []),
+                "retrieval": retrieved_context.to_trace(),
+            })
 
             sql_generation_prompt = final_query + similar_sql_hint
 
@@ -1637,6 +1742,17 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             if pipeline_result["error"]:
                 fail_msg = pipeline_result["error"]
                 ai_bubble_tokens = get_token_count(fail_msg, target_llm["model"])
+                log_sql_failure_sample(
+                    tenant_id=tenant_id,
+                    username=username,
+                    query=request.query,
+                    dialect=active_db_type,
+                    error=fail_msg,
+                    sql=pipeline_result.get("sql"),
+                    query_trace=query_trace.events,
+                    matched_rules=matched_rule_docs,
+                    matched_experiences=similar_items,
+                )
                 await emit_done(add_total_elapsed({
                     "title": "SQL任务执行失败",
                     "message": f"系统已按任务链自动重试 3 轮（生成->语法审查->执行），仍未成功。最后原因：{fail_msg}",
@@ -1749,7 +1865,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 sql=safe_sql,
                 tables=used_tables,
                 elapsed_time=final_elapsed,
-                model=actual_model
+                model=actual_model,
+                query_trace=query_trace.events,
             )
         except Exception as log_err:
             print(f"日志记录流程异常: {log_err}")
@@ -1773,6 +1890,18 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         try:
             await _run_impl()
         except Exception as e:
+            try:
+                log_sql_failure_sample(
+                    tenant_id=current_user.get("tenant_id", ""),
+                    username=current_user.get("username", ""),
+                    query=request.query,
+                    dialect=app_state.active_db_types.get(current_user.get("tenant_id", ""), ""),
+                    error=f"未捕获异常: {str(e)}",
+                    sql=None,
+                    query_trace=query_trace.events if 'query_trace' in locals() else [],
+                )
+            except Exception as log_err:
+                print(f"[失败样本] 外层异常记录失败: {log_err}")
             await emit_error(f"查询失败: {str(e)}")
 
     # 在事件循环中创建后台任务执行主逻辑
@@ -1833,7 +1962,11 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
             if not is_safe:
                 print(f"[兜底修复] 发现 AI 漏写隔离条件，正在尝试使用 AST 自动补齐...")
                 current_dialect = getattr(tenant_vn, "dialect", "mysql")
-                fixed_sql = auto_inject_tenant_isolation(clean_sql, str(normalized_customer_id), current_dialect)
+                fixed_sql = auto_inject_tenant_isolation(
+                    clean_sql,
+                    str(normalized_customer_id),
+                    dialect=current_dialect,
+                )
 
                 # 验证修复结果是否有效且安全
                 if fixed_sql and str(normalized_customer_id) in fixed_sql:
@@ -1851,6 +1984,19 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
                         "sql": clean_sql,
                         "data": [],
                     }
+
+        current_dialect = getattr(tenant_vn, "dialect", "mysql")
+        if (current_dialect or "").lower() == "clickhouse":
+            clean_sql = fix_clickhouse_sql(clean_sql)
+
+        valid, validation_reason = validate_final_sql_before_execution(
+            tenant_vn=tenant_vn,
+            sql=clean_sql,
+            dialect=current_dialect,
+            timeout_sec=10,
+        )
+        if not valid:
+            raise HTTPException(status_code=400, detail=validation_reason)
 
         # 执行 SQL（经过安全审查的 clean_sql）
         df = tenant_vn.run_sql(clean_sql)

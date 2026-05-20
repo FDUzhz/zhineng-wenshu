@@ -570,7 +570,7 @@ class ComplexQueryEngine:
             max_rounds=2,  # 子任务最多重试 2 轮（总管线已够稳健）
             max_limit=self.settings.get("max_limit", 500),
             timeout_sec=float(self.settings.get("timeout", 30)),
-            enable_isolation_injection=False,  # Prompt 中已含隔离条件
+            enable_isolation_injection=True,
             pre_generated_sql=None,
         )
 

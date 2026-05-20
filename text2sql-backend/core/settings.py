@@ -35,7 +35,14 @@ class Settings(BaseSettings):
 
     # ---- CORS ----
     # 允许跨域访问的前端源列表，逗号分隔
-    cors_origins: str = "http://localhost:5173,http://localhost:8000"
+    cors_origins: str = (
+        "http://localhost:5173,"
+        "http://localhost:8000,"
+        "http://1.117.204.112,"
+        "http://1.117.204.112:5173,"
+        "http://1.117.204.112:8080"
+    )
+    cors_origin_regex: str = r"^https?://(localhost|127\.0\.0\.1|1\.117\.204\.112)(:\d+)?$"
 
     # ---- SQL 执行器 ----
     # ThreadPoolExecutor 最大工作线程数，控制并行 SQL 执行的并发上限
