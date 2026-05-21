@@ -14,7 +14,7 @@ from services.rag_retriever import (
 def test_hybrid_retrieve_ddl_merges_vector_and_keyword_matches():
     vector_ddl = "CREATE TABLE `mka_memberses` (\n  Id String,\n  CustomerId String\n);"
     ddl_corpus = [
-        "CREATE TABLE `ord_orders` (\n  Id String,\n  MemberId String,\n  Amount Decimal\n);",
+        "CREATE TABLE `ord_orders` (\n  Id String,\n  MemberId String,\n  Amount Decimal -- 订单金额\n);",
         "CREATE TABLE `afe_activity` (\n  Id String,\n  Name String\n);",
     ]
 
@@ -23,6 +23,18 @@ def test_hybrid_retrieve_ddl_merges_vector_and_keyword_matches():
     assert "mka_memberses" in ddl
     assert "ord_orders" in ddl
     assert "afe_activity" not in ddl
+
+
+def test_hybrid_retrieve_ddl_accepts_vanna_list_output():
+    vector_ddl = [
+        "CREATE TABLE `mka_memberses` (\n  Id String,\n  CustomerId String\n);",
+        "CREATE TABLE `member_login` (\n  MemberId String,\n  LoginAt DateTime -- 活跃登录时间\n);",
+    ]
+
+    ddl = hybrid_retrieve_ddl("本月活跃会员数是多少", vector_ddl, [])
+
+    assert "mka_memberses" in ddl
+    assert "member_login" in ddl
 
 
 def test_extract_table_names_from_ddl_handles_quoted_names():

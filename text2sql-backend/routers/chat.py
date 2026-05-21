@@ -214,6 +214,16 @@ def _quote_sql_literal(value: str) -> str:
     return str(value).replace("'", "''")
 
 
+def _normalize_sql_table_name(name: str) -> str:
+    """Normalize SQL table identifiers for matching DDL tables with AST refs."""
+    if not name:
+        return ""
+    normalized = str(name).strip().strip("`\"[]")
+    if "." in normalized:
+        normalized = normalized.split(".")[-1].strip("`\"[]")
+    return normalized.lower()
+
+
 def extract_tables_with_column_from_ddl(ddl_text: str, column_name: str = "CustomerId") -> set[str]:
     """
     从 prompt/DDL 文本中识别包含指定字段的物理表。
@@ -226,16 +236,24 @@ def extract_tables_with_column_from_ddl(ddl_text: str, column_name: str = "Custo
         return tables
 
     create_pattern = re.compile(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?\s*\((.*?)\)\s*;",
+        r"CREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        r"(?P<table>(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?)\s*\(",
         re.IGNORECASE | re.DOTALL,
     )
-    col_pattern = re.compile(rf"^[\s`\"\[]*{re.escape(column_name)}[\]`\"\s]+", re.IGNORECASE | re.MULTILINE)
+    col_pattern = re.compile(
+        rf"^\s*[`\"\[]?{re.escape(column_name)}[`\"\]]?\s+",
+        re.IGNORECASE | re.MULTILINE,
+    )
 
-    for match in create_pattern.finditer(ddl_text):
-        table_name = match.group(1)
-        column_block = match.group(2) or ""
-        if col_pattern.search(column_block):
-            tables.add(table_name.lower())
+    matches = list(create_pattern.finditer(ddl_text))
+    for idx, match in enumerate(matches):
+        table_name = _normalize_sql_table_name(match.group("table"))
+        if not table_name:
+            continue
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(ddl_text)
+        ddl_block = ddl_text[match.start():next_start]
+        if col_pattern.search(ddl_block):
+            tables.add(table_name)
 
     return tables
 
@@ -249,14 +267,36 @@ def _immediate_table_refs(select: exp.Select) -> list[tuple[str, str]]:
     refs = []
     from_exp = _select_from_expression(select)
     if from_exp and isinstance(from_exp.this, exp.Table):
-        refs.append((from_exp.this.alias_or_name, from_exp.this.name))
+        refs.append((from_exp.this.alias_or_name, _normalize_sql_table_name(from_exp.this.name)))
 
     for join in select.args.get("joins") or []:
         join_target = getattr(join, "this", None)
         if isinstance(join_target, exp.Table):
-            refs.append((join_target.alias_or_name, join_target.name))
+            refs.append((join_target.alias_or_name, _normalize_sql_table_name(join_target.name)))
 
     return [(alias, name) for alias, name in refs if alias and name]
+
+
+def _is_isolation_column(expr_node, isolate_col: str) -> bool:
+    return isinstance(expr_node, exp.Column) and (expr_node.name or "").lower() == isolate_col.lower()
+
+
+def _literal_matches_tenant(expr_node, tenant_id: str) -> bool:
+    if isinstance(expr_node, exp.Literal):
+        return str(expr_node.this).strip("'\"") == str(tenant_id)
+    return str(expr_node).strip("'\"") == str(tenant_id)
+
+
+def _has_tenant_isolation_condition(expression, tenant_id: str, isolate_col: str = "CustomerId") -> bool:
+    """Detect whether SQL already contains CustomerId = tenant_id."""
+    for eq in expression.find_all(exp.EQ):
+        left = getattr(eq, "left", None)
+        right = getattr(eq, "right", None)
+        if _is_isolation_column(left, isolate_col) and _literal_matches_tenant(right, tenant_id):
+            return True
+        if _is_isolation_column(right, isolate_col) and _literal_matches_tenant(left, tenant_id):
+            return True
+    return False
 
 
 def auto_inject_tenant_isolation(
@@ -291,12 +331,15 @@ def auto_inject_tenant_isolation(
         # 将字符串解析为 AST 语法树
         expression = sqlglot.parse_one(raw_sql, read=dialect)
 
-        eligible_tables = {t.lower() for t in eligible_tables} if eligible_tables is not None else None
+        eligible_tables = {_normalize_sql_table_name(t) for t in eligible_tables} if eligible_tables is not None else None
+        eligible_tables = {t for t in eligible_tables} if eligible_tables is not None else None
         injected_count = 0
+        referenced_tables = set()
 
         # 遍历所有的 SELECT 查询块（包括主查询和所有子查询）
         for select in expression.find_all(exp.Select):
             for table_alias, table_name in _immediate_table_refs(select):
+                referenced_tables.add(table_name)
                 if eligible_tables is not None and table_name.lower() not in eligible_tables:
                     continue
 
@@ -305,7 +348,16 @@ def auto_inject_tenant_isolation(
                 injected_count += 1
 
         if eligible_tables is not None and injected_count == 0:
-            print(f"[AST 隔离] SQL 未引用带 {isolate_col} 的物理表，跳过租户条件注入。")
+            if _has_tenant_isolation_condition(expression, str(tenant_id), isolate_col):
+                print(
+                    f"[AST 隔离] SQL 已包含 {isolate_col} = {tenant_id}，无需重复注入。"
+                    f" SQL引用表={sorted(referenced_tables)}，可注入表={sorted(eligible_tables)}"
+                )
+            else:
+                print(
+                    f"[AST 隔离] SQL 未引用带 {isolate_col} 的物理表，跳过租户条件注入。"
+                    f" SQL引用表={sorted(referenced_tables)}，可注入表={sorted(eligible_tables)}"
+                )
 
         # 将修改后的语法树重新转回 SQL 字符串
         return expression.sql(dialect=dialect, pretty=True)
@@ -352,6 +404,46 @@ def build_question_cache_key(tenant_id: str, db_name: str, llm_id: str, question
     """
     normalized_q = normalize_question_text(question)
     return f"{tenant_id}::{db_name or ''}::{llm_id or ''}::{normalized_q}"
+
+
+def _get_source_error_message(error: Exception) -> str:
+    detail = getattr(error, "detail", None)
+    if detail:
+        return str(detail)
+    return str(error) or error.__class__.__name__
+
+
+def _mask_source_for_trace(source: dict | None) -> dict:
+    if not source:
+        return {}
+    return {
+        "id": source.get("id", ""),
+        "name": source.get("name", ""),
+        "db_type": source.get("db_type", ""),
+        "host": source.get("host", ""),
+        "port": source.get("port", ""),
+        "database": source.get("database", ""),
+        "sqlite_path": source.get("sqlite_path", ""),
+        "csv_path": source.get("csv_path", ""),
+        "csv_table_name": source.get("csv_table_name", ""),
+    }
+
+
+def _resolve_saved_data_source(settings: dict) -> tuple[dict | None, str]:
+    """Pick the tenant's persisted default data source, falling back to the first saved source."""
+    settings = settings or {}
+    sources = settings.get("saved_data_sources") or []
+    default_source_id = settings.get("default_data_source_id") or ""
+
+    if default_source_id:
+        source = next((s for s in sources if s.get("id") == default_source_id), None)
+        if source:
+            return source, "default_data_source"
+        return None, "default_data_source_not_found"
+
+    if sources:
+        return sources[0], "first_saved_data_source"
+    return None, "no_saved_data_source"
 
 
 def _prune_expired_cache(cache_map: dict, ttl_sec: int, now_ts: float):
@@ -539,7 +631,18 @@ def strip_sql_fence(raw_sql: str) -> str:
     """
     if not raw_sql:
         return ""
-    return re.sub(r'```sql\\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
+    sql = str(raw_sql).strip()
+    sql = re.sub(r"^```(?:sql|clickhouse)?\s*", "", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\s*```$", "", sql)
+    return sql.strip()
+
+
+def dataframe_to_json_records(df) -> list[dict]:
+    """Convert a DataFrame to JSON-safe records, replacing NaN/NaT with None."""
+    if df is None:
+        return []
+    safe_df = df.astype(object).where(df.notna(), None)
+    return safe_df.to_dict(orient='records')
 
 
 def _replace_simple_function(sql: str, mysql_name: str, clickhouse_name: str) -> str:
@@ -572,6 +675,35 @@ def _join_clickhouse_tail(body: str, settings_tail: str = "", format_tail: str =
     if format_tail:
         parts.append(format_tail.strip())
     return "\n".join(parts).strip()
+
+
+def _quote_clickhouse_identifier(identifier: str) -> str:
+    return f"`{str(identifier).replace('`', '``')}`"
+
+
+def _quote_clickhouse_non_ascii_aliases(sql: str) -> str:
+    """
+    Quote non-ASCII aliases for ClickHouse.
+
+    LLMs often emit aliases such as `AS 本月注册会员总数`. ClickHouse treats an
+    unquoted Chinese alias as an invalid token, so quote these aliases before
+    the final EXPLAIN/execute step.
+    """
+    if not sql:
+        return sql
+
+    alias_pattern = re.compile(
+        r"(\bAS\s+)(?![`\"])([^\s,;()]+)(?=\s*(?:,|\bFROM\b|\bSETTINGS\b|\bFORMAT\b|$))",
+        flags=re.IGNORECASE,
+    )
+
+    def repl(match):
+        prefix, alias = match.group(1), match.group(2)
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", alias):
+            return match.group(0)
+        return prefix + _quote_clickhouse_identifier(alias)
+
+    return alias_pattern.sub(repl, sql)
 
 
 def fix_clickhouse_sql(sql: str) -> str:
@@ -637,6 +769,7 @@ def fix_clickhouse_sql(sql: str) -> str:
         fixed,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    fixed = _quote_clickhouse_non_ascii_aliases(fixed)
 
     upper = fixed.upper()
     has_join = bool(re.search(r'\bJOIN\b', upper))
@@ -646,7 +779,7 @@ def fix_clickhouse_sql(sql: str) -> str:
     return _join_clickhouse_tail(fixed, settings_tail, format_tail)
 
 
-def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: str = "mysql") -> dict:
+def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: str = "mysql", ddl: str | None = None) -> dict:
     """
     由 LLM 进行 SQL 语法审查。
 
@@ -669,6 +802,7 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
     Returns:
         dict: {"passed": bool, "sql": str, "reason": str}
     """
+    ddl_section = f"\n【相关表结构参考】\n{ddl}\n" if ddl else ""
     review_prompt = f"""
         你是资深 SQL 审查专家。请对以下 SQL 进行语法与可执行性审查。
 
@@ -684,6 +818,7 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
         "reason": "简短原因"
         }}
 
+        {ddl_section}
         方言：{dialect}
         待审查 SQL：
         {sql}
@@ -730,6 +865,77 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
         return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason}
     except Exception as e:
         return {"passed": False, "sql": sql, "reason": f"语法审查异常: {str(e)}"}
+
+
+def repair_sql_with_validation_error(
+    client: OpenAI,
+    model: str,
+    sql: str,
+    dialect: str,
+    validation_error: str,
+    original_question: str = "",
+) -> dict:
+    """
+    Ask the LLM to repair a SQL statement using the real database validation error.
+
+    This is intentionally generic: database/parser errors are fed back to the
+    model, while code only enforces output shape and safety checks later.
+    """
+    repair_prompt = f"""
+        你是资深 {dialect} SQL 修复专家。下面这条 SQL 已经生成完成，但真实数据库语法校验失败。
+
+        请根据【数据库错误】只修复 SQL 语法/方言/别名/函数/括号/SETTINGS 等问题。
+        严格要求：
+        1. 不要改变业务语义、过滤条件、统计口径和时间范围。
+        2. 不要删除已有的租户隔离条件（如 CustomerId 条件）。
+        3. 只输出 JSON，不要输出解释性文字。
+        4. JSON 中 sql 必须是一条可直接执行的 SELECT/WITH 查询。
+
+        输出格式：
+        {{
+          "repaired": true/false,
+          "sql": "修复后的SQL；如果无法修复则返回原SQL",
+          "reason": "简短说明"
+        }}
+
+        用户问题：
+        {original_question}
+
+        方言：
+        {dialect}
+
+        数据库错误：
+        {validation_error}
+
+        待修复 SQL：
+        {sql}
+    """
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": repair_prompt}],
+            temperature=0,
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        json_match = re.search(r'\{.*\}', content, re.DOTALL)
+        if not json_match:
+            return {"repaired": False, "sql": sql, "reason": "SQL 修复返回非 JSON"}
+
+        payload = json.loads(json_match.group())
+        repaired_sql = strip_sql_fence(payload.get("sql") or sql)
+        if not repaired_sql:
+            repaired_sql = sql
+        repaired = payload.get("repaired", False)
+        if isinstance(repaired, str):
+            repaired = repaired.strip().lower() in ["true", "1", "yes", "ok"]
+        return {
+            "repaired": bool(repaired),
+            "sql": repaired_sql,
+            "reason": str(payload.get("reason") or ""),
+        }
+    except Exception as e:
+        return {"repaired": False, "sql": sql, "reason": f"SQL 修复异常: {str(e)}"}
 
 
 def validate_final_sql_before_execution(tenant_vn, sql: str, dialect: str, timeout_sec: float = 10) -> tuple[bool, str]:
@@ -861,6 +1067,7 @@ def run_sql_generation_pipeline(
     enable_isolation_injection: bool = True,
     pre_generated_sql: str | None = None,
     forced_table_candidates: set | None = None,
+    ddl: str | None = None,
 ) -> dict:
     """
     核心 SQL 生成管线：多轮 LLM 调用 → think 标签提取 → SQL 提取
@@ -924,7 +1131,7 @@ def run_sql_generation_pipeline(
             round_hint = (
                 "\n\n【上一轮失败原因（请据此修复 SQL）】\n"
                 f"{last_failure_reason}\n"
-                "请输出一条可直接执行的 SQL（仅 SQL，不要解释）。"
+                "请输出一条可直接执行的 SQL，同时保持原有的输出格式（含 <think> 标签）。"
             )
 
         if clean_sql and pre_generated_sql:
@@ -1011,6 +1218,7 @@ def run_sql_generation_pipeline(
             model=llm_model,
             sql=clean_sql,
             dialect=dialect,
+            ddl=ddl,
         )
         if not syntax_review.get("passed"):
             last_failure_reason = f"第 {round_no} 轮语法审查未通过: {syntax_review.get('reason', '未知原因')}"
@@ -1062,7 +1270,51 @@ def run_sql_generation_pipeline(
                 timeout_sec=timeout_sec,
             )
             if not valid:
-                last_failure_reason = f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}"
+                repair_result = repair_sql_with_validation_error(
+                    client=llm_client,
+                    model=llm_model,
+                    sql=safe_sql,
+                    dialect=dialect,
+                    validation_error=validation_reason,
+                    original_question=question,
+                )
+                repaired_sql = repair_result.get("sql") or safe_sql
+                if repair_result.get("repaired") and repaired_sql.strip() != safe_sql.strip():
+                    if (dialect or "").lower() == "clickhouse":
+                        repaired_sql = fix_clickhouse_sql(repaired_sql)
+                    repaired_sql = enforce_sql_limit(repaired_sql, max_limit=max_limit, dialect=dialect)
+
+                    if not tenant_vn.is_sql_safe(repaired_sql):
+                        last_failure_reason = f"第 {round_no} 轮 SQL 修复后触发安全规则（包含危险关键词）"
+                        continue
+
+                    if enable_isolation_injection and isolation_customer_id and str(isolation_customer_id) not in repaired_sql:
+                        last_failure_reason = f"第 {round_no} 轮 SQL 修复后丢失租户隔离条件，已物理拦截。"
+                        continue
+
+                    repaired_valid, repaired_reason = validate_final_sql_before_execution(
+                        tenant_vn=tenant_vn,
+                        sql=repaired_sql,
+                        dialect=dialect,
+                        timeout_sec=timeout_sec,
+                    )
+                    if repaired_valid:
+                        safe_sql = repaired_sql
+                        future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
+                        df = future.result(timeout=timeout_sec)
+                        break
+
+                    last_failure_reason = (
+                        f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
+                        f"LLM 修复后仍失败: {repaired_reason}"
+                    )
+                    clean_sql = repaired_sql
+                    continue
+
+                last_failure_reason = (
+                    f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
+                    f"LLM 修复未产生有效 SQL: {repair_result.get('reason', '')}"
+                )
                 continue
 
             future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
@@ -1105,9 +1357,8 @@ def run_sql_generation_pipeline(
             "pseudo_message": None,
         }
 
-    # NaN 清洗：将 DataFrame 中的 NaN 替换为 None（JSON 兼容）
-    df = df.replace({float('nan'): None})
-    json_data = df.to_dict(orient='records')
+    # NaN/NaT 清洗：转换为 JSON 兼容的 None
+    json_data = dataframe_to_json_records(df)
 
     # 启发式图表建议：如果第一条数据包含数值，建议用柱状图
     chart = "table"
@@ -1218,6 +1469,75 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         user_bubble_tokens = get_token_count(request.query, target_llm["model"])
         new_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
 
+        # ---- 恢复/校验活跃数据源 ----
+        # app_state 是进程内状态，服务重启后租户的 active_db_* 会丢失。
+        # 在进入 RAG 前优先从持久化的默认数据源恢复，避免在空数据源上误判为“未训练表结构”。
+        if not app_state.active_db_names.get(tenant_id):
+            source, source_reason = _resolve_saved_data_source(tenant_settings)
+            if source:
+                query_trace.add("data_source_restore_started", {
+                    "reason": source_reason,
+                    "source": _mask_source_for_trace(source),
+                })
+                try:
+                    from routers.database import _connect_with_source_config
+                    await asyncio.to_thread(_connect_with_source_config, source, tenant_id)
+                    query_trace.add("data_source_restored", {
+                        "source_id": source.get("id", ""),
+                        "active_db_name": app_state.active_db_names.get(tenant_id, ""),
+                        "active_db_type": app_state.active_db_types.get(tenant_id, ""),
+                    })
+                except Exception as e:
+                    err_msg = _get_source_error_message(e)
+                    query_trace.add("data_source_restore_failed", {
+                        "source": _mask_source_for_trace(source),
+                        "error": err_msg,
+                    })
+                    log_sql_failure_sample(
+                        tenant_id=tenant_id,
+                        username=username,
+                        query=request.query,
+                        dialect=source.get("db_type", ""),
+                        error=f"数据源恢复失败: {err_msg}",
+                        sql=None,
+                        query_trace=query_trace.events,
+                    )
+                    await emit_done(add_total_elapsed({
+                        "title": "数据源未连接",
+                        "message": f"当前租户保存的数据源无法自动恢复连接：{err_msg}。请先到数据源管理重新连接或切换数据源。",
+                        "sql": None,
+                        "data": [],
+                        "error": f"数据源恢复失败: {err_msg}",
+                        "chart_suggestion": "text_only",
+                        "suggestions": [],
+                        "thought_process": "",
+                        "token_usage": {"user": user_bubble_tokens, "ai": 0},
+                    }))
+                    return
+            else:
+                query_trace.add("data_source_missing", {"reason": source_reason})
+                log_sql_failure_sample(
+                    tenant_id=tenant_id,
+                    username=username,
+                    query=request.query,
+                    dialect="",
+                    error="当前租户未配置可用数据源",
+                    sql=None,
+                    query_trace=query_trace.events,
+                )
+                await emit_done(add_total_elapsed({
+                    "title": "数据源未连接",
+                    "message": "当前租户未连接数据源，也没有可自动恢复的已保存数据源。请先到数据源管理连接或切换数据源。",
+                    "sql": None,
+                    "data": [],
+                    "error": "当前租户未配置可用数据源",
+                    "chart_suggestion": "text_only",
+                    "suggestions": [],
+                    "thought_process": "",
+                    "token_usage": {"user": user_bubble_tokens, "ai": 0},
+                }))
+                return
+
         # ---- 初始化租户 VN 实例 ----
         tenant_vn = app_state.get_vn(tenant_id)
         tenant_vn.client = new_client
@@ -1226,7 +1546,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         tenant_vn.config['temperature'] = float(tenant_settings.get("temperature", 0.1))
         tenant_vn.temperature = float(tenant_settings.get("temperature", 0.1))
 
-        active_db_type = app_state.active_db_types.get(tenant_id, "mysql")
+        active_db_name = app_state.active_db_names.get(tenant_id, "")
+        active_db_type = app_state.active_db_types.get(tenant_id) or tenant_vn.config.get("dialect", "sqlite")
         tenant_vn.dialect = active_db_type
         tenant_vn.config['dialect'] = active_db_type
 
@@ -1239,7 +1560,6 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             tenant_vn.isolation_field_name = 'CustomerId'
             print(f"[数据隔离] 已为租户 {tenant_id} 准备底层安全网关，拦截条件：CustomerId = {normalized_customer_id}")
 
-        active_db_name = app_state.active_db_names.get(tenant_id, "")
         selected_llm_id = request.llm_id or default_id or target_llm.get("id", "")
         query_context = QueryContext(
             tenant_id=tenant_id,
@@ -1260,7 +1580,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         # ====== 对话上下文 Gate + 必要时意图重写 ======
         actual_search_query = request.query
-        use_context, context_reason, context_source = should_use_conversation_context(
+        use_context, context_reason, context_source = await asyncio.to_thread(
+            should_use_conversation_context,
             client=new_client,
             model=target_llm["model"],
             query=request.query,
@@ -1296,10 +1617,11 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             要求：只输出最终重写后的一个句子，绝对不要包含任何解释、分析，不要带引号。
             """
             try:
-                rewrite_res = new_client.chat.completions.create(
+                rewrite_res = await asyncio.to_thread(
+                    new_client.chat.completions.create,
                     model=target_llm["model"],
                     messages=[{"role": "user", "content": rewrite_prompt}],
-                    temperature=0.0
+                    temperature=0.0,
                 )
                 actual_search_query = rewrite_res.choices[0].message.content.strip()
                 print(f"[多轮对话大模型重写] 原提问: '{request.query}' -> 重写后: '{actual_search_query}'")
@@ -1391,6 +1713,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
               i. `YEAR(date_col)` 必须写成 `toYear(date_col)`；`MONTH(date_col)` 必须写成 `toMonth(date_col)`
             - 【多表 JOIN 强制规则】：如果查询涉及两张及以上表，必须在 SQL 末尾追加 `SETTINGS distributed_product_mode = 'allow'`，否则分布式 JOIN 会直接报错。
             - 【列别名不可用于 WHERE】：SELECT 中定义的别名不能在 WHERE 子句中引用，只能在 ORDER BY 和 HAVING 中使用。WHERE 中必须使用原始表达式或子查询。
+            - 【中文别名必须引用】：如果输出中文或包含特殊字符的列别名，必须使用反引号包裹，例如 AS `本月注册会员总数`；更推荐使用英文下划线别名，如 `AS registered_member_count`。
             - 【GROUP BY 严格模式】：SELECT 中的所有非聚合字段必须出现在 GROUP BY 中。
             - 【大小写敏感】：ClickHouse 默认大小写敏感。表名、列名必须与数据库中的实际名称完全一致。如不确定，优先使用原始 DDL 中出现的拼写。
             - 【字符串比较】：ClickHouse 默认大小写敏感，`WHERE name = 'abc'` 不会匹配 'ABC'。如需忽略大小写，使用 `lower(name) = lower('abc')`。
@@ -1431,14 +1754,14 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
             2. 拒绝无数据的小作文：【仅当】用户明确使用诸如"根据上方数据写报告"、"总结一下刚才的结果"、"深度分析上面表格文字"等词汇时，你才允许输出伪 SQL 进行引导：
                SELECT 'CHAT: 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
-            3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，绝对不要反问！
-            4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的数值定义（例如：到底多少天没购买才算"流失"？）时，你【必须强制】输出伪 SQL 反问其业务定义。
+            3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，不要反问！
+            4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值、翘客等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的定义（例如：到底多少天没购买才算"流失"？）时，你【必须强制】输出伪 SQL 反问其业务定义。
                格式示例：SELECT 'CLARIFY: 请问您对【该指标】的准确业务定义是什么？（例如：超过90天未购买、积分大于5000等）'
             5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
             6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
                SELECT 'CLARIFY: 请问您对【该抽象指标】的准确定义是什么？'
-            7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，才允许反问时间。
-               绝对红线：如果用户的提问中【已经包含】了明确的时间词汇（如：近一个月、今年、所有历史等），你【绝对禁止】触发此条时间反问！如果此时你依然觉得缺少信息，请回头检查是否应该触发第 4 条（抽象指标拦截）去询问业务定义！
+            7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，允许反问时间。
+               如果用户的提问中【已经包含】了明确的时间词汇（如：近一个月、今年、所有历史等），需要按照当前时间推断，你【禁止】触发此条时间反问！如果此时你依然觉得缺少信息，请回头检查是否应该触发第 4 条（抽象指标拦截）去询问业务定义！
 
             【深度思考指令（Chain of Thought）- 极度重要】
             在生成最终的 SQL 之前，你【必须】对问题进行深度拆解，并将思考过程严格包裹在 <think> 和 </think> 标签之内。
@@ -1698,7 +2021,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
             # ====== 调用共享 SQL 生成管线 ======
             await emit_progress("generating_sql", "正在生成并审查 SQL…")
-            pipeline_result = run_sql_generation_pipeline(
+            pipeline_result = await asyncio.to_thread(
+                run_sql_generation_pipeline,
                 question=actual_search_query,
                 full_prompt=final_query + similar_sql_hint,
                 tenant_vn=tenant_vn,
@@ -1713,6 +2037,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 enable_isolation_injection=True,
                 pre_generated_sql=cached_sql,
                 forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
+                ddl=related_ddl,
             )
             query_trace.add("sql_pipeline_finished", {
                 "error": bool(pipeline_result.get("error")),
@@ -1786,9 +2111,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         message = f"为您找到 {len(json_data)} 条数据分析结果："
         suggestions = []
         title = "数据洞察"
-        chart_suggestion = 'table'
         actual_model = target_llm["model"]
         real_prompt_tokens = 0
+        ai_bubble_tokens = 0
 
         try:
             sample_keys = list(json_data[0].keys()) if json_data else []
@@ -1831,14 +2156,15 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             4. 【强烈建议画图】：如果【系统物理判定】为"是"，且含有分类维度，请务必选择 bar, line 或 pie！
             """
 
-            response = new_client.chat.completions.create(
+            response = await asyncio.to_thread(
+                new_client.chat.completions.create,
                 model=target_llm["model"],
                 messages=[{"role": "user", "content": llm_prompt}],
-                temperature=tenant_settings.get("temperature", 0.1)
+                temperature=tenant_settings.get("temperature", 0.1),
             )
 
-            real_prompt_tokens = response.usage.prompt_tokens
-            ai_bubble_tokens = response.usage.completion_tokens
+            real_prompt_tokens = getattr(response.usage, "prompt_tokens", 0)
+            ai_bubble_tokens = getattr(response.usage, "completion_tokens", 0)
             print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
 
             json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
@@ -1999,10 +2325,12 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
             raise HTTPException(status_code=400, detail=validation_reason)
 
         # 执行 SQL（经过安全审查的 clean_sql）
-        df = tenant_vn.run_sql(clean_sql)
-        df = df.replace({float('nan'): None})
-        json_data = df.to_dict(orient='records')
+        future = SQL_EXECUTOR.submit(tenant_vn.run_sql, clean_sql)
+        df = future.result(timeout=30)
+        json_data = dataframe_to_json_records(df)
         return {"data": json_data, "sql": clean_sql}
+    except concurrent.futures.TimeoutError:
+        raise HTTPException(status_code=504, detail="SQL执行超时，请缩小查询范围或增加过滤条件。")
     except HTTPException:
         raise
     except Exception as e:
@@ -2140,6 +2468,15 @@ def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get
         return default_suggestions
 
 
+def _default_question_suggestions() -> list[dict]:
+    return [
+        {"icon": "📊", "title": "销售统计", "desc": "统计今年每月销售额趋势"},
+        {"icon": "🏆", "title": "客户排行", "desc": "查询近30天消费金额最高的前10名客户"},
+        {"icon": "📈", "title": "增长分析", "desc": "统计最近6个月新增会员数量趋势"},
+        {"icon": "🛒", "title": "商品分析", "desc": "查询本月销量最高的前10个商品"},
+    ]
+
+
 @router.post("/api/refresh_suggestions")
 def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """
@@ -2155,8 +2492,9 @@ def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict =
     default_id = tenant_settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
     if not target_llm:
-        if saved_llms:
-            target_llm = saved_llms[0]
+        target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
+    if not target_llm and saved_llms:
+        target_llm = saved_llms[0]
     if not target_llm:
         raise HTTPException(status_code=400, detail="未配置可用大模型")
 
@@ -2193,16 +2531,17 @@ def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict =
 3. 问题用词须与表结构中的列名术语保持一致
 4. icon 字段必须使用一个与其提问内容高度匹配的 Emoji，如：数据总览→📊，趋势分析→📈，排行榜→🏆，用户/会员→👤，销售额/金额→💰，订单→📦，转化率/百分比→📉，异常/预警→⚠️，时间/日期→📅，地理位置→📍，评分/等级→⭐，产品/商品→🛒"""
 
-    resp = client.chat.completions.create(
-        model=target_llm["model"],
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.7,
-    )
     try:
+        resp = client.chat.completions.create(
+            model=target_llm["model"],
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.7,
+        )
         json_match = re.search(r'\[.*\]', resp.choices[0].message.content, re.DOTALL)
         suggestions = json.loads(json_match.group()) if json_match else []
-    except Exception:
-        suggestions = []
+    except Exception as e:
+        print(f"刷新推荐问题失败，已降级默认推荐: {e}")
+        suggestions = _default_question_suggestions()
 
     # 写入缓存（全量），供 GET /api/suggestions 随机抽样复用
     if suggestions:

@@ -1,7 +1,7 @@
 # Codex project rules
 
 - Do not scan, read, summarize, edit, or analyze `node_modules/`.
-- Do not scan generated directories: `dist/`, `.vite/`, `.nuxt/`, `.output/`, `.venv*/`, `coverage/`.
+- Do not scan generated directories: `dist/`, `.vite/`, `.nuxt/`, `.output/`, `data/`, `.venv*/`, `coverage/`.
 - Treat these directories as third-party or build artifacts.
 - When analyzing frontend code, focus only on:
   - `src/`

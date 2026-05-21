@@ -572,6 +572,7 @@ class ComplexQueryEngine:
             timeout_sec=float(self.settings.get("timeout", 30)),
             enable_isolation_injection=True,
             pre_generated_sql=None,
+            ddl=related_ddl,
         )
 
         elapsed = time.time() - start_time

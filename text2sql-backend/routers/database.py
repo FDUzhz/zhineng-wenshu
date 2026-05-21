@@ -17,6 +17,7 @@ import pandas as pd
 import re
 import json
 from openai import OpenAI
+from vanna.chromadb.chromadb_vector import deterministic_uuid
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
 
@@ -36,6 +37,32 @@ if not hasattr(app_state, 'active_db_names'):
     app_state.active_db_names = {}
 if not hasattr(app_state, 'active_db_types'):
     app_state.active_db_types = {}
+
+
+def _train_ddl_with_upsert(tenant_vn, ddl: str) -> str:
+    """
+    Train DDL idempotently.
+
+    Vanna's Chroma add_ddl uses deterministic_uuid(ddl) as the collection id.
+    Re-training the same DDL can therefore fail with a duplicate-id error even
+    though the desired final state already exists. Use Chroma upsert when
+    available, then fall back to delete + train for older vector stores.
+    """
+    ddl_id = deterministic_uuid(ddl) + "-ddl"
+    ddl_collection = getattr(tenant_vn, "ddl_collection", None)
+    if ddl_collection is not None and hasattr(ddl_collection, "upsert"):
+        ddl_collection.upsert(
+            documents=ddl,
+            embeddings=tenant_vn.generate_embedding(ddl),
+            ids=ddl_id,
+        )
+        return ddl_id
+
+    try:
+        return tenant_vn.train(ddl=ddl)
+    except Exception:
+        tenant_vn.remove_training_data(id=ddl_id)
+        return tenant_vn.train(ddl=ddl)
 
 
 def _normalize_source_id(db_type: str, host: str, port: int, database: str) -> str:
@@ -531,16 +558,25 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
             tenant_vn.config['isolation_field_name'] = 'CustomerId'
             tenant_vn.isolation_field_name = 'CustomerId'
 
-        # 清空旧 DDL 训练数据
-        training_data = tenant_vn.get_training_data()
-        if training_data is not None and not training_data.empty:
-            if 'training_data_type' in training_data.columns:
-                ddl_df = training_data[training_data['training_data_type'] == 'ddl']
-                for _, row in ddl_df.iterrows():
-                    tenant_vn.remove_training_data(id=str(row['id']))
+        warnings = []
+
+        # 清空旧 DDL 训练数据。单条删除失败不应中断后续训练，后续 upsert 会覆盖同 DDL 记录。
+        try:
+            training_data = tenant_vn.get_training_data()
+            if training_data is not None and not training_data.empty:
+                if 'training_data_type' in training_data.columns:
+                    ddl_df = training_data[training_data['training_data_type'] == 'ddl']
+                    for _, row in ddl_df.iterrows():
+                        ddl_id = str(row['id'])
+                        try:
+                            tenant_vn.remove_training_data(id=ddl_id)
+                        except Exception as e:
+                            warnings.append(f"旧 DDL 删除失败 {ddl_id}: {str(e)}")
+        except Exception as e:
+            warnings.append(f"读取旧 DDL 训练数据失败: {str(e)}")
 
         if not req.tables:
-            return {"status": "success", "message": "已清空 AI 的表结构记忆"}
+            return {"status": "success", "message": "已清空 AI 的表结构记忆", "warnings": warnings}
 
         dialect = tenant_vn.config.get('dialect', 'sqlite')
         active_db_name = app_state.active_db_names.get(tenant_id, "")
@@ -596,17 +632,50 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
 
                 table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
 
-        # 构建 DDL 并训练
+        # 构建 DDL 并训练。逐表容错，避免部分成功后接口整体 500 造成前端误判。
         trained_count = 0
+        failed_tables = []
+        trained_tables = []
         for t_name, cols in table_dict.items():
             if not cols:
                 cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
 
             ddl_str = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + "\n);"
-            tenant_vn.train(ddl=ddl_str)
-            trained_count += 1
+            try:
+                ddl_id = _train_ddl_with_upsert(tenant_vn, ddl_str)
+                trained_count += 1
+                trained_tables.append({"table": t_name, "id": ddl_id})
+            except Exception as e:
+                failed_tables.append({"table": t_name, "error": str(e)})
 
-        return {"status": "success", "message": f"成功同步了 {trained_count} 张表！"}
+        if failed_tables and trained_count == 0:
+            return {
+                "status": "failed",
+                "message": "表结构同步失败，未成功写入任何表。",
+                "trained_count": trained_count,
+                "trained_tables": trained_tables,
+                "failed_tables": failed_tables,
+                "warnings": warnings,
+            }
+
+        if failed_tables:
+            return {
+                "status": "partial_success",
+                "message": f"成功同步了 {trained_count} 张表，{len(failed_tables)} 张表失败。",
+                "trained_count": trained_count,
+                "trained_tables": trained_tables,
+                "failed_tables": failed_tables,
+                "warnings": warnings,
+            }
+
+        return {
+            "status": "success",
+            "message": f"成功同步了 {trained_count} 张表！",
+            "trained_count": trained_count,
+            "trained_tables": trained_tables,
+            "failed_tables": [],
+            "warnings": warnings,
+        }
 
     try:
         return await asyncio.to_thread(_train)

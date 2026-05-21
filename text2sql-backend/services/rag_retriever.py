@@ -8,6 +8,17 @@ from sqlglot import exp
 from services.query_context import RetrievedContext
 
 
+def _coerce_text(value) -> str:
+    """Coerce Vanna retrieval outputs (str/list/tuple/etc.) into prompt-safe text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple, set)):
+        return "\n\n".join(_coerce_text(item) for item in value if _coerce_text(item).strip())
+    return str(value)
+
+
 def normalize_question_text(text: str) -> str:
     """Normalize question text for exact matching."""
     return " ".join((text or "").strip().lower().split())
@@ -17,6 +28,7 @@ def strip_sql_fence(raw_sql: str) -> str:
     """Remove markdown SQL fences from a SQL snippet."""
     if not raw_sql:
         return ""
+    raw_sql = _coerce_text(raw_sql)
     return re.sub(r'```sql\\n?|```', '', raw_sql, flags=re.IGNORECASE).strip()
 
 
@@ -167,6 +179,7 @@ def _load_ddl_docs_from_training_data(tenant_vn) -> list[str]:
 
 def extract_table_names_from_ddl(ddl_text: str) -> set[str]:
     """Extract CREATE TABLE names from DDL text."""
+    ddl_text = _coerce_text(ddl_text)
     if not ddl_text:
         return set()
     names = set()
@@ -183,6 +196,7 @@ def hybrid_retrieve_ddl(query: str, vector_ddl: str, ddl_corpus: list[str], max_
     """Merge Vanna vector DDL retrieval with keyword DDL fallback retrieval."""
     merged = []
     seen_tables = set()
+    vector_ddl = _coerce_text(vector_ddl)
 
     def add_ddl(ddl: str):
         raw = (ddl or "").strip()
@@ -201,6 +215,7 @@ def hybrid_retrieve_ddl(query: str, vector_ddl: str, ddl_corpus: list[str], max_
     terms = _build_query_match_terms(query)
     scored = []
     for ddl in ddl_corpus or []:
+        ddl = _coerce_text(ddl)
         score = _keyword_score_doc(terms, ddl)
         for table_name in extract_table_names_from_ddl(ddl):
             for token in table_name.split("_"):
