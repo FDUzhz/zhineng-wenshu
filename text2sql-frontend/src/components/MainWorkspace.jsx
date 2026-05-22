@@ -22,7 +22,7 @@ import {
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
   LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined,
-  CheckCircleOutlined, RightOutlined } from '@ant-design/icons';
+  CheckCircleOutlined, RightOutlined, ClockCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import ResultPanel from './ResultPanel';
 import ReactMarkdown from 'react-markdown';
@@ -90,6 +90,119 @@ const DeepThink = ({ thoughtText }) => {
           )}
         </div>
       </div>
+    </div>
+  );
+};
+
+const QUERY_TASK_TEMPLATE = [
+  { id: 'connecting', title: '连接会话与数据源' },
+  { id: 'understanding', title: '理解问题与上下文' },
+  { id: 'retrieving_knowledge', title: '召回表结构与业务规则' },
+  { id: 'planning', title: '判断是否需要拆解任务' },
+  { id: 'checking_cache', title: '检查缓存与相似经验' },
+  { id: 'generating_sql', title: '生成、审查并执行 SQL' },
+  { id: 'formatting', title: '整理结果与图表建议' }
+];
+
+const STAGE_TASK_MAP = {
+  data_source_restore_started: 'connecting',
+  data_source_restored: 'connecting',
+  data_source_restore_failed: 'connecting',
+  data_source_missing: 'connecting',
+  query_context_ready: 'understanding',
+  context_gate: 'understanding',
+  intent_rewritten: 'understanding',
+  rules_retrieved: 'retrieving_knowledge',
+  ddl_retrieved: 'retrieving_knowledge',
+  rag_quality_gate_blocked: 'retrieving_knowledge',
+  planning: 'planning',
+  planned: 'planning',
+  decomposing: 'planning',
+  decomposed: 'planning',
+  executing: 'generating_sql',
+  subtask_done: 'generating_sql',
+  summarizing: 'formatting',
+  complex_done: 'formatting',
+  checking_cache: 'checking_cache',
+  exact_sql_cache_checked: 'checking_cache',
+  similar_sql_retrieved: 'checking_cache',
+  generating_sql: 'generating_sql',
+  sql_pipeline_finished: 'generating_sql',
+  formatting: 'formatting'
+};
+
+const createInitialQueryTasks = () => QUERY_TASK_TEMPLATE.map((task, index) => ({
+  ...task,
+  index,
+  status: index === 0 ? 'running' : 'pending',
+  details: index === 0 ? ['正在连接 AI 引擎…'] : []
+}));
+
+const resolveTaskId = (stage) => STAGE_TASK_MAP[stage] || stage;
+
+const mergeQueryTaskEvent = (tasks, event) => {
+  const taskId = resolveTaskId(event.stage);
+  const targetIndex = tasks.findIndex(task => task.id === taskId);
+  if (targetIndex < 0) return tasks;
+
+  const status = event.status || (event.type === 'progress' ? 'running' : 'running');
+  const msg = event.msg || event.message;
+
+  return tasks.map((task, index) => {
+    if (index < targetIndex && task.status !== 'error') {
+      return { ...task, status: 'done' };
+    }
+    if (index === targetIndex) {
+      const details = msg && !task.details.includes(msg)
+        ? [...task.details.slice(-3), msg]
+        : task.details;
+      return { ...task, status, details };
+    }
+    return task;
+  });
+};
+
+const finishRunningQueryTasks = (tasks, hasError = false) => tasks.map(task => {
+  if (task.status === 'running') {
+    return { ...task, status: hasError ? 'error' : 'done' };
+  }
+  return task;
+});
+
+const QueryTaskList = ({ tasks = [], compact = false }) => {
+  if (!tasks.length) return null;
+
+  const statusIcon = (status) => {
+    if (status === 'done') return <CheckCircleOutlined style={{ color: '#52c41a' }} />;
+    if (status === 'error') return <CloseCircleOutlined style={{ color: '#ff4d4f' }} />;
+    if (status === 'running') return <Spin size="small" />;
+    return <ClockCircleOutlined style={{ color: '#bfbfbf' }} />;
+  };
+
+  return (
+    <div style={{
+      width: compact ? '100%' : 520,
+      maxWidth: '100%',
+      border: '1px solid #e5e7eb',
+      background: '#fff',
+      borderRadius: 8,
+      padding: '10px 12px'
+    }}>
+      {tasks.map((task) => (
+        <div key={task.id} style={{ display: 'grid', gridTemplateColumns: '22px 1fr', columnGap: 8, padding: '6px 0' }}>
+          <div style={{ paddingTop: 2 }}>{statusIcon(task.status)}</div>
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 500, color: task.status === 'pending' ? '#999' : '#333' }}>
+              {task.title}
+            </div>
+            {task.details?.length > 0 && task.status !== 'pending' && (
+              <div style={{ marginTop: 3, fontSize: 12, color: '#666', lineHeight: 1.5 }}>
+                {task.details[task.details.length - 1]}
+              </div>
+            )}
+          </div>
+        </div>
+      ))}
     </div>
   );
 };
@@ -166,6 +279,7 @@ export default function MainWorkspace({
   const [inputValue, setInputValue] = useState('');
   const [ragOffset, setRagOffset] = useState(0);
   const [loadingMap, setLoadingMap] = useState({});
+  const [queryTaskMap, setQueryTaskMap] = useState({});
   const currentLoading = loadingMap[activeSessionId] || false;
   const messagesEndRef = useRef(null);
   const abortControllerRef = useRef(null);
@@ -330,6 +444,8 @@ export default function MainWorkspace({
 
     // SSE 动态进度文本
     setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在连接 AI 引擎…" }));
+    let currentQueryTasks = createInitialQueryTasks();
+    setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -395,8 +511,18 @@ export default function MainWorkspace({
 
             if (event.type === 'progress') {
               setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
+              currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
+              setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
+            } else if (event.type === 'task') {
+              currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
+              setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
+              if (event.msg) {
+                setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
+              }
             } else if (event.type === 'done') {
               doneReceived = true;
+              currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, false);
+              setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
               const data = event.data;
               const {
                 title,
@@ -443,9 +569,12 @@ export default function MainWorkspace({
                 thought_process: thought_process,
                 tokens: token_usage?.ai,
                 sub_results: sub_results || [],
-                mode: mode || 'simple'
+                mode: mode || 'simple',
+                query_tasks: currentQueryTasks
               }]);
             } else if (event.type === 'error') {
+              currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
+              setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
               throw new Error(event.msg || '后端执行错误');
             }
           } catch (parseErr) {
@@ -461,21 +590,26 @@ export default function MainWorkspace({
       }
     } catch (error) {
       if (error.name === 'AbortError' || axios.isCancel(error)) {
+        currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
         setMessages([...newMessages, {
           id: Date.now() + 1,
           role: 'system',
-          message: `已手动停止生成。`
+          message: `已手动停止生成。`,
+          query_tasks: currentQueryTasks
         }]);
       } else {
+        currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
         setMessages([...newMessages, {
           id: Date.now() + 1,
           role: 'system',
-          message: `请求失败: ${error.message}`
+          message: `请求失败: ${error.message}`,
+          query_tasks: currentQueryTasks
         }]);
       }
     } finally {
       setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
       setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: '' }));
+      setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: [] }));
       abortControllerRef.current = null;
     }
   };
@@ -1050,6 +1184,11 @@ export default function MainWorkspace({
                         <ReactMarkdown>
                           {item.message || item.content}
                         </ReactMarkdown>
+                        {item.query_tasks?.length > 0 && (
+                          <div style={{ marginTop: 12 }}>
+                            <QueryTaskList tasks={item.query_tasks} compact />
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1392,9 +1531,12 @@ export default function MainWorkspace({
              <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, marginRight: '16px' }}>
                 <RobotOutlined />
              </div>
-             <div style={{ padding: '12px 16px', borderRadius: '12px', backgroundColor: '#f5f7fa', display: 'flex', alignItems: 'center' }}>
-               <Spin size="small" style={{ marginRight: 8 }} />
-               <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
+             <div style={{ padding: '12px 16px', borderRadius: '12px', backgroundColor: '#f5f7fa', display: 'flex', flexDirection: 'column', gap: 10 }}>
+               <div style={{ display: 'flex', alignItems: 'center' }}>
+                 <Spin size="small" style={{ marginRight: 8 }} />
+                 <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
+               </div>
+               <QueryTaskList tasks={queryTaskMap[activeSessionId] || []} />
              </div>
           </div>
         )}

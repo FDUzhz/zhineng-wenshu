@@ -1068,6 +1068,7 @@ def run_sql_generation_pipeline(
     pre_generated_sql: str | None = None,
     forced_table_candidates: set | None = None,
     ddl: str | None = None,
+    on_progress=None,
 ) -> dict:
     """
     核心 SQL 生成管线：多轮 LLM 调用 → think 标签提取 → SQL 提取
@@ -1120,11 +1121,13 @@ def run_sql_generation_pipeline(
     safe_sql = None
     df = None
     last_failure_reason = ""
+    _p = on_progress or (lambda stage, msg: None)
     isolation_eligible_tables = None
     if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in (full_prompt or "").upper():
         isolation_eligible_tables = extract_tables_with_column_from_ddl(full_prompt)
 
     for round_no in range(1, max_rounds + 1):
+        _p("generating_sql", f"正在进行第 {round_no}/{max_rounds} 轮 SQL 生成与校验…")
         # 构建重试提示：告知 LLM 上一轮失败的具体原因
         round_hint = ""
         if last_failure_reason:
@@ -1136,6 +1139,7 @@ def run_sql_generation_pipeline(
 
         if clean_sql and pre_generated_sql:
             # 缓存命中：直接使用缓存 SQL（仅首轮有效，失败后走 LLM 生成）
+            _p("generating_sql", "已命中经过验证的 SQL 缓存，准备直接校验执行…")
             raw_sql = clean_sql
             clean_sql = None
             pre_generated_sql = None
@@ -1171,6 +1175,7 @@ def run_sql_generation_pipeline(
 
             except Exception as e:
                 last_failure_reason = f"大模型 API 请求失败: {str(e)}"
+                _p("generating_sql", last_failure_reason)
                 continue
 
         # ---- 伪 SQL 检测 ----
@@ -1207,12 +1212,16 @@ def run_sql_generation_pipeline(
 
         # ---- 基本格式检查 ----
         clean_sql = strip_sql_fence(raw_sql)
+        if clean_sql:
+            _p("generating_sql", f"已生成候选 SQL，长度 {len(clean_sql)} 字符，正在做格式检查…")
         sql_for_check = re.sub(r'--.*?\n|/\*.*?\*/', '', clean_sql, flags=re.DOTALL).strip()
         if not re.match(r'^(SELECT|WITH)\b', sql_for_check, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
             last_failure_reason = f"第 {round_no} 轮生成的 SQL 不可执行: {clean_sql[:200]}"
+            _p("generating_sql", last_failure_reason)
             continue
 
         # ---- 语法审查 ----
+        _p("generating_sql", "候选 SQL 格式有效，正在进行语法审查…")
         syntax_review = review_sql_syntax_with_llm(
             client=llm_client,
             model=llm_model,
@@ -1222,14 +1231,17 @@ def run_sql_generation_pipeline(
         )
         if not syntax_review.get("passed"):
             last_failure_reason = f"第 {round_no} 轮语法审查未通过: {syntax_review.get('reason', '未知原因')}"
+            _p("generating_sql", last_failure_reason)
             clean_sql = syntax_review.get("sql", clean_sql)
             continue
 
         clean_sql = syntax_review.get("sql", clean_sql)
+        _p("generating_sql", "语法审查通过，正在进行安全与租户隔离检查…")
 
         # ---- 安全检查 ----
         if not tenant_vn.is_sql_safe(clean_sql):
             last_failure_reason = f"第 {round_no} 轮 SQL 触发安全规则（包含危险关键词）"
+            _p("generating_sql", last_failure_reason)
             continue
 
         # ---- 规则表名强校验（可选） ----
@@ -1240,6 +1252,7 @@ def run_sql_generation_pipeline(
                     f"第 {round_no} 轮违反业务规则：SQL 使用表 {sorted(sql_tables)}，"
                     f"但命中规则要求优先使用 {sorted(forced_table_candidates)}"
                 )
+                _p("generating_sql", last_failure_reason)
                 continue
 
         # ---- AST 隔离注入 ----
@@ -1254,6 +1267,7 @@ def run_sql_generation_pipeline(
                 clean_sql = fixed_sql
             else:
                 last_failure_reason = f"第 {round_no} 轮越权风险：隔离注入失败，已物理拦截。"
+                _p("generating_sql", last_failure_reason)
                 continue
 
         # ---- ClickHouse SQL 预执行修正 ----
@@ -1263,6 +1277,7 @@ def run_sql_generation_pipeline(
         # ---- SQL 执行 ----
         try:
             safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit, dialect=dialect)
+            _p("generating_sql", "SQL 已追加安全行数限制，正在做最终执行前校验…")
             valid, validation_reason = validate_final_sql_before_execution(
                 tenant_vn=tenant_vn,
                 sql=safe_sql,
@@ -1286,10 +1301,12 @@ def run_sql_generation_pipeline(
 
                     if not tenant_vn.is_sql_safe(repaired_sql):
                         last_failure_reason = f"第 {round_no} 轮 SQL 修复后触发安全规则（包含危险关键词）"
+                        _p("generating_sql", last_failure_reason)
                         continue
 
                     if enable_isolation_injection and isolation_customer_id and str(isolation_customer_id) not in repaired_sql:
                         last_failure_reason = f"第 {round_no} 轮 SQL 修复后丢失租户隔离条件，已物理拦截。"
+                        _p("generating_sql", last_failure_reason)
                         continue
 
                     repaired_valid, repaired_reason = validate_final_sql_before_execution(
@@ -1300,8 +1317,10 @@ def run_sql_generation_pipeline(
                     )
                     if repaired_valid:
                         safe_sql = repaired_sql
+                        _p("generating_sql", "最终校验通过，正在执行修复后的 SQL…")
                         future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
                         df = future.result(timeout=timeout_sec)
+                        _p("generating_sql", f"SQL 执行完成，返回 {len(df) if df is not None else 0} 行。")
                         break
 
                     last_failure_reason = (
@@ -1315,19 +1334,23 @@ def run_sql_generation_pipeline(
                     f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
                     f"LLM 修复未产生有效 SQL: {repair_result.get('reason', '')}"
                 )
+                _p("generating_sql", last_failure_reason)
                 continue
 
+            _p("generating_sql", "最终校验通过，正在执行 SQL 查询…")
             future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
             df = future.result(timeout=timeout_sec)
+            _p("generating_sql", f"SQL 执行完成，返回 {len(df) if df is not None else 0} 行。")
             break  # 执行成功，退出重试循环
         except concurrent.futures.TimeoutError:
             last_failure_reason = f"第 {round_no} 轮执行超时（{timeout_sec}s）"
+            _p("generating_sql", last_failure_reason)
             continue
         except Exception as exec_err:
             err_msg = str(exec_err)
+            hints = []
             # ClickHouse 错误增强：附加常见修复提示，帮助 LLM 在重试时自我纠正
             if (dialect or "").lower() == "clickhouse":
-                hints = []
                 if "Unknown function" in err_msg or "unknown function" in err_msg.lower():
                     hints.append("可能使用了 MySQL 特有函数，请对照 ClickHouse 函数名映射替换")
                 if "Unknown table expression identifier" in err_msg or "Missing columns" in err_msg:
@@ -1338,10 +1361,11 @@ def run_sql_generation_pipeline(
                     hints.append("子查询或 JOIN 引用可能不被 ClickHouse 支持，尝试重写为简单 JOIN")
                 if "doesn't exist" in err_msg or "does not exist" in err_msg.lower():
                     hints.append("表名或字段名大小写可能与实际不符，请使用 DDL 中的精确名称")
-                if hints:
-                    hint_text = "；".join(hints)
-                    err_msg = f"{err_msg} [ClickHouse诊断: {hint_text}]"
+            if hints:
+                hint_text = "；".join(hints)
+                err_msg = f"{err_msg} [ClickHouse诊断: {hint_text}]"
             last_failure_reason = f"第 {round_no} 轮执行失败: {err_msg}"
+            _p("generating_sql", last_failure_reason)
             continue
 
     # ---- 结果处理 ----
@@ -1411,6 +1435,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         避免跨线程直接操作 asyncio.Queue 的线程安全问题。
         """
         loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "stage": stage, "msg": msg})
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "task", "stage": stage, "status": "running", "msg": msg})
 
     async def emit_progress(stage, msg):
         """
@@ -1420,6 +1445,18 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         确保 SSE 消费者能立即收到数据。
         """
         queue.put_nowait({"type": "progress", "stage": stage, "msg": msg})
+        queue.put_nowait({"type": "task", "stage": stage, "status": "running", "msg": msg})
+        await asyncio.sleep(0)
+
+    async def emit_task(stage, status, msg=None, detail=None):
+        """推送结构化任务状态，供前端任务清单展示。"""
+        queue.put_nowait({
+            "type": "task",
+            "stage": stage,
+            "status": status,
+            "msg": msg,
+            "detail": detail or {},
+        })
         await asyncio.sleep(0)
 
     async def emit_done(data):
@@ -1479,6 +1516,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     "reason": source_reason,
                     "source": _mask_source_for_trace(source),
                 })
+                await emit_task("data_source_restore_started", "running", "正在恢复租户默认数据源连接…")
                 try:
                     from routers.database import _connect_with_source_config
                     await asyncio.to_thread(_connect_with_source_config, source, tenant_id)
@@ -1487,12 +1525,18 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         "active_db_name": app_state.active_db_names.get(tenant_id, ""),
                         "active_db_type": app_state.active_db_types.get(tenant_id, ""),
                     })
+                    await emit_task(
+                        "data_source_restored",
+                        "done",
+                        f"数据源已连接：{app_state.active_db_names.get(tenant_id, '') or source.get('name', '')}",
+                    )
                 except Exception as e:
                     err_msg = _get_source_error_message(e)
                     query_trace.add("data_source_restore_failed", {
                         "source": _mask_source_for_trace(source),
                         "error": err_msg,
                     })
+                    await emit_task("data_source_restore_failed", "error", f"数据源恢复失败：{err_msg}")
                     log_sql_failure_sample(
                         tenant_id=tenant_id,
                         username=username,
@@ -1516,6 +1560,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     return
             else:
                 query_trace.add("data_source_missing", {"reason": source_reason})
+                await emit_task("data_source_missing", "error", "当前租户未连接数据源，也没有可自动恢复的数据源。")
                 log_sql_failure_sample(
                     tenant_id=tenant_id,
                     username=username,
@@ -1575,6 +1620,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             force_refresh=getattr(request, 'force_refresh', False),
         )
         query_trace.add("query_context_ready", query_context.to_trace())
+        await emit_task(
+            "query_context_ready",
+            "done",
+            f"已进入 {active_db_name or '当前'} 数据源，模型 {target_llm['model']} 准备就绪。",
+            query_context.to_trace(),
+        )
 
         feedback_instruction = build_feedback_instruction(username)
 
@@ -1593,6 +1644,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "source": context_source,
             "history_count": len(request.history or []),
         })
+        await emit_task(
+            "context_gate",
+            "running",
+            f"已检查 {len(request.history or [])} 条历史上下文，{'需要结合上下文' if use_context else '本轮可独立处理'}。",
+            {"use_context": use_context, "reason": context_reason, "source": context_source},
+        )
 
         context_str = ""
         if use_context:
@@ -1634,6 +1691,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "rewritten_query": actual_search_query,
             "changed": actual_search_query != request.query,
         })
+        await emit_task(
+            "intent_rewritten",
+            "done",
+            f"查询意图已确认：{actual_search_query}" if actual_search_query != request.query else "查询意图已确认，无需重写。",
+            {"rewritten_query": actual_search_query, "changed": actual_search_query != request.query},
+        )
 
         # ---- 缓存 Key 构建 ----
         question_cache_key = build_question_cache_key(
@@ -1691,6 +1754,16 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "prompt_rule_count": min(3, len(matched_rule_docs)),
                 "forced_tables": sorted(forced_table_candidates),
             })
+            await emit_task(
+                "rules_retrieved",
+                "running",
+                f"已召回 {len(matched_rule_docs)} 条业务规则，选取前 {min(3, len(matched_rule_docs))} 条进入提示词。",
+                {
+                    "rule_count": len(matched_rule_docs),
+                    "prompt_rule_count": min(3, len(matched_rule_docs)),
+                    "forced_tables": sorted(forced_table_candidates),
+                },
+            )
 
             # ---- 数据库方言约束 ----
             dialect_rule = ""
@@ -1815,6 +1888,15 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "tables_with_customer_id": sorted(extract_tables_with_column_from_ddl(related_ddl or "")),
                 "table_count": len(extract_table_names_from_ddl(related_ddl or "")),
             })
+            await emit_task(
+                "ddl_retrieved",
+                "done",
+                f"已召回 {len(extract_table_names_from_ddl(related_ddl or ''))} 张相关表结构。",
+                {
+                    "ddl_chars": len(related_ddl or ""),
+                    "table_count": len(extract_table_names_from_ddl(related_ddl or "")),
+                },
+            )
 
             if not related_ddl:
                 retrieved_context.confidence = estimate_retrieval_confidence(retrieved_context)
@@ -1822,6 +1904,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     "reason": "missing_ddl",
                     "retrieval": retrieved_context.to_trace(),
                 })
+                await emit_task(
+                    "rag_quality_gate_blocked",
+                    "error",
+                    "未召回到可用表结构，已停止生成 SQL，避免猜表或猜字段。",
+                    {"reason": "missing_ddl", "retrieval": retrieved_context.to_trace()},
+                )
                 log_sql_failure_sample(
                     tenant_id=tenant_id,
                     username=username,
@@ -1978,6 +2066,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "hit": bool(cached_sql),
                 "force_refresh": getattr(request, 'force_refresh', False),
             })
+            await emit_task(
+                "exact_sql_cache_checked",
+                "running",
+                "命中精确 SQL 缓存，将跳过模型生成。" if cached_sql else "未命中精确缓存，继续召回相似经验。",
+                {"hit": bool(cached_sql), "force_refresh": getattr(request, 'force_refresh', False)},
+            )
 
             # 二级缓存：RAG 相似问题召回，提供 Few-Shot 参考
             similar_sql_hint = ""
@@ -2018,6 +2112,17 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "confidence": retrieved_context.confidence,
                 "missing_slots": retrieved_context.missing_slots,
             })
+            await emit_task(
+                "similar_sql_retrieved",
+                "done",
+                f"已筛选 {len(retrieved_context.similar_items)} 条相似 SQL 经验，检索置信度 {retrieved_context.confidence:.2f}。",
+                {
+                    "raw_similar_count": raw_similar_count,
+                    "similar_count": len(retrieved_context.similar_items),
+                    "confidence": retrieved_context.confidence,
+                    "missing_slots": retrieved_context.missing_slots,
+                },
+            )
 
             # ====== 调用共享 SQL 生成管线 ======
             await emit_progress("generating_sql", "正在生成并审查 SQL…")
@@ -2038,6 +2143,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 pre_generated_sql=cached_sql,
                 forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
                 ddl=related_ddl,
+                on_progress=emit_threadsafe,
             )
             query_trace.add("sql_pipeline_finished", {
                 "error": bool(pipeline_result.get("error")),
@@ -2046,6 +2152,20 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "row_count": len(pipeline_result.get("data") or []),
                 "retrieval": retrieved_context.to_trace(),
             })
+            await emit_task(
+                "sql_pipeline_finished",
+                "error" if pipeline_result.get("error") and not pipeline_result.get("is_pseudo_sql") else "done",
+                (
+                    f"SQL 管线结束：{pipeline_result.get('error')}"
+                    if pipeline_result.get("error") and not pipeline_result.get("is_pseudo_sql")
+                    else f"SQL 已执行完成，返回 {len(pipeline_result.get('data') or [])} 行。"
+                ),
+                {
+                    "has_sql": bool(pipeline_result.get("sql")),
+                    "row_count": len(pipeline_result.get("data") or []),
+                    "is_pseudo_sql": bool(pipeline_result.get("is_pseudo_sql")),
+                },
+            )
 
             sql_generation_prompt = final_query + similar_sql_hint
 
@@ -2178,6 +2298,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         except Exception as e:
             print("AI生成总结和图表建议失败:", str(e))
+
+        await emit_task(
+            "formatting",
+            "done",
+            f"结果整理完成，建议展示为 {chart_suggestion or 'table'}，生成 {len(suggestions)} 个追问。",
+            {"chart_suggestion": chart_suggestion, "suggestion_count": len(suggestions)},
+        )
 
         # ---- 审计日志记录 ----
         try:
