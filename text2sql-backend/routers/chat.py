@@ -1819,9 +1819,14 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             """
 
             # 智能意图路由与反脑补指令
+            current_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             clarify_instruction = f"""
             {isolation_prompt}
             {domain_prompt}
+
+            【当前时间基准（极度重要）】
+            当前系统时间是：{current_time_str}。
+            当用户问题中包含"今年"、"本月"、"今天"、"昨天"、"最近一周"、"近30天"等相对时间词汇时，你必须基于上述当前系统时间或用SQL中的时间来计算具体的日期范围，绝不能使用你训练知识中的旧时间（如2024年）！
 
             【智能意图路由与反脑补指令 - 极度重要】
             1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
