@@ -7,7 +7,8 @@ import {
   SettingOutlined, UserOutlined, DatabaseOutlined, BookOutlined,
   MoreOutlined, EditOutlined, DeleteOutlined, PushpinOutlined, BulbOutlined, 
   ClearOutlined, LockOutlined, SafetyCertificateOutlined, ApiOutlined,
-  PlayCircleOutlined, TeamOutlined, UserAddOutlined, AppstoreAddOutlined
+  PlayCircleOutlined, TeamOutlined, UserAddOutlined, AppstoreAddOutlined,
+  DownloadOutlined, EyeOutlined
 } from '@ant-design/icons';
 import axios from 'axios';
 import MainWorkspace from './components/MainWorkspace';
@@ -101,6 +102,7 @@ export default function App() {
   const canTrainKB = canTrainPersonalKB || canTrainGlobalKB || canTrainSqlKB;
   const canConfigLLM = checkPermission('config_llm');
   const canSwitchLlm = checkPermission('switch_llm');
+  const canValidateKnowledge = currentUser?.role === 'admin';
 
   const [currentView, setCurrentView] = useState('chat');
   const [currentDb, setCurrentDb] = useState('');
@@ -122,6 +124,7 @@ export default function App() {
 
   const [availableTables, setAvailableTables] = useState([]);
   const [selectedTables, setSelectedTables] = useState([]);
+  const [assetSchemaModal, setAssetSchemaModal] = useState({ open: false, name: '', ddl: '' });
   const [assetSearchText, setAssetSearchText] = useState(''); 
   const assetRequestRef = useRef(null);
   const [savedDataSources, setSavedDataSources] = useState([]);
@@ -130,6 +133,7 @@ export default function App() {
   const [kbData, setKbData] = useState([]);
   const [searchSqlResults, setSearchSqlResults] = useState(null);
   const [searchDocResults, setSearchDocResults] = useState(null);
+  const [knowledgeValidationResult, setKnowledgeValidationResult] = useState(null);
   const [ruleText, setRuleText] = useState('');
   const [ruleScope, setRuleScope] = useState('personal');
   const [systemUsers, setSystemUsers] = useState([]);
@@ -154,11 +158,14 @@ export default function App() {
   const [isConnectingDB, setIsConnectingDB] = useState(false);
   const [isAssetLoading, setIsAssetLoading] = useState(false);
   const [isTrainingAssets, setIsTrainingAssets] = useState(false);
+  const [isAssetSchemaLoading, setIsAssetSchemaLoading] = useState(false);
+  const [isExportingAssets, setIsExportingAssets] = useState(false);
   const [isLoadingKB, setIsLoadingKB] = useState(false);
   const [isAddingKB, setIsAddingKB] = useState(false);
   const [isEditingKB, setIsEditingKB] = useState(false);
   const [isTrainingRule, setIsTrainingRule] = useState(false);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
+  const [validatingKnowledgeKind, setValidatingKnowledgeKind] = useState(null);
 
   const [loginForm] = Form.useForm();
   const [configForm] = Form.useForm();
@@ -785,6 +792,49 @@ export default function App() {
     }
   };
 
+  const fetchAssetSchemas = async (tables) => {
+    const res = await axios.post(`${API_BASE}/api/table_schemas`, { tables });
+    return res.data.schemas || [];
+  };
+
+  const handleViewAssetSchema = async (record) => {
+    setAssetSchemaModal({ open: true, name: record.name, ddl: '' });
+    setIsAssetSchemaLoading(true);
+    try {
+      const schemas = await fetchAssetSchemas([record.name]);
+      setAssetSchemaModal({ open: true, name: record.name, ddl: schemas[0]?.ddl || '未读取到结构定义' });
+    } catch (error) {
+      message.error(error.response?.data?.detail || '读取表结构失败');
+      setAssetSchemaModal({ open: false, name: '', ddl: '' });
+    } finally {
+      setIsAssetSchemaLoading(false);
+    }
+  };
+
+  const handleExportSelectedAssets = async () => {
+    if (!selectedTables.length) return message.warning('请先勾选需要导出的数据资产');
+
+    setIsExportingAssets(true);
+    try {
+      const schemas = await fetchAssetSchemas(selectedTables);
+      const content = schemas
+        .map(item => `-- ${item.name}\n${item.ddl || '-- 未读取到结构定义'}`)
+        .join('\n\n');
+      const blob = new Blob([content], { type: 'text/sql;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `data_asset_schemas_${Date.now()}.sql`;
+      link.click();
+      URL.revokeObjectURL(url);
+      message.success(`已导出 ${schemas.length} 个数据资产结构`);
+    } catch (error) {
+      message.error(error.response?.data?.detail || '导出失败');
+    } finally {
+      setIsExportingAssets(false);
+    }
+  };
+
   const fetchKBData = async () => {
     setIsLoadingKB(true);
     try {
@@ -891,6 +941,91 @@ export default function App() {
   const handleDeleteKBItem = async (id) => {
     try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
     catch (error) { message.error(`移除失败`); }
+  };
+
+  const handleValidateKnowledge = async (kind) => {
+    setValidatingKnowledgeKind(kind);
+    try {
+      const res = await axios.post(`${API_BASE}/api/knowledge/validate`, { kind });
+      setKnowledgeValidationResult(res.data);
+      const issueCount = (res.data.items || []).reduce((sum, item) => sum + (item.issues?.length || 0), 0);
+      message.success(issueCount ? `校验完成，发现 ${issueCount} 个待关注点` : '校验完成，未发现明显问题');
+    } catch (error) {
+      message.error(error.response?.data?.detail || '知识库校验失败');
+    } finally {
+      setValidatingKnowledgeKind(null);
+    }
+  };
+
+  const downloadKnowledgeValidationFile = (content, mimeType, extension) => {
+    if (!knowledgeValidationResult) return;
+    const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `knowledge_validation_${knowledgeValidationResult.record_id || Date.now()}.${extension}`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const escapeExportText = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+  const flattenValidationIssues = (item) => (item.issues || []).map(issue =>
+    `[${issue.severity || '-'} / ${issue.category || '-'}] ${issue.message || ''}${issue.suggestion ? ` 建议：${issue.suggestion}` : ''}`
+  ).join('\n');
+
+  const handleExportKnowledgeValidationWord = () => {
+    if (!knowledgeValidationResult) return;
+    const title = knowledgeValidationResult.kind === 'docs' ? '业务规则与术语自动校验结果' : '标准 SQL 经验库自动校验结果';
+    const rows = (knowledgeValidationResult.items || []).map(item => `
+      <tr>
+        <td>${escapeExportText(item.status)}</td>
+        <td>${escapeExportText(knowledgeValidationResult.kind === 'docs' ? item.content : `${item.question || '-'}\n\n${item.sql || ''}`).replace(/\n/g, '<br>')}</td>
+        <td>${escapeExportText(item.summary || '')}<br>结构 ${item.related_ddl_count || 0}<br>${escapeExportText((item.related_assets || []).join(', '))}</td>
+        <td>${escapeExportText(flattenValidationIssues(item) || '未发现明显问题').replace(/\n/g, '<br>')}</td>
+      </tr>
+    `).join('');
+    const html = `
+      <html>
+        <head><meta charset="utf-8"><style>body{font-family:Arial,"Microsoft YaHei",sans-serif;}table{border-collapse:collapse;width:100%;}th,td{border:1px solid #999;padding:8px;vertical-align:top;}th{background:#f2f2f2;}pre{white-space:pre-wrap;}</style></head>
+        <body>
+          <h2>${title}</h2>
+          <p>记录：${escapeExportText(knowledgeValidationResult.record_id || '-')}</p>
+          <p>时间：${escapeExportText(knowledgeValidationResult.created_at || '-')}；方言：${escapeExportText(knowledgeValidationResult.dialect || '-')}；数据源：${escapeExportText(knowledgeValidationResult.active_db || '-')}</p>
+          <p>校验条数：${knowledgeValidationResult.items?.length || 0}；问题数：${knowledgeValidationResult.issue_count ?? 0}</p>
+          <table><thead><tr><th>状态</th><th>知识条目</th><th>校验摘要</th><th>问题与建议</th></tr></thead><tbody>${rows}</tbody></table>
+        </body>
+      </html>
+    `;
+    downloadKnowledgeValidationFile(html, 'application/msword', 'doc');
+    message.success('校验结果已导出为 Word');
+  };
+
+  const handleExportKnowledgeValidationCsv = () => {
+    if (!knowledgeValidationResult) return;
+    const csvEscape = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const rows = [
+      ['记录ID', '类型', '创建时间', '数据源方言', '数据源', '状态', '知识条目', '校验摘要', '相关资产', '问题与建议'],
+      ...(knowledgeValidationResult.items || []).map(item => [
+        knowledgeValidationResult.record_id || '',
+        knowledgeValidationResult.kind === 'docs' ? '业务规则与术语' : '标准 SQL 经验库',
+        knowledgeValidationResult.created_at || '',
+        knowledgeValidationResult.dialect || '',
+        knowledgeValidationResult.active_db || '',
+        item.status || '',
+        knowledgeValidationResult.kind === 'docs' ? item.content : `${item.question || ''}\n${item.sql || ''}`,
+        item.summary || '',
+        (item.related_assets || []).join(', '),
+        flattenValidationIssues(item) || '未发现明显问题',
+      ]),
+    ];
+    const csv = `\ufeff${rows.map(row => row.map(csvEscape).join(',')).join('\n')}`;
+    downloadKnowledgeValidationFile(csv, 'text/csv', 'csv');
+    message.success('校验结果已导出');
   };
 
 
@@ -1424,12 +1559,19 @@ export default function App() {
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考以下规则来理解专有术语和指标公式。</span>
-                  <Input.Search 
-                    placeholder="语义检索 (如: 什么是高价值客户)" 
-                    allowClear 
-                    onSearch={handleSearchDoc} 
-                    style={{ width: 280 }} 
-                  />
+                  <Space>
+                    {canValidateKnowledge && (
+                      <Button loading={validatingKnowledgeKind === 'docs'} icon={<SafetyCertificateOutlined />} onClick={() => handleValidateKnowledge('docs')}>
+                        校验业务知识
+                      </Button>
+                    )}
+                    <Input.Search 
+                      placeholder="语义检索 (如: 什么是高价值客户)" 
+                      allowClear 
+                      onSearch={handleSearchDoc} 
+                      style={{ width: 280 }} 
+                    />
+                  </Space>
                 </div>
 
                 <Table 
@@ -1487,6 +1629,11 @@ export default function App() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对提高准确率。</span>
                   <Space>
+                    {canValidateKnowledge && (
+                      <Button loading={validatingKnowledgeKind === 'sqls'} icon={<SafetyCertificateOutlined />} onClick={() => handleValidateKnowledge('sqls')}>
+                        校验 SQL 经验
+                      </Button>
+                    )}
                     <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
                     <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
                   </Space>
@@ -1541,12 +1688,101 @@ export default function App() {
       </Modal>
 
       <Modal
+        title={`自动校验结果：${knowledgeValidationResult?.kind === 'docs' ? '业务规则与术语' : '标准 SQL 经验库'}`}
+        open={!!knowledgeValidationResult}
+        onCancel={() => setKnowledgeValidationResult(null)}
+        footer={
+          <Space>
+            <Button icon={<DownloadOutlined />} onClick={handleExportKnowledgeValidationWord}>导出 Word</Button>
+            <Button icon={<DownloadOutlined />} onClick={handleExportKnowledgeValidationCsv}>导出 Excel CSV</Button>
+            <Button onClick={() => setKnowledgeValidationResult(null)}>关闭</Button>
+          </Space>
+        }
+        width={1180}
+      >
+        <div style={{ marginBottom: 12, color: '#666', fontSize: 13, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span>当前数据源方言：<Tag color="blue">{knowledgeValidationResult?.dialect || '-'}</Tag></span>
+          <span>已校验 {knowledgeValidationResult?.items?.length || 0} 条知识</span>
+          <span>问题 {knowledgeValidationResult?.issue_count ?? 0} 个</span>
+          {knowledgeValidationResult?.record_id && <Tag color="purple">记录 {knowledgeValidationResult.record_id}</Tag>}
+        </div>
+        <Table
+          size="small"
+          rowKey="id"
+          dataSource={knowledgeValidationResult?.items || []}
+          pagination={{ pageSize: 5, showSizeChanger: false }}
+          scroll={{ x: 1120 }}
+          columns={[
+            {
+              title: '状态',
+              dataIndex: 'status',
+              width: 90,
+              render: status => {
+                const color = status === 'pass' ? 'success' : status === 'fail' ? 'error' : 'warning';
+                const text = status === 'pass' ? '通过' : status === 'fail' ? '失败' : '关注';
+                return <Tag color={color}>{text}</Tag>;
+              }
+            },
+            {
+              title: '知识条目',
+              width: 380,
+              render: (_, item) => (
+                <div style={{ fontSize: 13 }}>
+                  {knowledgeValidationResult?.kind === 'docs' ? (
+                    <ExpandableContent text={item.content} />
+                  ) : (
+                    <>
+                      <strong>{item.question || '-'}</strong>
+                      <div style={{ marginTop: 8 }}><ExpandableContent text={item.sql} /></div>
+                    </>
+                  )}
+                </div>
+              )
+            },
+            {
+              title: '校验摘要',
+              width: 300,
+              render: (_, item) => (
+                <div style={{ fontSize: 13 }}>
+                  <div>{item.summary || '无摘要'}</div>
+                  <div style={{ marginTop: 6 }}>
+                    <Tag color="default">结构 {item.related_ddl_count || 0}</Tag>
+                    {(item.related_assets || []).slice(0, 3).map(asset => <Tag key={asset} color="geekblue">{asset}</Tag>)}
+                  </div>
+                </div>
+              )
+            },
+            {
+              title: '问题与建议',
+              width: 350,
+              render: (_, item) => {
+                const issues = item.issues || [];
+                if (!issues.length) return <span style={{ color: '#52c41a' }}>未发现明显问题</span>;
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {issues.map((issue, idx) => (
+                      <div key={`${item.id}_${idx}`} style={{ borderBottom: idx < issues.length - 1 ? '1px dashed #eee' : 'none', paddingBottom: 8 }}>
+                        <Tag color={issue.severity === 'high' ? 'red' : issue.severity === 'medium' ? 'orange' : 'blue'}>{issue.category || 'other'}</Tag>
+                        <div style={{ marginTop: 4 }}>{issue.message}</div>
+                        {issue.suggestion && <div style={{ marginTop: 4, color: '#888' }}>建议：{issue.suggestion}</div>}
+                      </div>
+                    ))}
+                  </div>
+                );
+              }
+            },
+          ]}
+        />
+      </Modal>
+
+      <Modal
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><AppstoreAddOutlined style={{ color: '#1677ff' }} /> 数据资产管家</div>}
-        open={isAssetModalVisible} onCancel={() => setIsAssetModalVisible(false)} width={750}
+        open={isAssetModalVisible} onCancel={() => setIsAssetModalVisible(false)} width={860}
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ color: '#888' }}>已选中 {selectedTables?.length || 0} 张核心表</span>
             <Space>
+              <Button icon={<DownloadOutlined />} loading={isExportingAssets} disabled={!selectedTables?.length} onClick={handleExportSelectedAssets}>导出勾选资产结构</Button>
               <Button onClick={() => setIsAssetModalVisible(false)}>稍后配置</Button>
               <Button type="primary" loading={isTrainingAssets} onClick={handleTrainTables}>将勾选的表结构同步给 AI</Button>
             </Space>
@@ -1582,10 +1818,29 @@ export default function App() {
           loading={isAssetLoading}
           locale={{ emptyText: isAssetLoading ? '正在嗅探底层成百上千张表及视图，这可能需要几十秒，请耐心等待...' : '未找到相关表数据' }}
           columns={[
-            { title: '资产名称', dataIndex: 'name', width: '40%', render: t => <strong style={{ fontFamily: 'monospace', fontSize: '14px' }}>{t}</strong> },
+            { title: '资产名称', dataIndex: 'name', width: '40%', render: (t, record) => (
+              <Button type="link" icon={<EyeOutlined />} onClick={() => handleViewAssetSchema(record)} style={{ padding: 0, height: 'auto', fontFamily: 'monospace', fontSize: '14px', fontWeight: 700 }}>
+                {t}
+              </Button>
+            ) },
             { title: '资产类型', dataIndex: 'type', width: '20%', render: type => (type === 'view' ? <Tag color="purple">数据视图</Tag> : <Tag color="cyan">实体表</Tag>) },
             { title: '业务说明', dataIndex: 'comment', width: '40%', render: t => <span style={{ color: '#888', fontSize: '13px' }}>{t || '-'}</span> },
           ]}
+        />
+      </Modal>
+
+      <Modal
+        title={`表结构定义：${assetSchemaModal.name}`}
+        open={assetSchemaModal.open}
+        onCancel={() => setAssetSchemaModal({ open: false, name: '', ddl: '' })}
+        footer={<Button onClick={() => setAssetSchemaModal({ open: false, name: '', ddl: '' })}>关闭</Button>}
+        width={760}
+      >
+        <Input.TextArea
+          value={isAssetSchemaLoading ? '正在读取表结构定义...' : assetSchemaModal.ddl}
+          readOnly
+          autoSize={{ minRows: 12, maxRows: 24 }}
+          style={{ fontFamily: 'monospace', fontSize: 13 }}
         />
       </Modal>
 

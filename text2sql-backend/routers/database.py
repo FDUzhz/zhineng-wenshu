@@ -65,6 +65,92 @@ def _train_ddl_with_upsert(tenant_vn, ddl: str) -> str:
         return tenant_vn.train(ddl=ddl)
 
 
+def _sql_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> dict[str, str]:
+    """
+    Read column metadata from the active datasource and build simple DDL text.
+
+    The returned DDL is used by both AI training and the data asset manager's
+    preview/export actions so the user sees the same structure that is trained.
+    """
+    if not table_names:
+        return {}
+
+    dialect = tenant_vn.config.get('dialect', 'sqlite')
+    active_db_name = app_state.active_db_names.get(tenant_id, "")
+    db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
+
+    actual_tables_map = {t.lower(): t for t in table_names}
+    table_dict = {t: [] for t in table_names}
+
+    if dialect == 'sqlite':
+        for table_name in table_names:
+            df_pragma = tenant_vn.run_sql(f"PRAGMA table_info({_sql_literal(table_name)})")
+            cols = []
+            for _, row in df_pragma.iterrows():
+                col_name = str(row.iloc[1])
+                raw_type = str(row.iloc[2])
+                col_type = raw_type if raw_type and raw_type.lower() not in ["nan", "none", "null"] else "TEXT"
+                cols.append(f"{col_name} {col_type}")
+            if cols:
+                table_dict[table_name] = cols
+    else:
+        table_list_str = ",".join(_sql_literal(t) for t in table_names)
+        if dialect == 'mysql':
+            sql = (
+                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT "
+                "FROM information_schema.columns "
+                f"WHERE table_schema = {_sql_literal(db_name)} AND TABLE_NAME IN ({table_list_str})"
+            )
+        elif dialect == 'postgresql':
+            sql = (
+                "SELECT table_name, column_name, data_type, '' "
+                "FROM information_schema.columns "
+                f"WHERE table_schema = 'public' AND table_name IN ({table_list_str})"
+            )
+        elif dialect == 'sqlserver':
+            sql = (
+                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, '' "
+                f"FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ({table_list_str})"
+            )
+        elif dialect == 'clickhouse':
+            sql = (
+                "SELECT table AS TABLE_NAME, name AS COLUMN_NAME, type AS DATA_TYPE, comment "
+                f"FROM system.columns WHERE database = currentDatabase() AND table IN ({table_list_str})"
+            )
+        else:
+            raise HTTPException(status_code=400, detail="不支持的数据库")
+
+        df = tenant_vn.run_sql(sql)
+        for _, row in df.iterrows():
+            t = str(row.iloc[0])
+            c_name = str(row.iloc[1])
+            c_type = str(row.iloc[2])
+            c_comment = str(row.iloc[3]) if pd.notna(row.iloc[3]) else ""
+            if c_comment.lower() in ["nan", "none", "null"]:
+                c_comment = ""
+            comment_str = f" -- {c_comment}" if c_comment else ""
+
+            target_t = t
+            if t not in table_dict:
+                if t.lower() in actual_tables_map:
+                    target_t = actual_tables_map[t.lower()]
+                else:
+                    table_dict[target_t] = []
+
+            table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
+
+    ddl_map = {}
+    for t_name, cols in table_dict.items():
+        if not cols:
+            cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
+        ddl_map[t_name] = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + "\n);"
+    return ddl_map
+
+
 def _normalize_source_id(db_type: str, host: str, port: int, database: str) -> str:
     """
     根据连接参数生成唯一的数据源 ID。
@@ -512,6 +598,29 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=f"拉取失败: {str(e)}")
 
 
+@router.post("/api/table_schemas")
+async def get_table_schemas(req: TrainTablesRequest, current_user: dict = Depends(get_current_user)):
+    """
+    获取指定表或视图的结构定义。
+
+    数据资产管家用于点击查看单个资产结构，以及批量导出已勾选资产。
+    """
+    tenant_id = current_user["tenant_id"]
+    try:
+        tenant_vn = app_state.get_vn(tenant_id)
+        ddl_map = await asyncio.to_thread(_build_table_ddl_map, tenant_vn, req.tables, tenant_id)
+        return {
+            "schemas": [
+                {"name": table_name, "ddl": ddl_map.get(table_name, "")}
+                for table_name in req.tables
+            ]
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取表结构失败: {str(e)}")
+
+
 # ---- 表结构训练 ----
 
 @router.post("/api/train_tables")
@@ -578,69 +687,13 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         if not req.tables:
             return {"status": "success", "message": "已清空 AI 的表结构记忆", "warnings": warnings}
 
-        dialect = tenant_vn.config.get('dialect', 'sqlite')
-        active_db_name = app_state.active_db_names.get(tenant_id, "")
-        db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
-        table_list_str = "'" + "','".join(req.tables) + "'"
-
-        actual_tables_map = {t.lower(): t for t in req.tables}
-        table_dict = {t: [] for t in req.tables}
-
-        # 按方言获取表结构
-        if dialect == 'sqlite':
-            # SQLite: 使用 PRAGMA table_info 逐表查询字段
-            for table_name in req.tables:
-                df_pragma = tenant_vn.run_sql(f"PRAGMA table_info('{table_name}')")
-                cols = []
-                for _, row in df_pragma.iterrows():
-                    col_name = str(row.iloc[1])
-                    raw_type = str(row.iloc[2])
-                    col_type = raw_type if raw_type and raw_type.lower() not in ["nan", "none", "null"] else "TEXT"
-                    cols.append(f"{col_name} {col_type}")
-                if cols:
-                    table_dict[table_name] = cols
-        else:
-            # 其他方言: 查询 information_schema.columns
-            if dialect == 'mysql':
-                sql = f"SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE table_schema = '{db_name}' AND TABLE_NAME IN ({table_list_str})"
-            elif dialect == 'postgresql':
-                sql = f"SELECT table_name, column_name, data_type, '' FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ({table_list_str})"
-            elif dialect == 'sqlserver':
-                sql = f"SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, '' FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ({table_list_str})"
-            elif dialect == 'clickhouse':
-                sql = f"SELECT table AS TABLE_NAME, name AS COLUMN_NAME, type AS DATA_TYPE, comment FROM system.columns WHERE database = currentDatabase() AND table IN ({table_list_str})"
-            else:
-                raise HTTPException(status_code=400, detail="不支持的数据库")
-
-            df = tenant_vn.run_sql(sql)
-            for _, row in df.iterrows():
-                t = str(row.iloc[0])
-                c_name = str(row.iloc[1])
-                c_type = str(row.iloc[2])
-                c_comment = str(row.iloc[3]) if pd.notna(row.iloc[3]) else ""
-                if c_comment.lower() in ["nan", "none", "null"]:
-                    c_comment = ""
-                comment_str = f" -- {c_comment}" if c_comment else ""
-
-                # 表名大小写匹配修正
-                target_t = t
-                if t not in table_dict:
-                    if t.lower() in actual_tables_map:
-                        target_t = actual_tables_map[t.lower()]
-                    else:
-                        table_dict[target_t] = []
-
-                table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
+        ddl_map = _build_table_ddl_map(tenant_vn, req.tables, tenant_id)
 
         # 构建 DDL 并训练。逐表容错，避免部分成功后接口整体 500 造成前端误判。
         trained_count = 0
         failed_tables = []
         trained_tables = []
-        for t_name, cols in table_dict.items():
-            if not cols:
-                cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
-
-            ddl_str = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + "\n);"
+        for t_name, ddl_str in ddl_map.items():
             try:
                 ddl_id = _train_ddl_with_upsert(tenant_vn, ddl_str)
                 trained_count += 1

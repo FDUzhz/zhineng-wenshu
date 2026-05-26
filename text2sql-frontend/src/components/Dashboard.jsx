@@ -614,7 +614,7 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
         {enlargedWidget && renderWidgetContent(enlargedWidget)}
       </Modal>
 
-      <Modal title="从历史对话拉取数据分析" open={isHistoryModalVisible} onCancel={() => setIsHistoryModalVisible(false)} footer={null} width={900} bodyStyle={{ display: 'flex', height: '600px', padding: 0 }}>
+      <Modal title="从历史对话拉取数据分析" open={isHistoryModalVisible} onCancel={() => setIsHistoryModalVisible(false)} footer={null} width={1100} bodyStyle={{ display: 'flex', height: '600px', padding: 0 }}>
         <div style={{ width: '250px', borderRight: '1px solid #f0f0f0', overflowY: 'auto', padding: '10px 0' }}>
           <List size="small" dataSource={sessions} renderItem={session => (<List.Item onClick={() => setSelectedSessionId(session.id)} style={{ cursor: 'pointer', padding: '12px 16px', background: selectedSessionId === session.id ? '#e6f4ff' : 'transparent', borderLeft: selectedSessionId === session.id ? '3px solid #1677ff' : '3px solid transparent' }}><Space><MessageOutlined style={{ color: '#888' }} /> {session.title}</Space></List.Item>)} />
         </div>

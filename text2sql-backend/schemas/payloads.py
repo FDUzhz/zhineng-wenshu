@@ -59,6 +59,17 @@ class DocRequest(BaseModel):
     scope: str = "global"
 
 
+class KnowledgeValidationRequest(BaseModel):
+    """知识库自动校验请求。
+
+    Attributes:
+        kind: 校验类型，docs 表示业务规则与术语，sqls 表示标准 SQL 经验库
+        max_items: 单次最多校验条数，防止误触发过大的模型调用
+    """
+    kind: str
+    max_items: int = 50
+
+
 # =============================================================================
 # 数据库连接相关模型
 # =============================================================================

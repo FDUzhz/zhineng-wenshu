@@ -7,18 +7,243 @@
 - 知识库内容的语义搜索
 """
 
+import json
+import re
+import uuid
+from datetime import datetime
+
 from fastapi import APIRouter, HTTPException, Depends
+from openai import OpenAI
 from sqlalchemy.orm import Session
-from schemas.payloads import TrainRequest, DocRequest
+import sqlglot
+
+from schemas.payloads import TrainRequest, DocRequest, KnowledgeValidationRequest
 from core.state import app_state
 from core.security import get_current_user
 from core.db import get_db
 from core.models import Tenant
 from core.vanna_custom import normalize_customer_id
+from core.config import get_default_tenant_settings
 
 from routers.database import _connect_with_source_config
+from services.rag_retriever import MYSQL_ONLY_SQL_PATTERNS, _load_ddl_docs_from_training_data, extract_sql_table_names
 
 router = APIRouter()
+
+
+def _clean_doc_prefix(content: str) -> str:
+    return re.sub(r"^\[(?:GLOBAL|USER:[^\]]+)\]\s*", "", content or "", flags=re.IGNORECASE).strip()
+
+
+def _coerce_ddl_list(raw_ddl) -> list[str]:
+    if raw_ddl is None:
+        return []
+    if isinstance(raw_ddl, str):
+        return [raw_ddl] if raw_ddl.strip() else []
+    if isinstance(raw_ddl, list):
+        return [str(item) for item in raw_ddl if str(item).strip()]
+    return [str(raw_ddl)] if str(raw_ddl).strip() else []
+
+
+def _extract_table_name_from_ddl(ddl: str) -> str:
+    match = re.search(r"CREATE\s+(?:TABLE|VIEW)\s+([^\s(]+)", ddl or "", re.IGNORECASE)
+    return match.group(1).strip("`\"'[]") if match else ""
+
+
+def _related_ddl_for_item(real_vn, query_text: str, sql: str = "", max_items: int = 5) -> list[str]:
+    ddl_docs = _load_ddl_docs_from_training_data(real_vn)
+    related = []
+
+    try:
+        related.extend(_coerce_ddl_list(real_vn.get_related_ddl(question=query_text or sql)))
+    except Exception:
+        pass
+
+    if sql:
+        sql_tables = {t.lower() for t in extract_sql_table_names(sql)}
+        for ddl in ddl_docs:
+            ddl_table = _extract_table_name_from_ddl(ddl).lower()
+            if ddl_table and ddl_table in sql_tables:
+                related.append(ddl)
+
+    seen = set()
+    deduped = []
+    for ddl in related:
+        key = ddl.strip()
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(key)
+
+    return deduped[:max_items]
+
+
+def _get_default_llm_client(tenant: Tenant) -> tuple[OpenAI, str]:
+    settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    saved_llms = settings.get("saved_llms", [])
+    default_id = settings.get("default_llm_id", "")
+    target_llm = next((llm for llm in saved_llms if llm.get("id") == default_id), None)
+    if not target_llm and saved_llms:
+        target_llm = saved_llms[0]
+    if not target_llm:
+        raise HTTPException(status_code=400, detail="未检测到默认大模型配置，请先在中央控制台添加模型")
+    return OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"]), target_llm["model"]
+
+
+def _extract_json_object(content: str) -> dict:
+    json_match = re.search(r"\{.*\}", content or "", re.DOTALL)
+    if not json_match:
+        return {
+            "status": "warning",
+            "summary": "模型未返回 JSON，无法结构化解析校验结果",
+            "issues": [{"severity": "medium", "category": "format", "message": content or "空响应"}],
+        }
+    return json.loads(json_match.group())
+
+
+def _sqlglot_dialect(dialect: str) -> str:
+    return {
+        "postgresql": "postgres",
+        "sqlserver": "tsql",
+    }.get((dialect or "").lower(), dialect or "mysql")
+
+
+def _local_sql_findings(sql: str, dialect: str) -> list[dict]:
+    findings = []
+    try:
+        sqlglot.parse_one(sql or "", read=_sqlglot_dialect(dialect))
+    except Exception as e:
+        findings.append({
+            "severity": "high",
+            "category": "sql_syntax",
+            "message": f"本地 SQL 解析失败：{str(e)}",
+            "suggestion": f"请按 {dialect} 方言修正 SQL 语法",
+        })
+
+    if (dialect or "").lower() == "clickhouse":
+        for pattern in MYSQL_ONLY_SQL_PATTERNS:
+            if re.search(pattern, sql or "", flags=re.IGNORECASE | re.DOTALL):
+                findings.append({
+                    "severity": "high",
+                    "category": "dialect_conflict",
+                    "message": "检测到疑似 MySQL 专属函数或写法，与 ClickHouse 数据源存在冲突",
+                    "suggestion": "请替换为 ClickHouse 等价函数或语法",
+                })
+                break
+
+    return findings
+
+
+def _call_validation_llm(
+    client: OpenAI,
+    model: str,
+    kind: str,
+    item: dict,
+    dialect: str,
+    related_ddl: list[str],
+    local_findings: list[dict],
+) -> dict:
+    ddl_text = "\n\n".join(related_ddl) if related_ddl else "未召回到相关表或视图结构定义。"
+    local_text = json.dumps(local_findings, ensure_ascii=False) if local_findings else "[]"
+
+    if kind == "docs":
+        subject = f"业务规则或术语定义：\n{item.get('content', '')}"
+        focus = (
+            "重点检查：规则是否引用了不存在的表/视图/字段；"
+            "规则口径是否与字段类型、字段含义、表关系冲突；是否缺少过滤范围、"
+            "时间口径、聚合口径、租户/客户隔离等必要条件；表达是否存在歧义。"
+        )
+    else:
+        subject = f"典型提问：\n{item.get('question', '')}\n\n标准 SQL：\n{item.get('sql', '')}"
+        focus = (
+            "重点检查：SQL 语法是否符合当前数据源方言；是否引用了不存在的表/视图/字段；"
+            "是否存在 MySQL/ClickHouse/PostgreSQL/SQLServer 等跨方言写法冲突；SQL 是否与典型提问语义不一致。"
+        )
+
+    prompt = f"""
+你是资深数据治理与 Text2SQL 知识库审查专家。
+请根据业务知识条目、当前数据源方言和相关表结构定义做自动校验。
+
+当前数据源方言：{dialect}
+
+{focus}
+
+本地预检查发现：
+{local_text}
+
+相关表或视图结构定义：
+{ddl_text}
+
+待校验条目：
+{subject}
+
+只输出 JSON，不要输出解释性文字。格式如下：
+{{
+  "status": "pass|warning|fail",
+  "summary": "一句话总结",
+  "related_assets": ["表或视图名称"],
+  "issues": [
+    {{
+      "severity": "low|medium|high",
+      "category": "schema_conflict|missing_rule|sql_syntax|dialect_conflict|ambiguity|other",
+      "message": "问题描述",
+      "evidence": "来自规则/SQL/DDL的依据",
+      "suggestion": "修复建议"
+    }}
+  ]
+}}
+"""
+
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0,
+    )
+    payload = _extract_json_object(resp.choices[0].message.content or "")
+    issues = payload.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+    if local_findings:
+        issues = local_findings + issues
+    status = payload.get("status") or ("fail" if any(i.get("severity") == "high" for i in issues) else "pass")
+    return {
+        "status": status,
+        "summary": str(payload.get("summary") or ""),
+        "related_assets": payload.get("related_assets") if isinstance(payload.get("related_assets"), list) else [],
+        "issues": issues,
+    }
+
+
+def _save_validation_record(
+    db: Session,
+    tenant: Tenant,
+    kind: str,
+    dialect: str,
+    items: list[dict],
+    active_db: str,
+) -> dict:
+    issue_count = sum(len(item.get("issues") or []) for item in items)
+    failed_count = sum(1 for item in items if item.get("status") == "fail")
+    warning_count = sum(1 for item in items if item.get("status") == "warning")
+    record = {
+        "record_id": f"kbval_{uuid.uuid4().hex[:12]}",
+        "kind": kind,
+        "dialect": dialect,
+        "active_db": active_db,
+        "created_at": datetime.utcnow().isoformat() + "Z",
+        "item_count": len(items),
+        "issue_count": issue_count,
+        "failed_count": failed_count,
+        "warning_count": warning_count,
+        "items": items,
+    }
+
+    settings = dict(tenant.settings or get_default_tenant_settings())
+    records = list(settings.get("knowledge_validation_records") or [])
+    records.insert(0, record)
+    settings["knowledge_validation_records"] = records[:30]
+    tenant.settings = settings
+    db.commit()
+    return record
 
 
 def ensure_vn_instance(tenant_id: str, db: Session):
@@ -127,6 +352,145 @@ def delete_training(train_id: str, current_user: dict = Depends(get_current_user
     real_vn = ensure_vn_instance(tenant_id, db)
     real_vn.remove_training_data(id=train_id)
     return {"status": "success"}
+
+
+@router.post("/api/knowledge/validate")
+def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    管理员自动校验业务规则/术语和标准 SQL 经验库。
+
+    校验会召回相关表结构，并调用当前租户默认大模型检查规则冲突、
+    口径缺失、SQL 语法错误和数据源方言冲突。
+    """
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可以执行知识库自动校验")
+
+    kind = (req.kind or "").strip().lower()
+    if kind not in {"docs", "sqls"}:
+        raise HTTPException(status_code=400, detail="校验类型必须是 docs 或 sqls")
+
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
+
+    real_vn = ensure_vn_instance(tenant_id, db)
+    client, model = _get_default_llm_client(tenant)
+    dialect = real_vn.config.get("dialect") or app_state.active_db_types.get(tenant_id) or "mysql"
+
+    try:
+        df = real_vn.get_training_data()
+        if df is None or df.empty:
+            return {"kind": kind, "dialect": dialect, "items": []}
+
+        df = df.fillna("")
+        if "training_data_type" not in df.columns:
+            return {"kind": kind, "dialect": dialect, "items": []}
+
+        target_type = "documentation" if kind == "docs" else "sql"
+        df = df[df["training_data_type"] == target_type].head(max(1, min(req.max_items or 50, 100)))
+
+        results = []
+        for _, row in df.iterrows():
+            item_id = str(row.get("id", ""))
+            if kind == "docs":
+                clean_content = _clean_doc_prefix(str(row.get("content", "")))
+                item = {"id": item_id, "content": clean_content}
+                query_text = clean_content
+                item_sql = ""
+            else:
+                item_sql = str(row.get("content", ""))
+                item = {"id": item_id, "question": str(row.get("question", "")), "sql": item_sql}
+                query_text = f"{item.get('question', '')}\n{item_sql}"
+
+            related_ddl = _related_ddl_for_item(real_vn, query_text, item_sql)
+            local_findings = _local_sql_findings(item_sql, dialect) if kind == "sqls" else []
+            validation = _call_validation_llm(
+                client=client,
+                model=model,
+                kind=kind,
+                item=item,
+                dialect=dialect,
+                related_ddl=related_ddl,
+                local_findings=local_findings,
+            )
+
+            results.append({
+                **item,
+                "status": validation["status"],
+                "summary": validation["summary"],
+                "related_assets": validation["related_assets"],
+                "issues": validation["issues"],
+                "related_ddl_count": len(related_ddl),
+            })
+
+        record = _save_validation_record(
+            db=db,
+            tenant=tenant,
+            kind=kind,
+            dialect=dialect,
+            items=results,
+            active_db=app_state.active_db_names.get(tenant_id, ""),
+        )
+        return {
+            "record_id": record["record_id"],
+            "created_at": record["created_at"],
+            "kind": kind,
+            "dialect": dialect,
+            "active_db": record["active_db"],
+            "items": results,
+            "issue_count": record["issue_count"],
+            "failed_count": record["failed_count"],
+            "warning_count": record["warning_count"],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"知识库校验失败: {str(e)}")
+
+
+@router.get("/api/knowledge/validation_records")
+def get_knowledge_validation_records(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """获取当前租户的知识库校验历史记录摘要。"""
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可以查看知识库校验记录")
+
+    tenant = db.query(Tenant).filter(Tenant.id == current_user["tenant_id"]).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
+
+    records = list((tenant.settings or {}).get("knowledge_validation_records") or [])
+    summaries = []
+    for record in records:
+        summaries.append({
+            "record_id": record.get("record_id"),
+            "kind": record.get("kind"),
+            "dialect": record.get("dialect"),
+            "active_db": record.get("active_db"),
+            "created_at": record.get("created_at"),
+            "item_count": record.get("item_count", len(record.get("items") or [])),
+            "issue_count": record.get("issue_count", 0),
+            "failed_count": record.get("failed_count", 0),
+            "warning_count": record.get("warning_count", 0),
+        })
+    return {"records": summaries}
+
+
+@router.get("/api/knowledge/validation_records/{record_id}")
+def get_knowledge_validation_record(record_id: str, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """获取单条知识库校验历史记录明细。"""
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可以查看知识库校验记录")
+
+    tenant = db.query(Tenant).filter(Tenant.id == current_user["tenant_id"]).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
+
+    records = list((tenant.settings or {}).get("knowledge_validation_records") or [])
+    record = next((item for item in records if item.get("record_id") == record_id), None)
+    if not record:
+        raise HTTPException(status_code=404, detail="校验记录不存在")
+    return record
 
 
 @router.post("/api/train_doc")
