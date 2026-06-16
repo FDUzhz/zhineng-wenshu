@@ -184,7 +184,9 @@ def extract_table_names_from_ddl(ddl_text: str) -> set[str]:
         return set()
     names = set()
     for match in re.finditer(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?",
+        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        r"(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?"
+        r"[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?",
         ddl_text,
         flags=re.IGNORECASE,
     ):

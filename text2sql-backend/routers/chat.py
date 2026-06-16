@@ -1123,8 +1123,9 @@ def run_sql_generation_pipeline(
     last_failure_reason = ""
     _p = on_progress or (lambda stage, msg: None)
     isolation_eligible_tables = None
-    if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in (full_prompt or "").upper():
-        isolation_eligible_tables = extract_tables_with_column_from_ddl(full_prompt)
+    _ddl_source = ddl or full_prompt or ""
+    if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in _ddl_source.upper():
+        isolation_eligible_tables = extract_tables_with_column_from_ddl(_ddl_source)
 
     for round_no in range(1, max_rounds + 1):
         _p("generating_sql", f"正在进行第 {round_no}/{max_rounds} 轮 SQL 生成与校验…")
@@ -1707,37 +1708,19 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         )
 
         # ====== RAG 混合检索增强 ======
-        # 临时替换 get_related_documentation 方法，加入混合检索和重排序逻辑
-        original_get_docs = tenant_vn.get_related_documentation
-        keyword_docs_cache = None
         retrieved_context = RetrievedContext()
-
-        def filtered_get_docs(*args, **kwargs):
-            nonlocal keyword_docs_cache
-
-            raw_docs = original_get_docs(*args, **kwargs) or []
-            valid_vector_docs = _filter_rule_docs_by_scope(raw_docs, username)
-
-            question = kwargs.get("question")
-            if question is None and args:
-                question = args[0]
-
-            if keyword_docs_cache is None:
-                keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username)
-
-            filtered_docs = hybrid_retrieve_rule_docs(
-                query=question or "",
-                vector_docs=valid_vector_docs,
-                keyword_corpus_docs=keyword_docs_cache,
-                max_items=8
-            )
-            return filtered_docs
+        keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username)
 
         try:
-            tenant_vn.get_related_documentation = filtered_get_docs
-
-            # 召回并过滤业务规则
-            matched_rule_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
+            # 召回并过滤业务规则（直接调用过滤逻辑，不 monkey-patch 单例）
+            _raw_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
+            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, username)
+            matched_rule_docs = hybrid_retrieve_rule_docs(
+                query=actual_search_query,
+                vector_docs=_valid_vector_docs,
+                keyword_corpus_docs=keyword_docs_cache,
+                max_items=8,
+            ) or []
             retrieved_context.rule_docs = matched_rule_docs
             forced_table_candidates = set()
             if ENABLE_RULE_STRICT_TABLE_CHECK:
@@ -1795,6 +1778,37 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             - 【子查询关联限制】：ClickHouse 对关联子查询支持有限，优先使用 JOIN 代替 WHERE 中的子查询关联。
                 """
 
+            # ---- 时间函数示例（按数据库方言区分）----
+            if active_db_type == "clickhouse":
+                time_func_examples = """
+              · 本月起点：`toStartOfMonth(today())`
+              · 近6个月下界：`subtractMonths(today(), 6)`
+              · 近90天下界：`subtractDays(today(), 90)`
+              · 近一年下界：`subtractYears(today(), 1)`
+              · 今天：`today()`，昨天：`yesterday()`"""
+            elif active_db_type == "postgresql":
+                time_func_examples = """
+              · 本月起点：`DATE_TRUNC('month', NOW())`
+              · 近6个月下界：`NOW() - INTERVAL '6 months'`
+              · 近90天下界：`NOW() - INTERVAL '90 days'`
+              · 近一年下界：`NOW() - INTERVAL '1 year'`
+              · 今天：`CURRENT_DATE`，昨天：`CURRENT_DATE - 1`"""
+            elif active_db_type == "sqlite":
+                time_func_examples = """
+              · 本月起点：`date('now', 'start of month')`
+              · 近6个月下界：`date('now', '-6 months')`
+              · 近90天下界：`date('now', '-90 days')`
+              · 近一年下界：`date('now', '-1 year')`
+              · 今天：`date('now')`，昨天：`date('now', '-1 day')`"""
+            else:
+                # mysql 及其他兼容 MySQL 语法的数据库
+                time_func_examples = """
+              · 本月起点：`DATE_FORMAT(NOW(), '%Y-%m-01')`
+              · 近6个月下界：`DATE_SUB(NOW(), INTERVAL 6 MONTH)`
+              · 近90天下界：`DATE_SUB(NOW(), INTERVAL 90 DAY)`
+              · 近一年下界：`DATE_SUB(NOW(), INTERVAL 1 YEAR)`
+              · 今天：`CURDATE()`，昨天：`DATE_SUB(CURDATE(), INTERVAL 1 DAY)`"""
+
             # ---- 系统级 Prompt 组件 ----
             # 业务逻辑防坑指南
             domain_prompt = """
@@ -1825,8 +1839,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             {domain_prompt}
 
             【当前时间基准（极度重要）】
-            当前系统时间是：{current_time_str}。
-            当用户问题中包含"今年"、"本月"、"今天"、"昨天"、"最近一周"、"近30天"等相对时间词汇时，你必须基于上述当前系统时间或用SQL中的时间来计算具体的日期范围，绝不能使用你训练知识中的旧时间（如2024年）！
+            当前系统时间是：{current_time_str}（仅供你判断"本月"、"今年"等词对应哪段时间，禁止将此时间戳硬编码进 SQL）。
+
+            时间写法规则（必须严格遵守）：
+            - 【相对时间词 → 必须用 SQL 动态函数】：当用户使用"今天"、"本月"、"今年"、"昨天"、"近N天"、"最近N个月"、"近一年"等相对时间词时，
+              必须使用当前数据库（{active_db_type}）的原生动态时间函数，范例如下：{time_func_examples}
+            - 【用户明确指定日期 → 可以使用固定值】：当用户在问题中说了具体日期（如"查询2024年1月的数据"、"统计3月15日到4月20日"），直接使用该具体日期即可。
+            绝不能用你训练知识中的旧时间（如2024年）代替用户未指定的时间范围！
 
             【智能意图路由与反脑补指令 - 极度重要】
             1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
@@ -2057,7 +2076,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     if training_data is not None and not training_data.empty:
                         sql_docs = training_data[training_data['training_data_type'] == 'sql']
                         for index, row in sql_docs.iterrows():
-                            if actual_search_query in row['question']:
+                            if normalize_question_text(actual_search_query) == normalize_question_text(str(row['question'])):
                                 tenant_vn.remove_training_data(id=row['id'])
                         print(f"[强制刷新清创] 已清空该问题 '{actual_search_query}' 对应的历史向量。")
                 except Exception:
@@ -2229,8 +2248,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             set_cached_exact_sql(question_cache_key, safe_sql, source="pipeline")
 
         finally:
-            # 恢复原始的 get_related_documentation 方法
-            tenant_vn.get_related_documentation = original_get_docs
+            pass
 
         # ---- AI 总结与图表建议 ----
         message = f"为您找到 {len(json_data)} 条数据分析结果："

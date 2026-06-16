@@ -1,6 +1,6 @@
 # 问题及 SQL 用例
 
-> 数据库：MySQL 5.7 | 多租户按 `CustomerId` 隔离
+> 数据库：MySQL 5.7 | 多租户按 `CustomerId` 隔离，其值统一赋值为42
 > 所有 SQL 中 `?` 为参数占位符
 
 ---

@@ -17,12 +17,21 @@ import json
 import re
 import time
 import decimal
+import threading
 import concurrent.futures
 
 from schemas.payloads import SubTaskResult
 from routers.chat import (
     strip_sql_fence, enforce_sql_limit, review_sql_syntax_with_llm,
     get_token_count, SQL_EXECUTOR, run_sql_generation_pipeline,
+    ENABLE_RULE_STRICT_TABLE_CHECK, extract_forced_table_candidates,
+)
+from services.rag_retriever import (
+    hybrid_retrieve_ddl,
+    _load_ddl_docs_from_training_data,
+    _load_keyword_docs_from_training_data,
+    _filter_rule_docs_by_scope,
+    hybrid_retrieve_rule_docs,
 )
 from core.logging import get_logger
 
@@ -88,6 +97,9 @@ DECOMPOSER_PROMPT = """\
 - 如果业务规则中定义了某个术语（如"流失会员 = 超过180天未登录的用户"），请在 query 中引用该术语名称，不要用定义展开替代
 - 严禁在子问题中引入原始问题和业务规则中都未出现的新术语或新概念
 - title 字段也应与原始问题的用语保持一致
+
+历史对话上下文（如有，用于消解指代词如"上面"、"那个"等）：
+{context_str}
 
 相关表结构参考：
 {ddl}
@@ -158,6 +170,10 @@ class ComplexQueryEngine:
         self.active_db_name = active_db_name
         self.selected_llm_id = selected_llm_id
         self.sub_task_prompt_base = sub_task_prompt_base
+        # 语料缓存：在 run() 生命周期内惰性加载一次，避免每个子任务重复读取
+        self._ddl_corpus_cache: list[str] | None = None
+        self._keyword_docs_cache: list[str] | None = None
+        self._cache_lock = threading.Lock()
 
     # =========================================================
     #  LLM 调用辅助
@@ -485,14 +501,20 @@ class ComplexQueryEngine:
                     if temp_in_degree[t["id"]] == 0:
                         queue.append(t["id"])
 
-        # 按拓扑序分组为批次
+        # 环路检测：若存在循环依赖，sorted_ids 会缺少对应任务，降级为单批次串行执行
+        if len(sorted_ids) != len(sub_tasks):
+            logger.warning("子任务依赖图存在循环，降级为单批次串行执行")
+            return [sub_tasks]
+
+        # 按拓扑序分组为批次（必须用 sorted_ids 而非 ID 升序，否则依赖 ID 较大时批次计算错误）
         batch_of = {t["id"]: 0 for t in sub_tasks}
-        for t in sorted(sub_tasks, key=lambda t: t["id"]):
+        for tid in sorted_ids:
+            t = task_map[tid]
             if not t.get("dependencies"):
-                batch_of[t["id"]] = 0
+                batch_of[tid] = 0
             else:
                 max_dep_batch = max(batch_of.get(dep, 0) for dep in t["dependencies"])
-                batch_of[t["id"]] = max_dep_batch + 1
+                batch_of[tid] = max_dep_batch + 1
 
         batches = []
         for t in sorted(sub_tasks, key=lambda t: t["id"]):
@@ -526,15 +548,39 @@ class ComplexQueryEngine:
         title = sub_task.get("title", "")
         start_time = time.time()
 
-        # 为该子任务独立召回 DDL 和业务规则
-        related_ddl = self.tenant_vn.get_related_ddl(query) or ""
+        # 为该子任务独立召回 DDL（混合检索，与主流程保持一致）
+        if self._ddl_corpus_cache is None:
+            with self._cache_lock:
+                if self._ddl_corpus_cache is None:
+                    self._ddl_corpus_cache = _load_ddl_docs_from_training_data(self.tenant_vn)
+        vector_ddl = self.tenant_vn.get_related_ddl(query) or ""
+        related_ddl = hybrid_retrieve_ddl(
+            query=query,
+            vector_ddl=vector_ddl,
+            ddl_corpus=self._ddl_corpus_cache,
+            max_items=8,
+        )
         ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
-        # 为子任务独立召回业务规则（不复用原始问题的规则，确保相关性）
+        # 为子任务独立召回业务规则（混合检索 + 范围过滤，不 monkey-patch 单例）
         matched_rules_prompt = ""
-        top_rules = []  # 保存原始规则列表，供前端展示
+        top_rules = []
+        forced_table_candidates: set[str] = set()
         try:
-            rule_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            if self._keyword_docs_cache is None:
+                with self._cache_lock:
+                    if self._keyword_docs_cache is None:
+                        self._keyword_docs_cache = _load_keyword_docs_from_training_data(
+                            self.tenant_vn, self.username
+                        )
+            _raw_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, self.username)
+            rule_docs = hybrid_retrieve_rule_docs(
+                query=query,
+                vector_docs=_valid_vector_docs,
+                keyword_corpus_docs=self._keyword_docs_cache,
+                max_items=8,
+            ) or []
             if rule_docs:
                 top_rules = list(rule_docs[:3])
                 rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_rules)])
@@ -542,6 +588,8 @@ class ComplexQueryEngine:
                     "\n【命中业务规则（Top 3，按子任务相关性重排，必须优先遵守）】\n"
                     f"{rules_text}\n"
                 )
+            if ENABLE_RULE_STRICT_TABLE_CHECK:
+                forced_table_candidates = extract_forced_table_candidates(rule_docs)
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
 
@@ -567,11 +615,12 @@ class ComplexQueryEngine:
             dialect=self.dialect,
             isolation_customer_id=self.isolation_customer_id,
             temperature=0.1,
-            max_rounds=2,  # 子任务最多重试 2 轮（总管线已够稳健）
+            max_rounds=2,
             max_limit=self.settings.get("max_limit", 500),
             timeout_sec=float(self.settings.get("timeout", 30)),
             enable_isolation_injection=True,
             pre_generated_sql=None,
+            forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
             ddl=related_ddl,
         )
 
