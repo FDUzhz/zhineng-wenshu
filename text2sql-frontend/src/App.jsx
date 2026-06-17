@@ -8,7 +8,7 @@ import {
   MoreOutlined, EditOutlined, DeleteOutlined, PushpinOutlined, BulbOutlined, 
   ClearOutlined, LockOutlined, SafetyCertificateOutlined, ApiOutlined,
   PlayCircleOutlined, TeamOutlined, UserAddOutlined, AppstoreAddOutlined,
-  DownloadOutlined, EyeOutlined
+  DownloadOutlined, EyeOutlined, SearchOutlined
 } from '@ant-design/icons';
 import axios from 'axios';
 import MainWorkspace from './components/MainWorkspace';
@@ -144,6 +144,7 @@ export default function App() {
   }, [canTrainPersonalKB, canTrainGlobalKB]);
 
   const [userSearchText, setUserSearchText] = useState('');
+  const [sessionSearchText, setSessionSearchText] = useState('');
   const [editingItem, setEditingItem] = useState(null);
 
   const [isWelcomeModalVisible, setIsWelcomeModalVisible] = useState(false);
@@ -154,6 +155,7 @@ export default function App() {
   const [isKBModalVisible, setIsKBModalVisible] = useState(false);
   const [isAddKBModalVisible, setIsAddKBModalVisible] = useState(false);
   const [isEditKBModalVisible, setIsEditKBModalVisible] = useState(false);
+  const [isSessionSearchVisible, setIsSessionSearchVisible] = useState(false);
 
   const [isConnectingDB, setIsConnectingDB] = useState(false);
   const [isAssetLoading, setIsAssetLoading] = useState(false);
@@ -933,13 +935,20 @@ export default function App() {
       }
       message.success("修改成功");
       setIsEditKBModalVisible(false);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
       fetchKBData();
     } catch (error) { message.error(`修改失败`); }
     finally { setIsEditingKB(false); }
   };
 
   const handleDeleteKBItem = async (id) => {
-    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
+    try {
+      await axios.delete(`${API_BASE}/api/training/${id}`);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
+      fetchKBData();
+    }
     catch (error) { message.error(`移除失败`); }
   };
 
@@ -1067,6 +1076,65 @@ export default function App() {
     setTargetMsgId(msgId); 
   };
 
+  const getMessageTimestamp = (msg) => {
+    const rawTime = msg?.createdAt || msg?.timestamp || msg?.time || msg?.id;
+    const parsed = typeof rawTime === 'string' || typeof rawTime === 'number' ? new Date(rawTime).getTime() : NaN;
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const formatMessageTimestamp = (time) => {
+    if (!time) return '';
+    return new Date(time).toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  };
+
+  const sessionSearchResults = React.useMemo(() => {
+    const keyword = sessionSearchText.trim().toLowerCase();
+    if (!keyword) return [];
+
+    return sessions.flatMap(session =>
+      (session.messages || [])
+        .map((msg, index) => {
+          const text = String(msg.content || msg.message || msg.title || '').trim();
+          if (!text) return null;
+          const titleMatched = (session.title || '').toLowerCase().includes(keyword);
+          const textMatched = text.toLowerCase().includes(keyword);
+          if (!titleMatched && !textMatched) return null;
+
+          return {
+            key: `${session.id}_${msg.id || index}`,
+            sessionId: session.id,
+            msgId: msg.id,
+            sessionTitle: session.title || '新探索',
+            role: msg.role,
+            text,
+            time: getMessageTimestamp(msg) || session.timestamp || 0
+          };
+        })
+        .filter(Boolean)
+    ).sort((a, b) => b.time - a.time);
+  }, [sessions, sessionSearchText]);
+
+  const handleOpenSessionSearch = () => {
+    setIsSessionSearchVisible(true);
+    setSessionSearchText('');
+  };
+
+  const handleSelectSessionSearchResult = (result) => {
+    setIsSessionSearchVisible(false);
+    if (result.msgId) {
+      handleJumpToChat(result.sessionId, result.msgId);
+    } else {
+      setCurrentView('chat');
+      setActiveSessionId(result.sessionId);
+      setTargetMsgId(null);
+    }
+  };
+
   const handleClearAllSessions = () => { 
     Modal.confirm({ 
       title: '确认清空？', 
@@ -1144,7 +1212,7 @@ export default function App() {
       title: `[恢复] ${widget.title}`,
       timestamp: Date.now(),
       messages: [
-        { id: Date.now(), role: 'user', content: questionText },
+        { id: Date.now(), role: 'user', content: questionText, createdAt: Date.now() },
         {
           id: newMsgId, role: 'system', title: "数据复活成功",
           message: "已恢复该图表的数据和底层 SQL。您可以继续追问。",
@@ -1364,8 +1432,11 @@ export default function App() {
           <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
             
             {/* 头部按钮 */}
-            <div style={{ padding: '16px' }}>
+            <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <Button type="dashed" block icon={<PlusOutlined />} onClick={handleNewChat} style={{ height: '40px', borderColor: '#1677ff', color: '#1677ff' }}>新建探索</Button>
+              <Button block icon={<SearchOutlined />} onClick={handleOpenSessionSearch} style={{ height: '38px' }}>
+                搜索历史
+              </Button>
             </div>
             
             {/* 中间历史列表 (此层负责滚动) */}
@@ -1408,6 +1479,51 @@ export default function App() {
           )}
         </Content>
       </Layout>
+
+      <Modal
+        title={<div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><SearchOutlined style={{ color: '#1677ff' }} /> 搜索历史对话</div>}
+        open={isSessionSearchVisible}
+        onCancel={() => setIsSessionSearchVisible(false)}
+        footer={null}
+        width={720}
+      >
+        <Input.Search
+          autoFocus
+          allowClear
+          placeholder="搜索问题、回答或会话标题..."
+          value={sessionSearchText}
+          onChange={(e) => setSessionSearchText(e.target.value)}
+          style={{ marginBottom: 16 }}
+        />
+        <div style={{ maxHeight: 460, overflowY: 'auto' }}>
+          {sessionSearchText.trim() && sessionSearchResults.length === 0 ? (
+            <div style={{ padding: '40px 0', textAlign: 'center', color: '#999' }}>没有找到匹配的对话记录</div>
+          ) : !sessionSearchText.trim() ? (
+            <div style={{ padding: '40px 0', textAlign: 'center', color: '#999' }}>输入关键词后搜索历史对话</div>
+          ) : (
+            sessionSearchResults.map(result => (
+              <div
+                key={result.key}
+                onClick={() => handleSelectSessionSearchResult(result)}
+                style={{ padding: '12px 14px', border: '1px solid #f0f0f0', borderRadius: 8, marginBottom: 10, cursor: 'pointer', background: '#fff' }}
+                onMouseEnter={e => { e.currentTarget.style.borderColor = '#1677ff'; e.currentTarget.style.background = '#f5faff'; }}
+                onMouseLeave={e => { e.currentTarget.style.borderColor = '#f0f0f0'; e.currentTarget.style.background = '#fff'; }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 12 }}>
+                  <span style={{ fontWeight: 600, color: '#1f2937', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{result.sessionTitle}</span>
+                  <span style={{ color: '#999', fontSize: 12, flexShrink: 0 }}>{formatMessageTimestamp(result.time)}</span>
+                </div>
+                <div style={{ color: result.role === 'user' ? '#1677ff' : '#52c41a', fontSize: 12, marginBottom: 4 }}>
+                  {result.role === 'user' ? '用户提问' : 'AI 回答'}
+                </div>
+                <div style={{ color: '#555', fontSize: 13, lineHeight: 1.6, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                  {result.text}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
 
       <Modal
         title="👋 欢迎使用 小蜂助手" open={isWelcomeModalVisible}
@@ -1605,9 +1721,8 @@ export default function App() {
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
-                        if (searchDocResults !== null) {
-                          return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                        }  
+                        const hasRealId = r.id && !String(r.id).startsWith('search_');
+                        if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
                         const isGlobal = (r.content || '').startsWith('[GLOBAL]');
                         const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
                         
@@ -1647,9 +1762,8 @@ export default function App() {
                     { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> }, 
                     { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
                     { title: '操作', width: '20%', render: (_, r) => {
-                      if (searchSqlResults !== null) {
-                        return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                      }
+                      const hasRealId = r.id && !String(r.id).startsWith('search_');
+                      if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
                       
                       if (!canTrainSqlKB) {
                         return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;

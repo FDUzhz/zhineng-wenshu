@@ -1105,6 +1105,8 @@ export default function App() {
       }
       message.success("修改成功");
       setIsEditKBModalVisible(false);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
       fetchKBData();
     } catch (error) { message.error(`修改失败`); }
     finally { setIsEditingKB(false); }
@@ -1114,7 +1116,12 @@ export default function App() {
    * 从知识库中删除指定条目。
    */
   const handleDeleteKBItem = async (id) => {
-    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
+    try {
+      await axios.delete(`${API_BASE}/api/training/${id}`);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
+      fetchKBData();
+    }
     catch (error) { message.error(`移除失败`); }
   };
 
@@ -1829,9 +1836,8 @@ export default function App() {
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
-                        if (searchDocResults !== null) {
-                          return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                        }
+                        const hasRealId = r.id && !String(r.id).startsWith('search_');
+                        if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
                         const isGlobal = (r.content || '').startsWith('[GLOBAL]');
                         const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
 
@@ -1871,9 +1877,8 @@ export default function App() {
                     { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> },
                     { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
                     { title: '操作', width: '20%', render: (_, r) => {
-                      if (searchSqlResults !== null) {
-                        return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                      }
+                      const hasRealId = r.id && !String(r.id).startsWith('search_');
+                      if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
 
                       if (!canTrainSqlKB) {
                         return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;

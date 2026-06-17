@@ -240,6 +240,24 @@ export default function MainWorkspace({
   myLlmId,
   currentUser
 }) {
+  const getMessageTime = (msg) => {
+    const rawTime = msg?.createdAt || msg?.timestamp || msg?.time || msg?.id;
+    const parsed = typeof rawTime === 'string' || typeof rawTime === 'number' ? new Date(rawTime).getTime() : NaN;
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const formatQuestionTime = (msg) => {
+    const time = getMessageTime(msg);
+    if (!time) return '';
+    return new Date(time).toLocaleString('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  };
+
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [loadingTextMap, setLoadingTextMap] = useState({});
@@ -438,7 +456,8 @@ export default function MainWorkspace({
     if (!query.trim()) return;
 
     const currentHistory = historyOverride !== null ? historyOverride : messages;
-    const newMessages = [...currentHistory, { id: Date.now(), role: 'user', content: query }];
+    const now = Date.now();
+    const newMessages = [...currentHistory, { id: now, role: 'user', content: query, createdAt: now }];
 
     setMessages(newMessages);
     setInputValue('');
@@ -725,7 +744,7 @@ export default function MainWorkspace({
     if (systemMsg.mode === 'complex' && systemMsg.sub_results?.length > 0) {
       const analysisQuery = "请结合业务背景，对上方的多维度数据结果进行深度总结与分析。";
       const userMsgId = Date.now();
-      const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
+      const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery, createdAt: userMsgId }];
       setMessages(newMessages);
       setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
       try {
@@ -762,7 +781,7 @@ export default function MainWorkspace({
 
     const analysisQuery = "请结合业务背景，对上方的数据结果进行深度总结与分析。";
     const userMsgId = Date.now();
-    const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
+    const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery, createdAt: userMsgId }];
     setMessages(newMessages);
     setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
 
@@ -1189,6 +1208,7 @@ export default function MainWorkspace({
         ) : (
           messages.map((item, index) => {
             const isTextOnly = item.chart_suggestion === 'text_only' || item.chart_suggestion === 'table';
+            const questionTime = item.role === 'user' ? formatQuestionTime(item) : '';
             return (
               <div key={item.id || index} id={`msg-${item.id}`} className={`message-wrapper ${item.role}`} style={{ display: 'flex', marginBottom: '24px', flexDirection: item.role === 'user' ? 'row-reverse' : 'row' }}>
                 <div className="avatar" style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: item.role === 'user' ? '#1677ff' : '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0' }}>
@@ -1258,6 +1278,12 @@ export default function MainWorkspace({
                       </div>
                     )}
                   </div>
+
+                  {item.role === 'user' && questionTime && (
+                    <div style={{ marginTop: '6px', color: '#999', fontSize: '12px', lineHeight: 1.4 }}>
+                      {questionTime}
+                    </div>
+                  )}
 
                   {item.role === 'user' && editingMsgId !== item.id && (
                     <div style={{ width: '100%', display: 'flex', justifyContent: 'flex-end', marginTop: '8px', gap: '8px' }}>

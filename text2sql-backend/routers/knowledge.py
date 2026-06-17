@@ -40,6 +40,33 @@ def _clean_doc_prefix(content: str) -> str:
     return re.sub(r"^\[(?:GLOBAL|USER:[^\]]+|TENANT:[^\]]+)\]\s*", "", content or "", flags=re.IGNORECASE).strip()
 
 
+def _normalize_training_text(value) -> str:
+    return str(value or "").strip()
+
+
+def _find_training_row_id(training_rows: list[dict], training_type: str, *, question: str = "", content: str = "") -> str:
+    normalized_question = _normalize_training_text(question)
+    normalized_content = _normalize_training_text(content)
+    normalized_clean_content = _clean_doc_prefix(normalized_content)
+
+    for row in training_rows:
+        if row.get("training_data_type") != training_type:
+            continue
+
+        row_question = _normalize_training_text(row.get("question"))
+        row_content = _normalize_training_text(row.get("content"))
+        row_clean_content = _clean_doc_prefix(row_content)
+
+        if training_type == "sql" and row_question == normalized_question and row_content == normalized_content:
+            return str(row.get("id", ""))
+        if training_type == "documentation" and (
+            row_content == normalized_content or row_clean_content == normalized_clean_content
+        ):
+            return str(row.get("id", ""))
+
+    return ""
+
+
 def _coerce_ddl_list(raw_ddl) -> list[str]:
     if raw_ddl is None:
         return []
@@ -541,12 +568,17 @@ async def search_knowledge_base(q: str, current_user: dict = Depends(get_current
     try:
         real_vn = ensure_vn_instance(tenant_id, db)
         similar_sqls = real_vn.get_similar_question_sql(q)
+        df = real_vn.get_training_data()
+        training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
         results = []
         for i, item in enumerate(similar_sqls):
+            question = item.get("question", "")
+            sql = item.get("sql", "")
+            item_id = _find_training_row_id(training_rows, "sql", question=question, content=sql) or f"search_{i}"
             results.append({
-                "id": f"search_{i}",
-                "question": item.get("question", ""),
-                "content": item.get("sql", ""),
+                "id": item_id,
+                "question": question,
+                "content": sql,
                 "training_data_type": "sql"
             })
         return {"data": results}
@@ -576,12 +608,15 @@ async def search_knowledge_documentation(q: str, current_user: dict = Depends(ge
             current_user.get("username", ""),
             tenant_id,
         )
+        df = real_vn.get_training_data()
+        training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
 
         # 将纯文本字符串列表包装为前端 Table 可渲染的统一格式
         results = []
         for i, doc in enumerate(similar_docs):
+            item_id = _find_training_row_id(training_rows, "documentation", content=doc) or f"search_doc_{i}"
             results.append({
-                "id": f"search_doc_{i}",
+                "id": item_id,
                 "content": doc,
                 "training_data_type": "documentation"
             })
