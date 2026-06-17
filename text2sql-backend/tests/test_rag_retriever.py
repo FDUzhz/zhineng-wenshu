@@ -83,6 +83,28 @@ def test_hybrid_retrieve_rule_docs_reranks_keyword_candidates():
     assert docs[0].startswith("[GLOBAL] 流失会员")
 
 
+def test_filter_rule_docs_by_scope_keeps_tenant_rules_and_legacy_user_rules():
+    from services.rag_retriever import _filter_rule_docs_by_scope
+
+    docs = [
+        "[TENANT:tenant_a] 企业 A 规则",
+        "[TENANT:tenant_b] 企业 B 规则",
+        "[USER:alice] Alice 旧个人规则",
+        "[USER:bob] Bob 旧个人规则",
+        "[GLOBAL] 全局规则",
+        "未标记旧规则",
+    ]
+
+    filtered = _filter_rule_docs_by_scope(docs, username="alice", tenant_id="tenant_a")
+
+    assert filtered == [
+        "[TENANT:tenant_a] 企业 A 规则",
+        "[USER:alice] Alice 旧个人规则",
+        "[GLOBAL] 全局规则",
+        "未标记旧规则",
+    ]
+
+
 def test_build_similar_sql_hint_is_few_shot_not_mandatory_copy():
     hint, item = build_similar_sql_hint(
         [{"question": "订单数", "sql": "SELECT count(*) FROM orders"}],

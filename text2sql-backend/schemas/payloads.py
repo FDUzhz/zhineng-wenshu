@@ -49,11 +49,11 @@ class DocRequest(BaseModel):
 
     支持两种作用域：
     - global: 全局规则，本租户所有用户可见，以 [GLOBAL] 前缀标记
-    - personal: 个人规则，仅当前用户可见，以 [USER:username] 前缀标记
+    - tenant: 企业规则，本租户所有用户可见，以 [TENANT:tenant_id] 前缀标记
 
     Attributes:
         content: 业务规则或术语定义的文本内容
-        scope: 作用域，取值为 "global" 或 "personal"
+        scope: 作用域，取值为 "global" 或 "tenant"
     """
     content: str
     scope: str = "global"
@@ -232,12 +232,14 @@ class AnswerFeedbackRequest(BaseModel):
         query: 用户原始问题
         answer: AI 返回的回答文本
         sql: 关联的 SQL 语句（可选）
-        feedback_type: 反馈类型（如 "like" / "dislike" / "correction"）
+        feedback_type: 反馈类型（如 "like" / "dislike" / "cancel_dislike" / "correction"）
+        feedback_reason: 用户补充的反馈原因（可选）
     """
     query: str
     answer: str
     sql: Optional[str] = None
     feedback_type: str
+    feedback_reason: Optional[str] = None
 
 
 # =============================================================================
@@ -402,11 +404,11 @@ class ExtractRuleRequest(BaseModel):
     Attributes:
         history: 完整的对话历史记录数组
         llm_id: 指定使用的 LLM 配置 ID
-        scope: 提取后的规则作用域（"personal" 仅本人可见 / "global" 全租户可见）
+        scope: 提取后的规则作用域（"tenant" 企业内可见 / "global" 全租户可见）
     """
     history: list
     llm_id: Optional[str] = None
-    scope: str = "personal"
+    scope: str = "tenant"
 
 
 class RefreshSuggestionsRequest(BaseModel):

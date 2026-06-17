@@ -571,10 +571,10 @@ class ComplexQueryEngine:
                 with self._cache_lock:
                     if self._keyword_docs_cache is None:
                         self._keyword_docs_cache = _load_keyword_docs_from_training_data(
-                            self.tenant_vn, self.username
+                            self.tenant_vn, self.username, self.tenant_id
                         )
             _raw_docs = self.tenant_vn.get_related_documentation(question=query) or []
-            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, self.username)
+            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, self.username, self.tenant_id)
             rule_docs = hybrid_retrieve_rule_docs(
                 query=query,
                 vector_docs=_valid_vector_docs,

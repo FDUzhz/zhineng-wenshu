@@ -185,7 +185,7 @@ def update_qa_feedback_log(tenant_id, username, query, feedback_type, enable=Tru
     将反馈类型（like/dislike）写入审计日志。
 
     Args:
-        feedback_type: "like" 或 "dislike"
+        feedback_type: "like"、"dislike" 或 "cancel_dislike"
         enable: 全局审计开关
     """
     if not enable:
@@ -201,7 +201,7 @@ def update_qa_feedback_log(tenant_id, username, query, feedback_type, enable=Tru
                     ORDER BY created_at DESC
                     LIMIT 1
                 )
-            """, (feedback_type, tenant_id, username, query))
+            """, (None if feedback_type == "cancel_dislike" else feedback_type, tenant_id, username, query))
             print(f"[审计日志] 已将反馈 [{feedback_type}] 增量更新至日志文件中。")
     except Exception as e:
         print(f"[审计日志] 更新反馈失败: {e}")
@@ -534,6 +534,18 @@ def save_feedback_records(records: list):
     """将用户反馈记录持久化到 JSON 文件。"""
     with open(FEEDBACK_FILE, "w", encoding="utf-8") as f:
         json.dump(records, f, ensure_ascii=False, indent=2)
+
+
+def is_same_answer_feedback(record: dict, tenant_id: str, username: str, request: AnswerFeedbackRequest) -> bool:
+    """判断一条反馈记录是否对应当前要撤销的点踩。"""
+    return (
+        record.get("tenant_id") == tenant_id
+        and record.get("username") == username
+        and record.get("query") == request.query
+        and record.get("answer") == request.answer
+        and record.get("sql") == request.sql
+        and record.get("feedback_type") == "dislike"
+    )
 
 
 def build_feedback_instruction(username: str) -> str:
@@ -1709,12 +1721,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         # ====== RAG 混合检索增强 ======
         retrieved_context = RetrievedContext()
-        keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username)
+        keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username, tenant_id)
 
         try:
             # 召回并过滤业务规则（直接调用过滤逻辑，不 monkey-patch 单例）
             _raw_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
-            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, username)
+            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, username, tenant_id)
             matched_rule_docs = hybrid_retrieve_rule_docs(
                 query=actual_search_query,
                 vector_docs=_valid_vector_docs,
@@ -1854,7 +1866,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，不要反问！
             4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值、翘客等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的定义（例如：到底多少天没购买才算"流失"？）时，你【必须强制】输出伪 SQL 反问其业务定义。
                格式示例：SELECT 'CLARIFY: 请问您对【该指标】的准确业务定义是什么？（例如：超过90天未购买、积分大于5000等）'
-            5. 规则优先级：带有 [USER:{username}] 的个人规则优先级绝对高于 [GLOBAL] 全局规则！
+            5. 规则优先级：带有 [TENANT:{tenant_id}] 的企业规则优先级高于 [GLOBAL] 全局规则！
             6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
                SELECT 'CLARIFY: 请问您对【该抽象指标】的准确定义是什么？'
             7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，允许反问时间。
@@ -2745,29 +2757,45 @@ async def extract_rule_from_history(request: ExtractRuleRequest, current_user: d
 @router.post("/api/answer_feedback")
 async def record_answer_feedback(request: AnswerFeedbackRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """
-    记录用户对 AI 回答的反馈（点赞/踩）。
+    记录用户对 AI 回答的反馈（点赞/踩/取消点踩）。
 
-    将反馈持久化到 JSON 文件和审计数据库，
+    将有效反馈持久化到 JSON 文件和审计数据库，
     用于后续个性化 prompt 优化和回答质量追踪。
+    取消点踩时会从 JSON 文件移除对应的 dislike 记录，避免污染后续自动化分析。
     """
     tenant_id = current_user["tenant_id"]
     username = current_user["username"]
 
     with feedback_lock:
         records = load_feedback_records()
-        records.append({
-            "tenant_id": tenant_id,
-            "username": username,
-            "query": request.query,
-            "answer": request.answer,
-            "sql": request.sql,
-            "feedback_type": request.feedback_type,
-            "timestamp": time.time()
-        })
-        # 保留最近 500 条记录
-        if len(records) > 500:
-            records = records[-500:]
+        deleted_count = 0
+
+        if request.feedback_type == "cancel_dislike":
+            remaining_records = [
+                record for record in records
+                if not is_same_answer_feedback(record, tenant_id, username, request)
+            ]
+            deleted_count = len(records) - len(remaining_records)
+            records = remaining_records
+        else:
+            records.append({
+                "tenant_id": tenant_id,
+                "username": username,
+                "query": request.query,
+                "answer": request.answer,
+                "sql": request.sql,
+                "feedback_type": request.feedback_type,
+                "feedback_reason": request.feedback_reason,
+                "timestamp": time.time()
+            })
+            # 保留最近 500 条记录
+            if len(records) > 500:
+                records = records[-500:]
+
         save_feedback_records(records)
 
     update_qa_feedback_log(tenant_id, username, request.query, request.feedback_type)
+    if request.feedback_type == "cancel_dislike":
+        print(f"[反馈记录] 用户取消点踩，已从 answer_feedback.json 删除 {deleted_count} 条记录。")
+        return {"status": "success", "deleted_count": deleted_count}
     return {"status": "success"}

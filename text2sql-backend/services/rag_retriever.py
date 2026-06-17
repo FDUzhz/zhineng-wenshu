@@ -126,23 +126,28 @@ def filter_rule_docs_by_relevance(query: str, docs: list[str], max_items: int = 
     return [doc for score, doc in scored if score >= 3][:max_items]
 
 
-def _filter_rule_docs_by_scope(docs: list[str], username: str) -> list[str]:
-    """Filter docs by personal/global scope."""
+def _filter_rule_docs_by_scope(docs: list[str], username: str, tenant_id: str | None = None) -> list[str]:
+    """Filter docs by tenant/user/global scope."""
     valid_docs = []
+    username_upper = (username or "").upper()
+    tenant_upper = (tenant_id or "").upper()
     for d in docs or []:
         text = (d or "").strip()
+        text_upper = text.upper()
         if not text:
             continue
-        if text.startswith(f"[USER:{username}]"):
+        if tenant_upper and text_upper.startswith(f"[TENANT:{tenant_upper}]"):
             valid_docs.append(text)
-        elif text.startswith("[GLOBAL]"):
+        elif username_upper and text_upper.startswith(f"[USER:{username_upper}]"):
             valid_docs.append(text)
-        elif not text.startswith("[USER:"):
+        elif text_upper.startswith("[GLOBAL]"):
+            valid_docs.append(text)
+        elif not text_upper.startswith("[USER:") and not text_upper.startswith("[TENANT:"):
             valid_docs.append(text)
     return valid_docs
 
 
-def _load_keyword_docs_from_training_data(tenant_vn, username: str) -> list[str]:
+def _load_keyword_docs_from_training_data(tenant_vn, username: str, tenant_id: str | None = None) -> list[str]:
     """Load documentation entries from Vanna training data."""
     try:
         td = tenant_vn.get_training_data()
@@ -155,7 +160,7 @@ def _load_keyword_docs_from_training_data(tenant_vn, username: str) -> list[str]
             return []
 
         raw_docs = [str(x).strip() for x in td['content'].tolist() if str(x).strip()]
-        return _filter_rule_docs_by_scope(raw_docs, username)
+        return _filter_rule_docs_by_scope(raw_docs, username, tenant_id)
     except Exception:
         return []
 
@@ -268,7 +273,7 @@ def hybrid_retrieve_rule_docs(
             score += 8
         if doc in keyword_set:
             score += 4
-        if doc.startswith("[USER:"):
+        if doc.startswith("[USER:") or doc.startswith("[TENANT:"):
             score += 2
         if "全局架构" in doc:
             score -= 2

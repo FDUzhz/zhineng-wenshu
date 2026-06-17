@@ -135,12 +135,12 @@ export default function App() {
   const [searchDocResults, setSearchDocResults] = useState(null);
   const [knowledgeValidationResult, setKnowledgeValidationResult] = useState(null);
   const [ruleText, setRuleText] = useState('');
-  const [ruleScope, setRuleScope] = useState('personal');
+  const [ruleScope, setRuleScope] = useState('tenant');
   const [systemUsers, setSystemUsers] = useState([]);
 
   useEffect(() => {
     if (!canTrainPersonalKB && canTrainGlobalKB) setRuleScope('global');
-    if (canTrainPersonalKB) setRuleScope('personal');
+    if (canTrainPersonalKB) setRuleScope('tenant');
   }, [canTrainPersonalKB, canTrainGlobalKB]);
 
   const [userSearchText, setUserSearchText] = useState('');
@@ -917,12 +917,12 @@ export default function App() {
       await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
       if (editingItem.type === 'doc') {
         const isGlobal = (editingItem.content || '').startsWith('[GLOBAL]');
-        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+)\]\s*/i, '');
+        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+|TENANT:[^\]]+)\]\s*/i, '');
         
         await axios.post(`${API_BASE}/api/train_doc`, { 
           content: cleanContent,
           username: currentUser.username,
-          scope: isGlobal ? 'global' : 'personal',
+          scope: isGlobal ? 'global' : 'tenant',
           tenant_id: currentUser.tenant_id
         });
       } else {
@@ -1214,10 +1214,12 @@ export default function App() {
     const isDoc = item.training_data_type === 'documentation' || (!item.question && item.content);
     if (!isDoc) return false;
     
-    const currentUserName = currentUser?.username.toUpperCase();
+    const currentUserName = currentUser?.username?.toUpperCase();
+    const currentTenantId = currentUser?.tenant_id?.toUpperCase();
     if (contentStr.startsWith('[GLOBAL]')) return true;
+    if (currentTenantId && contentStr.startsWith(`[TENANT:${currentTenantId}]`)) return true;
     if (contentStr.startsWith(`[USER:${currentUserName}]`)) return true;
-    if (!contentStr.startsWith('[USER:')) return true; 
+    if (!contentStr.startsWith('[USER:') && !contentStr.startsWith('[TENANT:')) return true; 
     return false;
   });
 
@@ -1540,7 +1542,7 @@ export default function App() {
                   <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
                   <div style={{ marginBottom: 12 }}>
                      <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
-                       {canTrainPersonalKB && <Radio value="personal">个人专属 (仅对您自己生效)</Radio>}
+                       {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
                        {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
                      </Radio.Group>
                   </div>
@@ -1581,24 +1583,25 @@ export default function App() {
                     { title: '生效范围', 
                       width: '12%', 
                       filters: [
-                        { text: '个人专属', value: 'personal' },
+                        { text: '企业专属', value: 'tenant' },
                         { text: '全局共享', value: 'global' },
                         { text: '未标记 (旧数据)', value: 'unmarked' }
                       ],
                       onFilter: (value, record) => {
                         const content = record.content || '';
                         if (value === 'global') return content.startsWith('[GLOBAL]');
-                        if (value === 'personal') return content.startsWith('[USER:');
-                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:');
+                        if (value === 'tenant') return content.startsWith('[TENANT:') || content.startsWith('[USER:');
+                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:') && !content.startsWith('[TENANT:');
                         return false;
                       },
                       render: (_, r) => {
                         if ((r.content || '').startsWith('[GLOBAL]')) return <Tag color="blue">全局共享</Tag>;
-                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人专属</Tag>;
+                        if ((r.content || '').startsWith('[TENANT:')) return <Tag color="orange">企业专属</Tag>;
+                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人旧数据</Tag>;
                         return <Tag color="default">未标记</Tag>;
                     }},
                     { title: '规则内容', dataIndex: 'content', width: '70%', render: text => {
-                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '');
+                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '').replace(/^\[TENANT:[^\]]+\]\s*/, '');
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
@@ -2000,7 +2003,7 @@ export default function App() {
                   dataSource={[
                     { key: 'manage_db', action: '切换/挂载业务数据库' },
                     { key: 'manage_asset', action: '数据资产管家 (同步表结构)' },
-                    { key: 'train_kb_personal', action: '录入/修改个人专属业务规则' },
+                    { key: 'train_kb_personal', action: '录入/修改企业专属业务规则' },
                     { key: 'train_kb_global', action: '录入/修改全局共享业务规则' },
                     { key: 'train_kb_sql', action: '录入/修改标准 SQL 经验库' },
                     { key: 'config_llm', action: '修改底层大模型节点' },
