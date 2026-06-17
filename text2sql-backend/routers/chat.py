@@ -1781,7 +1781,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
               i. `YEAR(date_col)` 必须写成 `toYear(date_col)`；`MONTH(date_col)` 必须写成 `toMonth(date_col)`
             - 【多表 JOIN 强制规则】：如果查询涉及两张及以上表，必须在 SQL 末尾追加 `SETTINGS distributed_product_mode = 'allow'`，否则分布式 JOIN 会直接报错。
             - 【列别名不可用于 WHERE】：SELECT 中定义的别名不能在 WHERE 子句中引用，只能在 ORDER BY 和 HAVING 中使用。WHERE 中必须使用原始表达式或子查询。
-            - 【中文别名必须引用】：如果输出中文或包含特殊字符的列别名，必须使用反引号包裹，例如 AS `本月注册会员总数`；更推荐使用英文下划线别名，如 `AS registered_member_count`。
+            - 【中文别名必须引用】：如果最终输出中文或包含特殊字符的列别名，必须使用反引号包裹，例如 AS `本月注册会员总数`。内部子查询可使用英文别名辅助计算，但最外层 SELECT 必须转为中文展示别名。
             - 【GROUP BY 严格模式】：SELECT 中的所有非聚合字段必须出现在 GROUP BY 中。
             - 【大小写敏感】：ClickHouse 默认大小写敏感。表名、列名必须与数据库中的实际名称完全一致。如不确定，优先使用原始 DDL 中出现的拼写。
             - 【字符串比较】：ClickHouse 默认大小写敏感，`WHERE name = 'abc'` 不会匹配 'ABC'。如需忽略大小写，使用 `lower(name) = lower('abc')`。
@@ -1789,6 +1789,17 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             - 【窗口函数】：支持 `ROW_NUMBER()`、`RANK()` 等窗口函数，可自由使用。
             - 【子查询关联限制】：ClickHouse 对关联子查询支持有限，优先使用 JOIN 代替 WHERE 中的子查询关联。
                 """
+
+            # ---- 最终展示列别名规则（按数据库方言区分）----
+            output_alias_quote = '"' if active_db_type in {"postgresql", "sqlite"} else "`"
+            final_output_alias_rule = f"""
+            - 【最终展示列中文别名铁律】：最终返回给前端展示的最外层 SELECT 字段必须使用清晰的中文别名，禁止把 `Id`、`Name`、`CreatedAt`、`Mobile`、`CustomerId`、`registered_member_count` 等物理字段名或英文下划线别名直接暴露给用户。
+              · 明细/名单类查询示例：`m.Id AS {output_alias_quote}会员ID{output_alias_quote}, m.Name AS {output_alias_quote}会员姓名{output_alias_quote}, m.CreatedAt AS {output_alias_quote}注册时间{output_alias_quote}`
+              · 统计/指标类查询示例：`COUNT(*) AS {output_alias_quote}本年注册会员数{output_alias_quote}`
+              · 如果使用子查询或派生表，内层可使用稳定的英文别名方便计算，但最外层 SELECT 必须再次转成中文别名。
+              · 中文别名或包含特殊字符的别名必须使用当前数据库支持的引用符包裹，本数据库示例引用符为 {output_alias_quote}中文列名{output_alias_quote}。
+              · WHERE / JOIN / GROUP BY / HAVING 中不要引用中文展示别名，应使用原始字段、表达式或内层英文别名。
+            """
 
             # ---- 时间函数示例（按数据库方言区分）----
             if active_db_type == "clickhouse":
@@ -1898,6 +1909,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             【SQL 语法与图表渲染极度严格限制（防崩溃）】
             无论用户问什么，当你生成真实 SQL 时必须遵守：
             {dialect_rule}
+            {final_output_alias_rule}
             - 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
             - 【聚合嵌套红线】：当你需要统计"满足某类聚合特征的对象总数"时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
             - 【全局衍生指标换算铁律】：如果查询"占比"、"比例"、"某某率"，你【必须】自己在 SQL 中进行除法运算！
