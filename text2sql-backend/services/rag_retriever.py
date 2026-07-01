@@ -199,8 +199,20 @@ def extract_table_names_from_ddl(ddl_text: str) -> set[str]:
     return names
 
 
-def hybrid_retrieve_ddl(query: str, vector_ddl: str, ddl_corpus: list[str], max_items: int = 8) -> str:
-    """Merge Vanna vector DDL retrieval with keyword DDL fallback retrieval."""
+def hybrid_retrieve_ddl(
+    query: str,
+    vector_ddl: str,
+    ddl_corpus: list[str],
+    max_items: int = 8,
+    supplemental_table_names: set[str] | None = None,
+) -> str:
+    """Merge Vanna vector DDL retrieval with keyword DDL fallback retrieval.
+
+    supplemental_table_names: table names extracted from matched rule docs that
+    should be added even if vector similarity or keyword scoring missed them.
+    This closes the semantic gap where a table's DDL contains no business-domain
+    keywords (e.g. "活跃" never appears in afe_scanqrcode_record's DDL).
+    """
     merged = []
     seen_tables = set()
     vector_ddl = _coerce_text(vector_ddl)
@@ -216,9 +228,22 @@ def hybrid_retrieve_ddl(query: str, vector_ddl: str, ddl_corpus: list[str], max_
         seen_tables.add(dedupe_key)
         merged.append(raw)
 
+    # 1. Supplemental tables from matched rule docs (inserted first so they are
+    #    never crowded out by the max_items cap).  Vector retrieval may return
+    #    more than max_items candidates, so we reserve slots for these before
+    #    any other tables are added.
+    if supplemental_table_names:
+        normalized = {t.lower() for t in supplemental_table_names if t}
+        for ddl in ddl_corpus or []:
+            ddl_text = _coerce_text(ddl)
+            if extract_table_names_from_ddl(ddl_text) & normalized:
+                add_ddl(ddl_text)
+
+    # 2. Vector-retrieved DDL
     for chunk in re.split(r"\n(?=CREATE\s+TABLE\b)", vector_ddl or "", flags=re.IGNORECASE):
         add_ddl(chunk)
 
+    # 3. Keyword-scored DDL from full corpus
     terms = _build_query_match_terms(query)
     scored = []
     for ddl in ddl_corpus or []:
@@ -313,12 +338,33 @@ def _sql_looks_cross_dialect(sql: str, dialect: str) -> bool:
     return any(re.search(pattern, sql or "", flags=re.IGNORECASE | re.DOTALL) for pattern in MYSQL_ONLY_SQL_PATTERNS)
 
 
+def collect_tables_from_sql_examples(similar_items: list, dialect: str) -> set[str]:
+    """Extract table names referenced in retrieved SQL examples.
+
+    Called before DDL retrieval so that tables used in matched SQL examples
+    are included in the DDL prompt even when vector similarity on the DDL
+    collection misses them (semantic gap: business term not in DDL text).
+    This breaks the circular dependency where filter_similar_sql_items would
+    reject the very SQL examples that could bridge that gap.
+    """
+    tables: set[str] = set()
+    for item in similar_items or []:
+        sql = strip_sql_fence(item.get("sql") or "")
+        if not sql or _sql_looks_cross_dialect(sql, dialect):
+            continue
+        tables.update(extract_sql_table_names(sql))
+    return tables
+
+
 def filter_similar_sql_items(similar_items: list, current_ddl: str, dialect: str, max_items: int = 3) -> list:
     """Filter stale or cross-dialect SQL examples before few-shot prompting."""
     if not similar_items:
         return []
 
     available_tables = extract_table_names_from_ddl(current_ddl)
+    if not available_tables:
+        return []
+
     filtered = []
     for item in similar_items:
         sql = strip_sql_fence(item.get("sql") or "")

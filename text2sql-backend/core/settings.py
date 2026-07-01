@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     # ---- BGE 模型 ----
     # BAAI/bge-m3 向量模型的 HuggingFace 镜像端点，国内部署时使用镜像加速下载
     bge_m3_mirror_endpoint: str = "https://hf-mirror.com"
+    # 启动时是否允许联网下载 BGE 模型。默认只使用本地缓存，避免离线环境启动失败。
+    bge_m3_allow_network_on_startup: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -208,7 +208,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Extract TEXT2SQL evaluation cases from markdown.")
     parser.add_argument("--md", type=Path, default=DEFAULT_MD, help="Source markdown path")
     parser.add_argument("--out", type=Path, default=ROOT, help="Output directory")
-    parser.add_argument("--train-ratio", type=float, default=0.6, help="Train split ratio for ready cases")
+    parser.add_argument("--train-ratio", type=float, default=0, help="Train split ratio for ready cases")
     args = parser.parse_args()
 
     if not args.md.exists():

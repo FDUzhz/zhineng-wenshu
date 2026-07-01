@@ -69,6 +69,71 @@ def _sql_literal(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _normalize_db_comment(value) -> str:
+    if value is None or not pd.notna(value):
+        return ""
+    comment = str(value).strip()
+    if comment.lower() in ["nan", "none", "null"]:
+        return ""
+    return " ".join(comment.split())
+
+
+def _fetch_table_comment_map(tenant_vn, table_names: list[str], tenant_id: str) -> dict[str, str]:
+    dialect = tenant_vn.config.get('dialect', 'sqlite')
+    if dialect == 'sqlite' or not table_names:
+        return {}
+
+    active_db_name = app_state.active_db_names.get(tenant_id, "")
+    db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
+    table_list_str = ",".join(_sql_literal(t) for t in table_names)
+    actual_tables_map = {t.lower(): t for t in table_names}
+
+    if dialect == 'mysql':
+        sql = (
+            "SELECT TABLE_NAME, TABLE_COMMENT "
+            "FROM information_schema.tables "
+            f"WHERE table_schema = {_sql_literal(db_name)} AND TABLE_NAME IN ({table_list_str})"
+        )
+    elif dialect == 'postgresql':
+        sql = (
+            "SELECT c.relname, obj_description(c.oid) "
+            "FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = 'public' AND c.relname IN ({table_list_str})"
+        )
+    elif dialect == 'sqlserver':
+        sql = (
+            "SELECT o.name, CAST(ep.value AS NVARCHAR(MAX)) "
+            "FROM sys.objects o "
+            "LEFT JOIN sys.extended_properties ep "
+            "ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' "
+            f"WHERE o.type IN ('U', 'V') AND o.name IN ({table_list_str})"
+        )
+    elif dialect == 'clickhouse':
+        sql = (
+            "SELECT name, comment "
+            "FROM system.tables "
+            f"WHERE database = currentDatabase() AND name IN ({table_list_str})"
+        )
+    else:
+        return {}
+
+    try:
+        df = tenant_vn.run_sql(sql)
+    except Exception:
+        return {}
+
+    comment_map = {}
+    for _, row in df.iterrows():
+        t_name = str(row.iloc[0])
+        comment = _normalize_db_comment(row.iloc[1])
+        if not comment:
+            continue
+        target_t = actual_tables_map.get(t_name.lower(), t_name)
+        comment_map[target_t] = comment
+    return comment_map
+
+
 def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> dict[str, str]:
     """
     Read column metadata from the active datasource and build simple DDL text.
@@ -85,6 +150,7 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
 
     actual_tables_map = {t.lower(): t for t in table_names}
     table_dict = {t: [] for t in table_names}
+    table_comment_map = _fetch_table_comment_map(tenant_vn, table_names, tenant_id)
 
     if dialect == 'sqlite':
         for table_name in table_names:
@@ -129,9 +195,7 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
             t = str(row.iloc[0])
             c_name = str(row.iloc[1])
             c_type = str(row.iloc[2])
-            c_comment = str(row.iloc[3]) if pd.notna(row.iloc[3]) else ""
-            if c_comment.lower() in ["nan", "none", "null"]:
-                c_comment = ""
+            c_comment = _normalize_db_comment(row.iloc[3])
             comment_str = f" -- {c_comment}" if c_comment else ""
 
             target_t = t
@@ -147,7 +211,9 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
     for t_name, cols in table_dict.items():
         if not cols:
             cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
-        ddl_map[t_name] = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + "\n);"
+        table_comment = table_comment_map.get(t_name, "")
+        ddl_suffix = f"\nCOMMENT {_sql_literal(table_comment)}" if table_comment else ""
+        ddl_map[t_name] = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + f"\n){ddl_suffix};"
     return ddl_map
 
 
@@ -558,13 +624,28 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
         tables = []
         # 根据方言构建对应的查询 SQL
         if dialect == 'mysql':
-            sql = f"SELECT TABLE_NAME, TABLE_COMMENT, TABLE_TYPE FROM information_schema.tables WHERE table_schema = '{db_name}' AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND TABLE_NAME NOT LIKE '%_bak%' AND TABLE_NAME NOT LIKE '%_temp%'"
+            sql = f"SELECT TABLE_NAME, TABLE_COMMENT, TABLE_TYPE FROM information_schema.tables WHERE table_schema = {_sql_literal(db_name)} AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND TABLE_NAME NOT LIKE '%_bak%' AND TABLE_NAME NOT LIKE '%_temp%'"
         elif dialect == 'postgresql':
-            sql = f"SELECT table_name, '', table_type FROM information_schema.tables WHERE table_schema = 'public' AND table_type IN ('BASE TABLE', 'VIEW') AND table_name NOT ILIKE '%_bak%' AND table_name NOT ILIKE '%_temp%'"
+            sql = (
+                "SELECT t.table_name, obj_description(c.oid), t.table_type "
+                "FROM information_schema.tables t "
+                "LEFT JOIN pg_class c ON c.relname = t.table_name "
+                "LEFT JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.table_schema "
+                "WHERE t.table_schema = 'public' AND t.table_type IN ('BASE TABLE', 'VIEW') "
+                "AND t.table_name NOT ILIKE '%_bak%' AND t.table_name NOT ILIKE '%_temp%'"
+            )
         elif dialect == 'sqlserver':
-            sql = "SELECT TABLE_NAME, '', TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW')"
+            sql = (
+                "SELECT t.TABLE_NAME, CAST(ep.value AS NVARCHAR(MAX)), t.TABLE_TYPE "
+                "FROM INFORMATION_SCHEMA.TABLES t "
+                "LEFT JOIN sys.objects o ON o.name = t.TABLE_NAME "
+                "LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id AND s.name = t.TABLE_SCHEMA "
+                "LEFT JOIN sys.extended_properties ep "
+                "ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' "
+                "WHERE t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')"
+            )
         elif dialect == 'clickhouse':
-            sql = "SELECT name, '', engine FROM system.tables WHERE database = currentDatabase()"
+            sql = "SELECT name, comment, engine FROM system.tables WHERE database = currentDatabase()"
         elif dialect == 'sqlite':
             sql = "SELECT name, '', type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
         else:
@@ -572,9 +653,7 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
 
         df = await asyncio.to_thread(tenant_vn.run_sql, sql)
         for _, row in df.iterrows():
-            t_name, t_comment, t_type = str(row.iloc[0]), str(row.iloc[1]) if row.iloc[1] else "", str(row.iloc[2])
-            if t_comment.lower() in ["nan", "none", "null"]:
-                t_comment = ""
+            t_name, t_comment, t_type = str(row.iloc[0]), _normalize_db_comment(row.iloc[1]), str(row.iloc[2])
             tables.append({"name": t_name, "comment": t_comment, "type": "view" if "VIEW" in t_type.upper() else "table"})
 
         # 从向量库训练数据中提取已训练的表名

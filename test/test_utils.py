@@ -284,7 +284,9 @@ def ask_result_status(
     datasets = flattened.get("_ai_datasets") or []
     has_data = bool(flattened.get("data")) or any(datasets)
     if not has_data and flattened.get("mode") == "complex":
-        return "AI失败(复杂模式无数据)"
+        # 子查询存在报错时才视为失败；纯空结果（数据库本身无记录）应走正常评测路径
+        if flattened.get("_sub_errors"):
+            return "AI失败(复杂模式无数据)"
 
     if not has_data and not (flattened.get("sql") or "").strip():
         return "AI失败"

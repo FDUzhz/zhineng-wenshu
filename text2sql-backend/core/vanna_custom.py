@@ -14,7 +14,6 @@ os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 import json
 import re
 import sqlite3
-import os
 from vanna.openai import OpenAI_Chat
 from vanna.chromadb import ChromaDB_VectorStore
 from chromadb.utils import embedding_functions
@@ -23,6 +22,46 @@ from core.settings import get_settings
 from core.logging import get_logger
 
 logger = get_logger()
+
+
+class DisabledBgeEmbeddingFunction:
+    """
+    Placeholder embedding function used when BGE-M3 is unavailable at startup.
+
+    It lets FastAPI boot in offline environments while failing clearly if a
+    vector-store operation is attempted before the model cache is prepared.
+    """
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+    @staticmethod
+    def name():
+        return "sentence_transformer"
+
+    def __call__(self, input):
+        raise RuntimeError(
+            "BAAI/bge-m3 向量模型未加载，当前无法执行知识库向量检索或训练。"
+            "请联网预下载模型，或设置 BGE_M3_ALLOW_NETWORK_ON_STARTUP=true 后重启。"
+            f" 原始错误: {self.reason}"
+        )
+
+
+def _with_temp_env(overrides: dict[str, str | None], func):
+    original = {key: os.environ.get(key) for key in overrides}
+    try:
+        for key, value in overrides.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return func()
+    finally:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def normalize_customer_id(customer_id):
@@ -53,9 +92,9 @@ def _preload_global_bge_embedding():
     全局预加载 BAAI/bge-m3 向量模型。
 
     加载策略：
-    1. 优先使用国内 HuggingFace 镜像（通过 HF_ENDPOINT 环境变量配置）
-    2. 镜像失败后回退官方 huggingface.co
-    3. 两种源均失败则抛出 RuntimeError
+    1. 优先只从本地缓存加载，避免离线环境启动失败
+    2. 设置 BGE_M3_ALLOW_NETWORK_ON_STARTUP=true 时，再尝试镜像/官方源
+    3. 所有方式失败时返回禁用占位函数，后台仍可启动
 
     BGE-M3 是 BAAI 的多语言 embedding 模型，支持中英文混合检索，
     生成 1024 维向量，用于 RAG 阶段的语义相似度匹配。
@@ -66,6 +105,32 @@ def _preload_global_bge_embedding():
     logger.info("正在全局预加载 BAAI/bge-m3 向量模型到内存...")
 
     settings = get_settings()
+    last_error = None
+
+    try:
+        global_ef = _with_temp_env(
+            {
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+            },
+            lambda: embedding_functions.SentenceTransformerEmbeddingFunction(
+                model_name="BAAI/bge-m3",
+                local_files_only=True,
+            ),
+        )
+        logger.info("全局向量模型已从本地缓存加载")
+        return global_ef
+    except Exception as e:
+        last_error = e
+        logger.warning("本地缓存中未能加载 BGE 模型", error=str(e))
+
+    if not settings.bge_m3_allow_network_on_startup:
+        logger.warning(
+            "BGE 模型未加载，后台将继续启动；知识库向量检索/训练会暂不可用",
+            error=str(last_error),
+        )
+        return DisabledBgeEmbeddingFunction(str(last_error))
+
     mirror_endpoint = settings.bge_m3_mirror_endpoint.strip()
     official_endpoint = os.getenv("BGE_M3_OFFICIAL_ENDPOINT", "https://huggingface.co").strip()
     endpoint_candidates = []
@@ -79,8 +144,6 @@ def _preload_global_bge_embedding():
 
     # 保存原始 HF_ENDPOINT 以便失败后恢复
     original_hf_endpoint = os.environ.get("HF_ENDPOINT")
-    last_error = None
-
     for source_name, endpoint in endpoint_candidates:
         try:
             if endpoint:
@@ -105,7 +168,11 @@ def _preload_global_bge_embedding():
     else:
         os.environ.pop("HF_ENDPOINT", None)
 
-    raise RuntimeError(f"BAAI/bge-m3 预加载失败: {last_error}")
+    logger.warning(
+        "BGE 模型联网加载失败，后台将继续启动；知识库向量检索/训练会暂不可用",
+        error=str(last_error),
+    )
+    return DisabledBgeEmbeddingFunction(str(last_error))
 
 
 # 模块加载时立即预加载 BGE 模型，确保后续所有 ChromaDB 操作使用一致的 embedding
@@ -258,6 +325,30 @@ class CustomizedVanna(ChromaDB_VectorStore, OpenAI_Chat):
         prompt += "- AMBIGUITY CHECK: If a search term could refer to multiple different tables or columns, output EXACTLY: `CLARIFY: 您是指名为...的艺人，还是专辑/曲目？`\n"
         prompt += "- DO NOT ask for definitions of UI terms like '图表' (chart), '柱状图' (bar chart), '折线图' (line chart).\n"
         prompt += "- ONLY generate a valid SELECT statement or a CLARIFY statement.\n"
+
+        if self.dialect and "clickhouse" in self.dialect.lower():
+            prompt += (
+                "\n=== 【ClickHouse 时间范围规范 - 强制执行】===\n"
+                "禁止硬编码任何年份或月份字符串，必须用函数动态计算。\n"
+                "禁止用 subtractYears 做月份级范围，统一转换为 subtractMonths。\n"
+                "\n"
+                "  本月（查单个完整月时，需同时写上下界）:\n"
+                "    field >= toStartOfMonth(now()) AND field < toStartOfMonth(addMonths(now(), 1))\n"
+                "\n"
+                "  近 N 个月趋势/历史（只需下界，上界留给 ClickHouse 自然截止到当前）:\n"
+                "    field >= toStartOfMonth(subtractMonths(now(), N))\n"
+                "\n"
+                "  近 N 年（等价转换为月数）:\n"
+                "    field >= toStartOfMonth(subtractMonths(now(), N*12))\n"
+                "\n"
+                "  近 N 天（日级精度）:\n"
+                "    field >= subtractDays(today(), N)\n"
+                "\n"
+                "  要结合表的 日期 字段格式进行处理：对于字符串 'YYYYMM' 格式（形如 '202506'）:\n"
+                "    当前月: YeahMonth = formatDateTime(now(), '%Y%m')\n"
+                "    近 N 个月: YeahMonth >= formatDateTime(subtractMonths(now(), N), '%Y%m')\n"
+                "    严禁写成字面量如 '2026-06' 或 '202606'，必须用函数动态计算。\n"
+            )
 
         # 多租户数据隔离强制声明：要求 LLM 在生成的 SQL 中必须包含 CustomerId 过滤条件
         if self.isolation_customer_id:

@@ -35,6 +35,7 @@ from services.rag_retriever import (
     _load_keyword_docs_from_training_data,
     build_matched_rules_prompt,
     build_similar_sql_hint,
+    collect_tables_from_sql_examples,
     estimate_retrieval_confidence,
     extract_table_names_from_ddl,
     filter_similar_sql_items,
@@ -1835,7 +1836,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             # ---- 系统级 Prompt 组件 ----
             # 业务逻辑防坑指南
             domain_prompt = """
-            【蜂铃系统专属业务逻辑防坑指南（极其重要）】
+            【专属业务逻辑防坑指南（极其重要）】
             1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件：`(IsRebate = 0 OR IsRebate IS NULL)` 过滤返利。
             2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
             3. 首购判定红线：判断首购【绝对禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
@@ -1918,6 +1919,35 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             """
 
             # 获取相关表 DDL
+            # 语义鸿沟问题：业务词（如"活跃会员"）不出现在 DDL 文本里，向量检索无法
+            # 直接命中正确的表。解决方案：先从知识库里找最相似的 SQL 示例，这些示例
+            # 已经编码了"业务问题 → 正确表"的映射。用示例里的表名作为 DDL 检索的补充
+            # 线索，打破 filter_similar_sql_items 的循环依赖。
+            _early_sql_items: list = []
+            if not getattr(request, 'force_refresh', False):
+                _early_sql_items = get_cached_rag_similar(question_cache_key) or []
+                if not _early_sql_items:
+                    try:
+                        _early_sql_items = tenant_vn.get_similar_question_sql(actual_search_query) or []
+                        set_cached_rag_similar(question_cache_key, _early_sql_items)
+                    except Exception:
+                        _early_sql_items = []
+
+            # 两个独立来源并行补充，互为保障：
+            # 来源A：命中的业务规则文档里反引号标注的表名（人工编写、语义明确，
+            #        此时 matched_rule_docs 已检索完毕，直接可用）
+            _rule_table_re = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+            _supplemental_tables: set[str] = set()
+            for _doc in (matched_rule_docs or [])[:3]:
+                for _t in _rule_table_re.findall(_doc):
+                    if len(_t) > 4 and "_" in _t:
+                        _supplemental_tables.add(_t.lower())
+            # 来源B：已匹配的 SQL 示例里引用的表名（直接编码"问题→表"映射，
+            #        弥补规则文档未明确提及、但历史 SQL 用过的表）
+            _supplemental_tables.update(
+                collect_tables_from_sql_examples(_early_sql_items, active_db_type)
+            )
+
             vector_related_ddl = tenant_vn.get_related_ddl(actual_search_query)
             ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
             related_ddl = hybrid_retrieve_ddl(
@@ -1925,6 +1955,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 vector_ddl=vector_related_ddl or "",
                 ddl_corpus=ddl_corpus,
                 max_items=8,
+                supplemental_table_names=_supplemental_tables or None,
             )
             retrieved_context.ddl = related_ddl or ""
             if not related_ddl:

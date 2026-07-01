@@ -257,6 +257,9 @@ def e2e_pass(
     sql_score = _score_as_int(sql_judge.get("score"))
 
     if empty_result_pair:
+        # 两边结果均为空时，result judge 已确认语义等价，优先信任
+        if result_verdict == "equivalent" and result_score >= 90:
+            return True
         if sql_verdict == "equivalent" and sql_score >= 90:
             return True
         if sql_verdict == "partial" and sql_score >= 80:

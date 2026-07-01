@@ -71,6 +71,14 @@ def test_filter_similar_sql_items_removes_missing_tables():
     assert [item["question"] for item in filtered] == ["订单数"]
 
 
+def test_filter_similar_sql_items_returns_empty_without_ddl_tables():
+    similar_items = [
+        {"question": "订单数", "sql": "SELECT count(*) FROM orders"},
+    ]
+
+    assert filter_similar_sql_items(similar_items, "", "mysql") == []
+
+
 def test_hybrid_retrieve_rule_docs_reranks_keyword_candidates():
     vector_docs = ["[GLOBAL] 全局架构说明"]
     keyword_docs = [

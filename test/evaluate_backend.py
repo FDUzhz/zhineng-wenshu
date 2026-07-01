@@ -46,7 +46,7 @@ PARAMETRIC_CASES_PATH = ROOT / "evaluation_parametric_cases.json"
 TEST_PARAMS_PATH = ROOT / "test_params.json"
 OUTPUT_EXCEL = ROOT / "evaluation_report.xlsx"
 
-DB_ID = os.getenv("EVAL_DB_ID", "mysql: fengling20191112")
+DB_ID = os.getenv("EVAL_DB_ID", "clickhouse: fengling20191112")
 LLM_ID = os.getenv("EVAL_LLM_ID", "")
 TENANT_ID = os.getenv("EVAL_TENANT_ID", "42")
 CUSTOMER_ID = normalize_customer_id(os.getenv("EVAL_CUSTOMER_ID", TENANT_ID))
@@ -56,7 +56,7 @@ EVAL_PASSWORD = os.getenv("EVAL_PASSWORD", "admin42")
 
 
 def build_auth_headers(session: requests.Session) -> dict[str, str]:
-    token = os.getenv("EVAL_AUTH_TOKEN", "REDACTED_CREDENTIAL").strip()
+    token = os.getenv("EVAL_AUTH_TOKEN", "Bearer REDACTED_CREDENTIAL").strip()
     if token and not token.lower().startswith("bearer "):
         token = f"Bearer {token}"
 
@@ -366,7 +366,7 @@ def _cluster_reasons_for_result(item: dict) -> list[str]:
 
     if status in {"基准SQL缺表", "基准SQL失败", "基准SQL部分失败"}:
         reasons.append(status)
-    if status in {"AI失败", "AI反问", "AI无SQL输出"}:
+    if status in {"AI失败", "AI失败(复杂模式无数据)", "AI反问", "AI无SQL输出"}:
         reasons.append(status)
     if diagnostics.get("missing_standard_tables_in_prompt"):
         reasons.append("RAG召回缺表")
@@ -380,7 +380,11 @@ def _cluster_reasons_for_result(item: dict) -> list[str]:
         reasons.append("时间硬编码")
     if re.search(r"缺少|缺失|漏掉|未包含|信息不完整", sql_eval + result_eval):
         reasons.append("输出字段/指标缺失")
-    if re.search(r"门店数|门店", str(item.get("提问") or "")) and re.search(r"会员数|会员明细|UserId", sql_eval + result_eval):
+    # 仅当评估文本明确说明把门店指标统计成了会员指标时才标记，避免"查各门店会员数"被误判
+    if re.search(r"门店数|门店", str(item.get("提问") or "")) and re.search(
+        r"把.*?会员|应统计门店.*?统计成会员|统计对象.*?混淆|门店数.*?变成.*?会员|与门店无关.*?会员",
+        sql_eval + result_eval,
+    ):
         reasons.append("统计对象混淆")
     if "CLARIFY:" in ai_result or "触发 AI 拦截与反问" in ai_result:
         reasons.append("AI反问")
@@ -773,7 +777,7 @@ def main() -> None:
     parser.add_argument(
         "--limit",
         type=int,
-        default=0,
+        default=90,
         help="仅评测前 N 条（0 表示全部）",
     )
     parser.add_argument(
