@@ -982,6 +982,117 @@ def validate_final_sql_before_execution(tenant_vn, sql: str, dialect: str, timeo
         return False, f"ClickHouse EXPLAIN SYNTAX 校验失败: {str(e)}"
 
 
+MISSING_SCHEMA_ERROR_PATTERNS = [
+    r"unknown\s+table",
+    r"table\s+.*(?:doesn'?t|does\s+not)\s+exist",
+    r"unknown\s+column",
+    r"missing\s+columns?",
+    r"identifier\s+.*(?:not\s+found|cannot\s+be\s+resolved)",
+    r"cannot\s+resolve",
+]
+
+
+def _looks_like_missing_schema_error(error_text: str) -> bool:
+    """Return True when a DB error is likely caused by missing table/column context."""
+    normalized = error_text or ""
+    return any(re.search(pattern, normalized, flags=re.IGNORECASE | re.DOTALL) for pattern in MISSING_SCHEMA_ERROR_PATTERNS)
+
+
+def _extract_missing_schema_identifiers(error_text: str) -> set[str]:
+    """Best-effort extraction of table/column identifiers from DB error messages."""
+    if not error_text:
+        return set()
+
+    identifiers = set()
+    patterns = [
+        r"Unknown table(?: expression identifier)?\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)[`'\"]?",
+        r"Table\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)[`'\"]?\s+(?:doesn'?t|does not)\s+exist",
+        r"Unknown column\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)[`'\"]?",
+        r"Missing columns?:\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?",
+        r"Identifier\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)[`'\"]?",
+        r"Cannot resolve\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)[`'\"]?",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, error_text, flags=re.IGNORECASE):
+            value = (match.group(1) or "").strip()
+            if value:
+                identifiers.add(value.lower())
+    return identifiers
+
+
+def _ddl_contains_identifier(ddl_text: str, identifier: str) -> bool:
+    if not ddl_text or not identifier:
+        return False
+    return bool(re.search(rf"\b{re.escape(identifier)}\b", ddl_text, flags=re.IGNORECASE))
+
+
+def _build_precise_ddl_supplement(
+    tenant_vn,
+    sql: str,
+    error_text: str,
+    current_ddl: str | None = None,
+    max_items: int = 5,
+) -> str:
+    """
+    Build a small DDL supplement for missing table/column errors.
+
+    This intentionally avoids injecting the full schema. It first includes DDL
+    for tables already referenced by the failed SQL, then DDLs matching
+    identifiers from the DB error, capped to a small number of tables.
+    """
+    if not _looks_like_missing_schema_error(error_text):
+        return ""
+
+    ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
+    if not ddl_corpus:
+        return ""
+
+    current_tables = extract_table_names_from_ddl(current_ddl or "")
+    sql_tables = extract_sql_table_names(sql or "")
+    identifiers = _extract_missing_schema_identifiers(error_text)
+    wanted = {x.lower() for x in (sql_tables | identifiers) if x}
+
+    selected = []
+    selected_tables = set()
+
+    def add_ddl(ddl_text: str):
+        raw = (ddl_text or "").strip()
+        if not raw or len(selected) >= max_items:
+            return
+        table_names = extract_table_names_from_ddl(raw)
+        dedupe_key = tuple(sorted(table_names)) or (raw[:120],)
+        if dedupe_key in selected_tables:
+            return
+        if table_names and table_names.issubset(current_tables):
+            return
+        selected_tables.add(dedupe_key)
+        selected.append(raw)
+
+    # 1. Exact table-name matches from the failed SQL or the DB error.
+    for ddl_text in ddl_corpus:
+        table_names = extract_table_names_from_ddl(ddl_text)
+        if table_names & wanted:
+            add_ddl(ddl_text)
+
+    # 2. Column/identifier matches, useful for Unknown column/Missing columns.
+    if len(selected) < max_items and identifiers:
+        for ddl_text in ddl_corpus:
+            if any(_ddl_contains_identifier(ddl_text, ident) for ident in identifiers):
+                add_ddl(ddl_text)
+                if len(selected) >= max_items:
+                    break
+
+    if not selected:
+        return ""
+
+    return (
+        "\n\n【执行错误后的精准补充表结构】\n"
+        "以下 DDL 是根据上一轮数据库报错中的缺表/缺字段信息从知识库精确补充的，"
+        "只可使用这些 DDL 中真实存在的表名和字段名修复 SQL，禁止猜表或猜字段。\n"
+        + "\n\n".join(selected)
+    )
+
+
 def extract_forced_table_candidates(docs: list[str]) -> set[str]:
     """
     从命中的业务规则文档中提取强约束的表名候选。
@@ -1023,6 +1134,30 @@ def extract_forced_table_candidates(docs: list[str]) -> set[str]:
             forced_tables.add(table_name.lower())
 
     return forced_tables
+
+
+def extract_rule_referenced_tables(docs: list[str], max_docs: int = 8) -> set[str]:
+    """
+    Extract physical table names mentioned by matched business rules.
+
+    Business rules often encode the missing semantic bridge ("this metric must
+    use table X").  These table names should be used to supplement DDL retrieval
+    even when vector similarity misses the table because comments are sparse.
+    """
+    if not docs:
+        return set()
+
+    tables = set()
+    table_token_pattern = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*)\s*表")
+    for raw_doc in (docs or [])[:max_docs]:
+        doc = (raw_doc or "").strip()
+        if not doc:
+            continue
+        for match in table_token_pattern.finditer(doc):
+            table_name = (match.group(1) or match.group(2) or "").strip()
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name):
+                tables.add(table_name.lower())
+    return tables
 
 
 def extract_sql_table_names(sql: str) -> set[str]:
@@ -1139,6 +1274,7 @@ def run_sql_generation_pipeline(
     _ddl_source = ddl or full_prompt or ""
     if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in _ddl_source.upper():
         isolation_eligible_tables = extract_tables_with_column_from_ddl(_ddl_source)
+    precise_ddl_supplement = ""
 
     for round_no in range(1, max_rounds + 1):
         _p("generating_sql", f"正在进行第 {round_no}/{max_rounds} 轮 SQL 生成与校验…")
@@ -1158,7 +1294,7 @@ def run_sql_generation_pipeline(
             clean_sql = None
             pre_generated_sql = None
         else:
-            task_query = full_prompt + round_hint
+            task_query = full_prompt + precise_ddl_supplement + round_hint
             try:
                 resp = llm_client.chat.completions.create(
                     model=llm_model,
@@ -1341,6 +1477,16 @@ def run_sql_generation_pipeline(
                         f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
                         f"LLM 修复后仍失败: {repaired_reason}"
                     )
+                    _p("generating_sql", last_failure_reason)
+                    supplement = _build_precise_ddl_supplement(
+                        tenant_vn=tenant_vn,
+                        sql=repaired_sql,
+                        error_text=f"{validation_reason}\n{repaired_reason}",
+                        current_ddl=(ddl or "") + precise_ddl_supplement,
+                    )
+                    if supplement and supplement not in precise_ddl_supplement:
+                        precise_ddl_supplement += supplement
+                        _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
                     clean_sql = repaired_sql
                     continue
 
@@ -1349,6 +1495,15 @@ def run_sql_generation_pipeline(
                     f"LLM 修复未产生有效 SQL: {repair_result.get('reason', '')}"
                 )
                 _p("generating_sql", last_failure_reason)
+                supplement = _build_precise_ddl_supplement(
+                    tenant_vn=tenant_vn,
+                    sql=safe_sql,
+                    error_text=validation_reason,
+                    current_ddl=(ddl or "") + precise_ddl_supplement,
+                )
+                if supplement and supplement not in precise_ddl_supplement:
+                    precise_ddl_supplement += supplement
+                    _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
                 continue
 
             _p("generating_sql", "最终校验通过，正在执行 SQL 查询…")
@@ -1380,6 +1535,15 @@ def run_sql_generation_pipeline(
                 err_msg = f"{err_msg} [ClickHouse诊断: {hint_text}]"
             last_failure_reason = f"第 {round_no} 轮执行失败: {err_msg}"
             _p("generating_sql", last_failure_reason)
+            supplement = _build_precise_ddl_supplement(
+                tenant_vn=tenant_vn,
+                sql=safe_sql or clean_sql,
+                error_text=err_msg,
+                current_ddl=(ddl or "") + precise_ddl_supplement,
+            )
+            if supplement and supplement not in precise_ddl_supplement:
+                precise_ddl_supplement += supplement
+                _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
             continue
 
     # ---- 结果处理 ----
@@ -1934,14 +2098,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         _early_sql_items = []
 
             # 两个独立来源并行补充，互为保障：
-            # 来源A：命中的业务规则文档里反引号标注的表名（人工编写、语义明确，
-            #        此时 matched_rule_docs 已检索完毕，直接可用）
-            _rule_table_re = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+            # 来源A：命中的业务规则文档里显式标注的表名（人工编写、语义明确，
+            #        此时 matched_rule_docs 已检索完毕，直接可用）。包含强规则候选表，
+            #        避免规则要求使用某表但 DDL 向量召回因注释稀疏漏掉该表。
             _supplemental_tables: set[str] = set()
-            for _doc in (matched_rule_docs or [])[:3]:
-                for _t in _rule_table_re.findall(_doc):
-                    if len(_t) > 4 and "_" in _t:
-                        _supplemental_tables.add(_t.lower())
+            _supplemental_tables.update(extract_rule_referenced_tables(matched_rule_docs, max_docs=8))
+            _supplemental_tables.update(forced_table_candidates or set())
             # 来源B：已匹配的 SQL 示例里引用的表名（直接编码"问题→表"映射，
             #        弥补规则文档未明确提及、但历史 SQL 用过的表）
             _supplemental_tables.update(

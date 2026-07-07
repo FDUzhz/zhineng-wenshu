@@ -163,6 +163,57 @@ def test_pipeline_repairs_sql_after_final_validation_error(mock_llm_client, mock
     assert explain_calls["count"] == 2
 
 
+def test_pipeline_adds_precise_ddl_after_missing_column_error(mock_llm_client, mock_vanna):
+    """缺字段校验失败后，下一轮 prompt 应追加精准 DDL 补充。"""
+    mock_llm_client.chat.completions.create.side_effect = [
+        _make_generation_response("```sql\nSELECT count(UserId) AS cnt FROM mka_memberses\n```"),
+        _make_syntax_review_response(passed=True, sql="SELECT count(UserId) AS cnt FROM mka_memberses"),
+        _make_repair_response("SELECT count(UserId) AS cnt FROM mka_memberses", repaired=False, reason="缺少字段信息"),
+        _make_generation_response("```sql\nSELECT count(UserId) AS cnt FROM afe_scanqrcode_record\n```"),
+        _make_syntax_review_response(passed=True, sql="SELECT count(UserId) AS cnt FROM afe_scanqrcode_record"),
+    ]
+    mock_vanna.get_training_data.return_value = pd.DataFrame([
+        {
+            "training_data_type": "ddl",
+            "content": "CREATE TABLE `afe_scanqrcode_record` (\n  UserId Int32,\n  CreatedAt DateTime\n);",
+        },
+        {
+            "training_data_type": "ddl",
+            "content": "CREATE TABLE `unrelated_orders` (\n  OrderId Int32\n);",
+        },
+    ])
+
+    explain_calls = {"count": 0}
+
+    def run_sql(sql):
+        if sql.startswith("EXPLAIN SYNTAX"):
+            explain_calls["count"] += 1
+            if explain_calls["count"] == 1:
+                raise Exception("Missing columns: 'UserId'")
+            return pd.DataFrame()
+        return pd.DataFrame([{"cnt": 7}])
+
+    mock_vanna.run_sql.side_effect = run_sql
+
+    from routers.chat import run_sql_generation_pipeline
+    result = run_sql_generation_pipeline(
+        question="活跃会员数",
+        full_prompt="测试 prompt\nCREATE TABLE `mka_memberses` (Id Int32);",
+        tenant_vn=mock_vanna,
+        llm_client=mock_llm_client,
+        llm_model="gpt-4o-mini",
+        dialect="clickhouse",
+        max_rounds=2,
+    )
+
+    second_generation_prompt = mock_llm_client.chat.completions.create.call_args_list[3].kwargs["messages"][0]["content"]
+    assert "执行错误后的精准补充表结构" in second_generation_prompt
+    assert "afe_scanqrcode_record" in second_generation_prompt
+    assert "unrelated_orders" not in second_generation_prompt
+    assert result["error"] is None
+    assert result["data"] == [{"cnt": 7}]
+
+
 def test_fix_clickhouse_sql_quotes_chinese_alias():
     from routers.chat import fix_clickhouse_sql
 
@@ -279,6 +330,17 @@ def test_resolve_saved_data_source_reports_stale_default():
 
     assert source is None
     assert reason == "default_data_source_not_found"
+
+
+def test_extract_rule_referenced_tables_handles_backticks_and_plain_table_suffix():
+    from routers.chat import extract_rule_referenced_tables
+
+    docs = [
+        "[GLOBAL] 活跃会员必须使用 `afe_scanqrcode_record` 的 UserId 字段",
+        "[GLOBAL] 订单统计优先使用 orders 表",
+    ]
+
+    assert extract_rule_referenced_tables(docs) == {"afe_scanqrcode_record", "orders"}
 
 
 def _call_pipeline(mock_llm_client, mock_vanna, question, max_rounds=1):

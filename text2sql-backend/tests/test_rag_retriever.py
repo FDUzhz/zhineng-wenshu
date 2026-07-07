@@ -37,6 +37,25 @@ def test_hybrid_retrieve_ddl_accepts_vanna_list_output():
     assert "member_login" in ddl
 
 
+def test_hybrid_retrieve_ddl_includes_rule_supplemental_tables():
+    vector_ddl = "CREATE TABLE `mka_memberses` (\n  Id String\n);"
+    ddl_corpus = [
+        "CREATE TABLE `afe_scanqrcode_record` (\n  UserId String,\n  CreatedAt DateTime\n);",
+        "CREATE TABLE `unrelated_orders` (\n  Id String\n);",
+    ]
+
+    ddl = hybrid_retrieve_ddl(
+        "本月活跃会员数是多少",
+        vector_ddl,
+        ddl_corpus,
+        supplemental_table_names={"afe_scanqrcode_record"},
+    )
+
+    assert "mka_memberses" in ddl
+    assert "afe_scanqrcode_record" in ddl
+    assert "unrelated_orders" not in ddl
+
+
 def test_extract_table_names_from_ddl_handles_quoted_names():
     ddl = """
     CREATE TABLE `mka_memberses` (Id String);
