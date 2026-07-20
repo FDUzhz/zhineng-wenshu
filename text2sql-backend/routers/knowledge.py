@@ -30,7 +30,11 @@ from services.rag_retriever import (
     MYSQL_ONLY_SQL_PATTERNS,
     _filter_rule_docs_by_scope,
     _load_ddl_docs_from_training_data,
+    build_sql_search_corpus,
     extract_sql_table_names,
+    filter_rule_docs_by_relevance,
+    filter_sql_items_by_relevance,
+    merge_sql_search_items,
 )
 
 router = APIRouter()
@@ -567,14 +571,17 @@ async def search_knowledge_base(q: str, current_user: dict = Depends(get_current
         return {"data": []}
     try:
         real_vn = ensure_vn_instance(tenant_id, db)
-        similar_sqls = real_vn.get_similar_question_sql(q)
         df = real_vn.get_training_data()
         training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
+        similar_sqls = real_vn.get_similar_question_sql(q)
+        sql_keyword_corpus = build_sql_search_corpus(training_rows)
+        similar_sqls = merge_sql_search_items(similar_sqls, sql_keyword_corpus)
+        similar_sqls = filter_sql_items_by_relevance(q, similar_sqls)
         results = []
         for i, item in enumerate(similar_sqls):
             question = item.get("question", "")
             sql = item.get("sql", "")
-            item_id = _find_training_row_id(training_rows, "sql", question=question, content=sql) or f"search_{i}"
+            item_id = item.get("id") or _find_training_row_id(training_rows, "sql", question=question, content=sql) or f"search_{i}"
             results.append({
                 "id": item_id,
                 "question": question,
@@ -608,6 +615,7 @@ async def search_knowledge_documentation(q: str, current_user: dict = Depends(ge
             current_user.get("username", ""),
             tenant_id,
         )
+        similar_docs = filter_rule_docs_by_relevance(q, similar_docs)
         df = real_vn.get_training_data()
         training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
 

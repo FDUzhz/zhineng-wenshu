@@ -100,6 +100,77 @@ def _keyword_score_doc(terms: set[str], doc: str) -> int:
     return score
 
 
+def _normalized_query_coverage(query: str, text: str) -> float:
+    """Return bounded lexical coverage without rewarding repeated weak hits."""
+    terms = _build_query_match_terms(query)
+    if not terms or not text:
+        return 0.0
+    normalized_text = text.lower()
+    total_weight = sum(len(term) for term in terms)
+    matched_weight = sum(len(term) for term in terms if term in normalized_text)
+    return round(matched_weight / max(total_weight, 1), 3)
+
+
+def estimate_ddl_retrieval_quality(
+    query: str,
+    selected_ddl: str,
+    vector_ddl: str = "",
+    supplemental_table_names: set[str] | None = None,
+    supplemental_evidence_quality: float = 1.0,
+) -> float:
+    """Estimate DDL relevance from independent retrieval evidence."""
+    selected_tables = extract_table_names_from_ddl(selected_ddl)
+    if not selected_tables:
+        return 0.0
+
+    lexical = _normalized_query_coverage(query, selected_ddl)
+    vector_tables = extract_table_names_from_ddl(_coerce_text(vector_ddl))
+    vector_overlap = len(selected_tables & vector_tables) / max(len(vector_tables), 1)
+    supplemental = {name.lower() for name in supplemental_table_names or set() if name}
+    supplemental_coverage = (
+        len(selected_tables & supplemental)
+        / max(len(supplemental), 1)
+        * min(max(supplemental_evidence_quality, 0.0), 1.0)
+    )
+
+    # Source agreement is stronger evidence than the number of returned tables.
+    quality = max(lexical * 0.7, vector_overlap * 0.65, supplemental_coverage * 0.8)
+    agreeing_sources = sum(value > 0 for value in (lexical, vector_overlap, supplemental_coverage))
+    if agreeing_sources >= 2:
+        quality += 0.15
+    return round(min(quality, 1.0), 3)
+
+
+def estimate_rule_retrieval_quality(query: str, rule_docs: list[str], vector_docs: list[str]) -> float:
+    """Score the displayed rules by relevance, never by raw rule count."""
+    if not rule_docs:
+        return 0.0
+    coverages = [_normalized_query_coverage(query, doc) for doc in rule_docs]
+    lexical = max(coverages, default=0.0)
+    vector_set = set(vector_docs or [])
+    vector_ratio = sum(doc in vector_set for doc in rule_docs) / len(rule_docs)
+    quality = max(lexical * 0.8, vector_ratio * 0.45)
+    if lexical > 0 and vector_ratio > 0:
+        quality += 0.15
+    return round(min(quality, 1.0), 3)
+
+
+def estimate_similar_sql_quality(query: str, similar_items: list) -> float:
+    """Score SQL examples by how closely their questions match the query."""
+    if not similar_items:
+        return 0.0
+    normalized_query = normalize_question_text(query)
+    best = 0.0
+    for item in similar_items:
+        question = (item.get("question") or "").strip()
+        if not question:
+            continue
+        if normalize_question_text(question) == normalized_query:
+            return 1.0
+        best = max(best, _normalized_query_coverage(query, question))
+    return round(best, 3)
+
+
 def filter_rule_docs_by_relevance(query: str, docs: list[str], max_items: int = 6) -> list[str]:
     """Filter business rule docs by keyword relevance."""
     if not docs:
@@ -124,6 +195,70 @@ def filter_rule_docs_by_relevance(query: str, docs: list[str], max_items: int = 
 
     scored.sort(key=lambda x: x[0], reverse=True)
     return [doc for score, doc in scored if score >= 3][:max_items]
+
+
+def filter_sql_items_by_relevance(query: str, items: list[dict], max_items: int = 6) -> list[dict]:
+    """Filter standard SQL examples by keyword relevance for user-facing search."""
+    if not items:
+        return []
+
+    terms = _build_query_match_terms(query)
+    if not terms:
+        return items[:max_items]
+
+    scored = []
+    for item in items:
+        question = (item.get("question") or "").strip()
+        sql = strip_sql_fence(item.get("sql") or "")
+        if not question and not sql:
+            continue
+
+        score = _keyword_score_doc(terms, question) * 2 + _keyword_score_doc(terms, sql)
+        if normalize_question_text(question) == normalize_question_text(query):
+            score += 20
+        scored.append((score, item))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item for score, item in scored if score >= 3][:max_items]
+
+
+def build_sql_search_corpus(training_rows: list[dict]) -> list[dict]:
+    """Build standard SQL search items from Vanna training data rows."""
+    corpus = []
+    for row in training_rows or []:
+        if row.get("training_data_type") != "sql":
+            continue
+        question = (row.get("question") or "").strip()
+        sql = (row.get("sql") or row.get("content") or "").strip()
+        if not question and not sql:
+            continue
+        corpus.append({
+            "id": str(row.get("id", "")),
+            "question": question,
+            "sql": sql,
+        })
+    return corpus
+
+
+def merge_sql_search_items(*item_lists: list[dict]) -> list[dict]:
+    """Merge vector and keyword SQL candidates, de-duplicating by question + SQL."""
+    merged = []
+    seen = set()
+    for items in item_lists:
+        for item in items or []:
+            question = (item.get("question") or "").strip()
+            sql = (item.get("sql") or item.get("content") or "").strip()
+            if not question and not sql:
+                continue
+            key = (normalize_question_text(question), strip_sql_fence(sql))
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized = dict(item)
+            normalized["question"] = question
+            normalized["sql"] = sql
+            merged.append(normalized)
+    return merged
 
 
 def _filter_rule_docs_by_scope(docs: list[str], username: str, tenant_id: str | None = None) -> list[str]:
@@ -419,14 +554,18 @@ def build_similar_sql_hint(
 
 
 def estimate_retrieval_confidence(retrieved: RetrievedContext) -> float:
-    """Estimate rough RAG confidence for trace and quality gates."""
-    score = 0.0
-    if retrieved.ddl:
-        score += 0.45
-    if retrieved.rule_docs:
-        score += min(0.25, 0.05 * len(retrieved.rule_docs))
-    if retrieved.similar_items:
-        score += 0.2
-    if retrieved.forced_table_candidates:
-        score += 0.1
-    return round(min(score, 1.0), 2)
+    """Aggregate evidence quality without treating result counts as relevance."""
+    quality = retrieved.retrieval_quality or {}
+    ddl_quality = float(quality.get("ddl", 0.0))
+    rule_quality = float(quality.get("rules", 0.0))
+    similar_quality = float(quality.get("similar_sql", 0.0))
+
+    if not retrieved.ddl:
+        return 0.0
+
+    # Rules and SQL examples are optional for many valid questions, so absence is
+    # neutral rather than a failure. Present but weak evidence lowers the score.
+    effective_rule_quality = rule_quality if retrieved.rule_docs else 0.5
+    effective_similar_quality = similar_quality if retrieved.similar_items else 0.5
+    score = 0.65 * ddl_quality + 0.2 * effective_rule_quality + 0.15 * effective_similar_quality
+    return round(min(max(score, 0.0), 1.0), 2)

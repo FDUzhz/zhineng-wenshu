@@ -126,12 +126,120 @@ def test_dataframe_to_json_records_replaces_nan_with_none():
     assert dataframe_to_json_records(df) == [{"value": None, "label": "x"}]
 
 
+def test_empty_result_presentation_is_deterministic():
+    from routers.chat import build_empty_result_presentation
+
+    result = build_empty_result_presentation()
+
+    assert result == {
+        "title": "未查询到数据",
+        "message": "本次查询未找到符合条件的数据。",
+        "chart_suggestion": "table",
+        "suggestions": [],
+    }
+
+
+def test_semantic_review_rejection_is_not_overridden_by_sql_parser(mock_llm_client):
+    from routers.chat import review_sql_syntax_with_llm
+
+    mock_llm_client.chat.completions.create.return_value = _make_syntax_review_response(
+        passed=False,
+        sql="SELECT COUNT(*) FROM orders",
+        reason="用户要求销售额，SQL 却统计订单数",
+    )
+
+    result = review_sql_syntax_with_llm(
+        client=mock_llm_client,
+        model="gpt-4o-mini",
+        sql="SELECT COUNT(*) FROM orders",
+        dialect="sqlite",
+        ddl="CREATE TABLE orders (amount REAL);",
+        question="统计销售额",
+    )
+
+    assert result["passed"] is False
+
+
+def test_semantic_review_uses_question_rules_and_only_referenced_ddl(mock_llm_client):
+    from routers.chat import review_sql_syntax_with_llm
+
+    mock_llm_client.chat.completions.create.return_value = _make_syntax_review_response(
+        passed=True,
+        sql="SELECT SUM(amount) FROM orders",
+    )
+    review_sql_syntax_with_llm(
+        client=mock_llm_client,
+        model="gpt-4o-mini",
+        sql="SELECT SUM(amount) FROM orders",
+        dialect="sqlite",
+        ddl=(
+            "CREATE TABLE orders (amount REAL);\n"
+            "CREATE TABLE users (id INTEGER);"
+        ),
+        question="统计销售额",
+        matched_rules=["销售额必须使用 orders 表的 amount 字段"],
+    )
+
+    prompt = mock_llm_client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+    assert "统计销售额" in prompt
+    assert "销售额必须使用" in prompt
+    assert "CREATE TABLE orders" in prompt
+    assert "CREATE TABLE users" not in prompt
+
+
+def test_validation_repair_receives_rules_and_referenced_ddl(mock_llm_client):
+    from routers.chat import repair_sql_with_validation_error
+
+    mock_llm_client.chat.completions.create.return_value = _make_repair_response(
+        "SELECT SUM(amount) FROM orders"
+    )
+    repair_sql_with_validation_error(
+        client=mock_llm_client,
+        model="gpt-4o-mini",
+        sql="SELECT SUM(amout) FROM orders",
+        dialect="sqlite",
+        validation_error="Unknown column amout",
+        original_question="统计销售额",
+        ddl=(
+            "CREATE TABLE orders (amount REAL);\n"
+            "CREATE TABLE users (id INTEGER);"
+        ),
+        matched_rules=["销售额使用 orders.amount"],
+    )
+
+    prompt = mock_llm_client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+    assert "销售额使用 orders.amount" in prompt
+    assert "CREATE TABLE orders" in prompt
+    assert "CREATE TABLE users" not in prompt
+
+
+def test_force_refresh_cache_invalidation_does_not_touch_training_data():
+    from routers.chat import (
+        exact_sql_cache,
+        get_cached_exact_sql,
+        get_cached_rag_similar,
+        invalidate_question_caches,
+        set_cached_exact_sql,
+        set_cached_rag_similar,
+    )
+
+    cache_key = "tenant::db::llm::question"
+    set_cached_exact_sql(cache_key, "SELECT 1")
+    set_cached_rag_similar(cache_key, [{"question": "q", "sql": "SELECT 1"}])
+
+    invalidate_question_caches(cache_key)
+
+    assert get_cached_exact_sql(cache_key) == ""
+    assert get_cached_rag_similar(cache_key) is None
+    assert cache_key not in exact_sql_cache
+
+
 def test_pipeline_repairs_sql_after_final_validation_error(mock_llm_client, mock_vanna):
     """真实方言校验失败后，应让 LLM 定向修复 SQL 并再次校验执行。"""
     mock_llm_client.chat.completions.create.side_effect = [
         _make_generation_response("```sql\nSELECT count() AS cnt FROM test\n```"),
-        _make_syntax_review_response(passed=True, sql="SELECT count() AS cnt FROM test"),
         _make_repair_response("SELECT COUNT(*) AS cnt FROM test"),
+        _make_syntax_review_response(passed=True, sql="SELECT COUNT(*) AS cnt FROM test"),
     ]
 
     explain_calls = {"count": 0}
@@ -161,13 +269,51 @@ def test_pipeline_repairs_sql_after_final_validation_error(mock_llm_client, mock
     assert result["sql"] == "SELECT COUNT(*) AS cnt FROM test"
     assert result["data"] == [{"cnt": 42}]
     assert explain_calls["count"] == 2
+    stages = [item["stage"] for item in result["timings"]]
+    assert stages.index("pipeline.validate_final_sql") < stages.index("pipeline.llm_repair_sql")
+    assert stages.index("pipeline.llm_repair_sql") < stages.index("pipeline.llm_review_sql")
+
+
+def test_pipeline_revalidates_sql_changed_by_final_review(mock_llm_client, mock_vanna):
+    """LLM 审查改写最终 SQL 后，必须重新做真实方言校验。"""
+    mock_llm_client.chat.completions.create.side_effect = [
+        _make_generation_response("```sql\nSELECT count() AS cnt FROM test\n```"),
+        _make_syntax_review_response(passed=True, sql="SELECT COUNT(*) AS cnt FROM test"),
+    ]
+
+    explain_sqls = []
+
+    def run_sql(sql):
+        if sql.startswith("EXPLAIN SYNTAX"):
+            explain_sqls.append(sql)
+            return pd.DataFrame()
+        return pd.DataFrame([{"cnt": 42}])
+
+    mock_vanna.run_sql.side_effect = run_sql
+
+    from routers.chat import run_sql_generation_pipeline
+    result = run_sql_generation_pipeline(
+        question="测试统计",
+        full_prompt="测试 prompt",
+        tenant_vn=mock_vanna,
+        llm_client=mock_llm_client,
+        llm_model="gpt-4o-mini",
+        dialect="clickhouse",
+        max_rounds=1,
+    )
+
+    assert result["error"] is None
+    assert result["sql"] == "SELECT COUNT(*) AS cnt FROM test"
+    assert len(explain_sqls) == 2
+    assert "count()" in explain_sqls[0]
+    assert "COUNT(*)" in explain_sqls[1]
+    assert any(item["stage"] == "pipeline.validate_reviewed_sql" for item in result["timings"])
 
 
 def test_pipeline_adds_precise_ddl_after_missing_column_error(mock_llm_client, mock_vanna):
     """缺字段校验失败后，下一轮 prompt 应追加精准 DDL 补充。"""
     mock_llm_client.chat.completions.create.side_effect = [
         _make_generation_response("```sql\nSELECT count(UserId) AS cnt FROM mka_memberses\n```"),
-        _make_syntax_review_response(passed=True, sql="SELECT count(UserId) AS cnt FROM mka_memberses"),
         _make_repair_response("SELECT count(UserId) AS cnt FROM mka_memberses", repaired=False, reason="缺少字段信息"),
         _make_generation_response("```sql\nSELECT count(UserId) AS cnt FROM afe_scanqrcode_record\n```"),
         _make_syntax_review_response(passed=True, sql="SELECT count(UserId) AS cnt FROM afe_scanqrcode_record"),
@@ -206,7 +352,7 @@ def test_pipeline_adds_precise_ddl_after_missing_column_error(mock_llm_client, m
         max_rounds=2,
     )
 
-    second_generation_prompt = mock_llm_client.chat.completions.create.call_args_list[3].kwargs["messages"][0]["content"]
+    second_generation_prompt = mock_llm_client.chat.completions.create.call_args_list[2].kwargs["messages"][0]["content"]
     assert "执行错误后的精准补充表结构" in second_generation_prompt
     assert "afe_scanqrcode_record" in second_generation_prompt
     assert "unrelated_orders" not in second_generation_prompt
@@ -341,6 +487,19 @@ def test_extract_rule_referenced_tables_handles_backticks_and_plain_table_suffix
     ]
 
     assert extract_rule_referenced_tables(docs) == {"afe_scanqrcode_record", "orders"}
+
+
+def test_rule_table_constraints_distinguish_required_and_forbidden_tables():
+    from routers.chat import extract_rule_table_constraints
+
+    required, forbidden = extract_rule_table_constraints([
+        "活跃会员必须使用 `afe_scanqrcode_record` 表",
+        "严禁使用 `mka_memberses` 表统计活跃会员",
+        "订单统计优先使用 orders 表",
+    ])
+
+    assert required == {"afe_scanqrcode_record"}
+    assert forbidden == {"mka_memberses"}
 
 
 def _call_pipeline(mock_llm_client, mock_vanna, question, max_rounds=1):

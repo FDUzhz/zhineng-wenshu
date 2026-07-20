@@ -9,8 +9,10 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import pandas as pd
@@ -393,6 +395,180 @@ def _cluster_reasons_for_result(item: dict) -> list[str]:
     return reasons
 
 
+def evaluate_case(
+    session: requests.Session,
+    headers: dict[str, str],
+    case: dict,
+    stage_name: str,
+    *,
+    judge: LlmJudge | None = None,
+    skip_llm_judge: bool = False,
+) -> dict:
+    case_id = case.get("id", "")
+    question = case.get("question", "")
+    standard_sql = case.get("sql", "")
+    bound_sql = bind_sql_params(standard_sql, CUSTOMER_ID)
+
+    gold_exec_bundle, gt_note = run_all_ground_truth_sql(
+        session, BASE_URL, headers, bound_sql
+    )
+    gt_errors = [item["error"] for item in gold_exec_bundle if item.get("error")]
+    gt_success = [item for item in gold_exec_bundle if not item.get("error")]
+    gt_batch_err = "; ".join(str(error) for error in gt_errors) if gt_errors else None
+    gt_error_status = classify_ground_truth_error(gt_batch_err)
+    if gt_errors and gt_success:
+        gt_error_status = "基准SQL部分失败"
+    final_gt_str = (
+        format_data_for_excel(gt_batch_err, is_error=True)
+        if gt_batch_err and not gt_success
+        else _format_gold_bundle_for_report(gold_exec_bundle)
+    )
+
+    generated_sql = ""
+    final_ai_str = ""
+    exp_str = ""
+    rules_str = ""
+    note = gt_note or ""
+    elapsed = 0.0
+    exact_match = ""
+    sql_judge_result: dict | None = None
+    result_judge_result: dict | None = None
+    e2e_verdict = ""
+    raw_data: dict = {}
+    ai_mode = ""
+    prompt_records: list[dict] = []
+    prompt_records_str = ""
+    prompt_diagnostics = ""
+    prompt_diagnostics_payload: dict = {}
+    query_trace_str = ""
+
+    try:
+        raw_data, elapsed = ask_database(
+            session,
+            BASE_URL,
+            headers,
+            question,
+            db_id=DB_ID,
+            llm_id=LLM_ID,
+            force_refresh=True,
+        )
+        data = flatten_ask_result(raw_data)
+        ai_mode = raw_data.get("mode") or data.get("mode") or "simple"
+
+        generated_sql = (data.get("sql") or "").strip() or "无 SQL 输出"
+        prompt_records = _collect_prompt_records(raw_data)
+        prompt_records_str = _format_prompt_records(prompt_records)
+        prompt_diagnostics_payload = _build_prompt_diagnostics_payload(
+            standard_sql=standard_sql,
+            generated_sql=generated_sql if generated_sql != "无 SQL 输出" else "",
+            raw_data=raw_data,
+            prompt_records=prompt_records,
+        )
+        prompt_diagnostics = json.dumps(prompt_diagnostics_payload, ensure_ascii=False, indent=2)
+        query_trace_str = _format_query_trace(raw_data)
+        if ai_mode == "complex":
+            note = (note + "; " if note else "") + f"AI复杂模式({len(raw_data.get('sub_results') or [])}个子查询)"
+
+        if data.get("error"):
+            final_ai_str = format_data_for_excel(data["error"], is_error=True)
+        elif data.get("message") and not data.get("data") and "安全拦截" in data.get("message", ""):
+            final_ai_str = format_data_for_excel(data["message"], is_error=True)
+        else:
+            final_ai_str = format_data_for_excel(build_ai_result_bundle(raw_data))
+
+        status = ask_result_status(data, gt_err=gt_batch_err)
+        if gt_error_status != "ok":
+            e2e_verdict = gt_error_status
+        elif status != "ok":
+            if "CLARIFY:" in final_ai_str or "触发 AI 拦截与反问" in final_ai_str:
+                e2e_verdict = "AI反问"
+            elif generated_sql == "无 SQL 输出":
+                e2e_verdict = "AI无SQL输出"
+            else:
+                e2e_verdict = status
+        elif _has_rag_coverage_gap(prompt_diagnostics_payload):
+            e2e_verdict = "RAG召回缺表"
+        else:
+            if exact_match_against_gold_bundle(gold_exec_bundle, raw_data):
+                exact_match = "是"
+            else:
+                exact_match = "否"
+
+            if not skip_llm_judge and judge is not None:
+                gold_for_judge = build_gold_result_bundle(gold_exec_bundle)
+                ai_for_judge = build_ai_result_bundle(raw_data)
+                sql_judge_result = judge.judge_sql(
+                    question=question,
+                    gold_sql=bound_sql,
+                    ai_sql=generated_sql if generated_sql != "无 SQL 输出" else "",
+                    gold_statements=gold_for_judge,
+                    ai_mode=ai_mode,
+                    note=note,
+                )
+                result_judge_result = judge.judge_results(
+                    question=question,
+                    gold_bundle=gold_for_judge,
+                    ai_bundle=ai_for_judge,
+                    note=note,
+                )
+                e2e_verdict = (
+                    "通过"
+                    if e2e_pass(
+                        sql_judge_result,
+                        result_judge_result,
+                        empty_result_pair=(
+                            _all_gold_results_empty(gold_exec_bundle)
+                            and _all_ai_results_empty(raw_data)
+                        ),
+                    )
+                    else "未通过"
+                )
+            else:
+                e2e_verdict = "通过" if exact_match == "是" else "未通过(仅精确匹配)"
+
+        experiences = raw_data.get("matched_experiences") or []
+        exp_str = (
+            "".join(
+                f"Q: {item.get('question')}\n"
+                for item in experiences[:2]
+                if isinstance(item, dict)
+            )
+            if experiences
+            else "未召回 SQL"
+        )
+
+        rules = raw_data.get("matched_rules") or []
+        rules_str = "\n".join(rules[:3]) if rules else "未召回业务规则"
+
+    except Exception as exc:
+        final_ai_str = format_data_for_excel(str(exc), is_error=True)
+        e2e_verdict = "AI失败"
+
+    return {
+        "实验阶段": stage_name,
+        "题号": case_id,
+        "提问": question,
+        "端到端结论": e2e_verdict,
+        "结果-精确一致": exact_match or "—",
+        "SQL-LLM评估": _judge_summary(sql_judge_result),
+        "结果-LLM评估": _judge_summary(result_judge_result),
+        "备注": note.strip("; "),
+        "标准 SQL": standard_sql,
+        "AI 模式": ai_mode,
+        "AI 生成 SQL": generated_sql,
+        "标准查询结果": final_gt_str,
+        "AI 查询结果": final_ai_str,
+        "SQL生成Prompt": prompt_records_str,
+        "Prompt诊断": prompt_diagnostics,
+        "Query Trace": query_trace_str,
+        "命中业务规则 (Top 3)": rules_str,
+        "召回的经验库 (SQL)": exp_str,
+        "耗时(s)": round(elapsed, 2),
+        "_prompt_records": prompt_records,
+        "_prompt_diagnostics_payload": prompt_diagnostics_payload,
+    }
+
+
 def run_evaluation_batch(
     session: requests.Session,
     headers: dict[str, str],
@@ -401,177 +577,60 @@ def run_evaluation_batch(
     *,
     judge: LlmJudge | None = None,
     skip_llm_judge: bool = False,
+    workers: int = 1,
 ) -> list[dict]:
-    results: list[dict] = []
+    workers = max(1, workers)
+    if workers == 1:
+        return [
+            evaluate_case(session, headers, case, stage_name, judge=judge, skip_llm_judge=skip_llm_judge)
+            for case in tqdm(test_cases, desc=f"评估 [{stage_name}]")
+        ]
 
-    for case in tqdm(test_cases, desc=f"评估 [{stage_name}]"):
-        case_id = case.get("id", "")
-        question = case.get("question", "")
-        standard_sql = case.get("sql", "")
-        bound_sql = bind_sql_params(standard_sql, CUSTOMER_ID)
+    thread_local = threading.local()
 
-        gold_exec_bundle, gt_note = run_all_ground_truth_sql(
-            session, BASE_URL, headers, bound_sql
-        )
-        gt_errors = [item["error"] for item in gold_exec_bundle if item.get("error")]
-        gt_success = [item for item in gold_exec_bundle if not item.get("error")]
-        gt_batch_err = "; ".join(str(error) for error in gt_errors) if gt_errors else None
-        gt_error_status = classify_ground_truth_error(gt_batch_err)
-        if gt_errors and gt_success:
-            gt_error_status = "基准SQL部分失败"
-        final_gt_str = (
-            format_data_for_excel(gt_batch_err, is_error=True)
-            if gt_batch_err and not gt_success
-            else _format_gold_bundle_for_report(gold_exec_bundle)
-        )
+    def get_worker_session() -> requests.Session:
+        worker_session = getattr(thread_local, "session", None)
+        if worker_session is None:
+            worker_session = requests.Session()
+            worker_session.trust_env = False
+            thread_local.session = worker_session
+        return worker_session
 
-        generated_sql = ""
-        final_ai_str = ""
-        exp_str = ""
-        rules_str = ""
-        note = gt_note or ""
-        elapsed = 0.0
-        exact_match = ""
-        sql_judge_result: dict | None = None
-        result_judge_result: dict | None = None
-        e2e_verdict = ""
-        raw_data: dict = {}
-        ai_mode = ""
-        prompt_records: list[dict] = []
-        prompt_records_str = ""
-        prompt_diagnostics = ""
-        prompt_diagnostics_payload: dict = {}
-        query_trace_str = ""
-
-        try:
-            raw_data, elapsed = ask_database(
-                session,
-                BASE_URL,
-                headers,
-                question,
-                db_id=DB_ID,
-                llm_id=LLM_ID,
-                force_refresh=True,
+    def get_worker_judge() -> LlmJudge | None:
+        if skip_llm_judge or judge is None:
+            return None
+        worker_judge = getattr(thread_local, "judge", None)
+        if worker_judge is None:
+            worker_judge = LlmJudge(
+                api_key=judge.api_key,
+                base_url=judge.base_url,
+                model=judge.model,
+                temperature=judge.temperature,
             )
-            data = flatten_ask_result(raw_data)
-            ai_mode = raw_data.get("mode") or data.get("mode") or "simple"
+            thread_local.judge = worker_judge
+        return worker_judge
 
-            generated_sql = (data.get("sql") or "").strip() or "无 SQL 输出"
-            prompt_records = _collect_prompt_records(raw_data)
-            prompt_records_str = _format_prompt_records(prompt_records)
-            prompt_diagnostics_payload = _build_prompt_diagnostics_payload(
-                standard_sql=standard_sql,
-                generated_sql=generated_sql if generated_sql != "无 SQL 输出" else "",
-                raw_data=raw_data,
-                prompt_records=prompt_records,
-            )
-            prompt_diagnostics = json.dumps(prompt_diagnostics_payload, ensure_ascii=False, indent=2)
-            query_trace_str = _format_query_trace(raw_data)
-            if ai_mode == "complex":
-                note = (note + "; " if note else "") + f"AI复杂模式({len(raw_data.get('sub_results') or [])}个子查询)"
-
-            if data.get("error"):
-                final_ai_str = format_data_for_excel(data["error"], is_error=True)
-            elif data.get("message") and not data.get("data") and "安全拦截" in data.get("message", ""):
-                final_ai_str = format_data_for_excel(data["message"], is_error=True)
-            else:
-                final_ai_str = format_data_for_excel(build_ai_result_bundle(raw_data))
-
-            status = ask_result_status(data, gt_err=gt_batch_err)
-            if gt_error_status != "ok":
-                e2e_verdict = gt_error_status
-            elif status != "ok":
-                if "CLARIFY:" in final_ai_str or "触发 AI 拦截与反问" in final_ai_str:
-                    e2e_verdict = "AI反问"
-                elif generated_sql == "无 SQL 输出":
-                    e2e_verdict = "AI无SQL输出"
-                else:
-                    e2e_verdict = status
-            elif _has_rag_coverage_gap(prompt_diagnostics_payload):
-                e2e_verdict = "RAG召回缺表"
-            else:
-                if exact_match_against_gold_bundle(gold_exec_bundle, raw_data):
-                    exact_match = "是"
-                else:
-                    exact_match = "否"
-
-                if not skip_llm_judge and judge is not None:
-                    gold_for_judge = build_gold_result_bundle(gold_exec_bundle)
-                    ai_for_judge = build_ai_result_bundle(raw_data)
-                    sql_judge_result = judge.judge_sql(
-                        question=question,
-                        gold_sql=bound_sql,
-                        ai_sql=generated_sql if generated_sql != "无 SQL 输出" else "",
-                        gold_statements=gold_for_judge,
-                        ai_mode=ai_mode,
-                        note=note,
-                    )
-                    result_judge_result = judge.judge_results(
-                        question=question,
-                        gold_bundle=gold_for_judge,
-                        ai_bundle=ai_for_judge,
-                        note=note,
-                    )
-                    e2e_verdict = (
-                        "通过"
-                        if e2e_pass(
-                            sql_judge_result,
-                            result_judge_result,
-                            empty_result_pair=(
-                                _all_gold_results_empty(gold_exec_bundle)
-                                and _all_ai_results_empty(raw_data)
-                            ),
-                        )
-                        else "未通过"
-                    )
-                else:
-                    e2e_verdict = "通过" if exact_match == "是" else "未通过(仅精确匹配)"
-
-            experiences = raw_data.get("matched_experiences") or []
-            exp_str = (
-                "".join(
-                    f"Q: {item.get('question')}\n"
-                    for item in experiences[:2]
-                    if isinstance(item, dict)
-                )
-                if experiences
-                else "未召回 SQL"
-            )
-
-            rules = raw_data.get("matched_rules") or []
-            rules_str = "\n".join(rules[:3]) if rules else "未召回业务规则"
-
-        except Exception as exc:
-            final_ai_str = format_data_for_excel(str(exc), is_error=True)
-            e2e_verdict = "AI失败"
-
-        results.append(
-            {
-                "实验阶段": stage_name,
-                "题号": case_id,
-                "提问": question,
-                "端到端结论": e2e_verdict,
-                "结果-精确一致": exact_match or "—",
-                "SQL-LLM评估": _judge_summary(sql_judge_result),
-                "结果-LLM评估": _judge_summary(result_judge_result),
-                "备注": note.strip("; "),
-                "标准 SQL": standard_sql,
-                "AI 模式": ai_mode,
-                "AI 生成 SQL": generated_sql,
-                "标准查询结果": final_gt_str,
-                "AI 查询结果": final_ai_str,
-                "SQL生成Prompt": prompt_records_str,
-                "Prompt诊断": prompt_diagnostics,
-                "Query Trace": query_trace_str,
-                "命中业务规则 (Top 3)": rules_str,
-                "召回的经验库 (SQL)": exp_str,
-                "耗时(s)": round(elapsed, 2),
-                "_prompt_records": prompt_records,
-                "_prompt_diagnostics_payload": prompt_diagnostics_payload,
-            }
+    def evaluate_case_in_worker(case: dict) -> dict:
+        return evaluate_case(
+            get_worker_session(),
+            headers,
+            case,
+            stage_name,
+            judge=get_worker_judge(),
+            skip_llm_judge=skip_llm_judge,
         )
 
-    return results
+    indexed_results: list[dict | None] = [None] * len(test_cases)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(evaluate_case_in_worker, case): index
+            for index, case in enumerate(test_cases)
+        }
+        for future in tqdm(as_completed(futures), total=len(futures), desc=f"评估 [{stage_name}]"):
+            index = futures[future]
+            indexed_results[index] = future.result()
+
+    return [item for item in indexed_results if item is not None]
 
 
 def write_report(all_results: list[dict], output_path: Path) -> None:
@@ -623,8 +682,8 @@ def write_failure_clusters(all_results: list[dict], output_path: Path) -> None:
         "summary": dict(reason_counter.most_common()),
         "items": cluster_rows,
     }
-    json_path = output_path.with_name(f"{output_path.stem}_clusters.json")
-    csv_path = output_path.with_name(f"{output_path.stem}_clusters.csv")
+    json_path = output_path.with_name(f"{output_path.stem}_clusters_ds.json")
+    csv_path = output_path.with_name(f"{output_path.stem}_clusters_ds.csv")
     json_path.write_text(
         json.dumps(cluster_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -720,9 +779,10 @@ def run_quick_evaluation(
     *,
     judge: LlmJudge | None = None,
     skip_llm_judge: bool = False,
+    workers: int = 1,
 ) -> None:
     mode_label = "端到端评测(LLM+精确)" if judge and not skip_llm_judge else "端到端评测(仅精确)"
-    print(f"🚀 启动{mode_label} | 测试集: {len(test_cases)} 条\n")
+    print(f"🚀 启动{mode_label} | 测试集: {len(test_cases)} 条 | 并发: {workers}\n")
     results = run_evaluation_batch(
         session,
         headers,
@@ -730,8 +790,9 @@ def run_quick_evaluation(
         "quick",
         judge=judge,
         skip_llm_judge=skip_llm_judge,
+        workers=workers,
     )
-    quick_report = ROOT / "evaluation_report_quick.xlsx"
+    quick_report = ROOT / "evaluation_report_quick_ds.xlsx"
     write_report(results, quick_report)
 
     summary = summarize_results(results)
@@ -785,6 +846,12 @@ def main() -> None:
         action="store_true",
         help="跳过 LLM 语义评判，仅做精确结果匹配",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.getenv("EVAL_WORKERS", "1")),
+        help="quick 模式并发评测线程数（ablation 模式仍串行）",
+    )
     args = parser.parse_args()
 
     if args.extract:
@@ -833,6 +900,8 @@ def main() -> None:
                 print(f"⚠️ {exc}，将仅使用精确匹配\n")
 
         if args.mode == "ablation":
+            if args.workers > 1:
+                print("ℹ️ ablation 模式会修改经验库状态，已保持串行评测")
             if not train_cases:
                 print("❌ ablation 模式需要 evaluation_train_cases.json")
                 return
@@ -851,6 +920,7 @@ def main() -> None:
                 test_cases,
                 judge=judge,
                 skip_llm_judge=args.skip_llm_judge,
+                workers=args.workers,
             )
 
 

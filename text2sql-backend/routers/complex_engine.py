@@ -22,9 +22,8 @@ import concurrent.futures
 
 from schemas.payloads import SubTaskResult
 from routers.chat import (
-    strip_sql_fence, enforce_sql_limit, review_sql_syntax_with_llm,
-    get_token_count, SQL_EXECUTOR, run_sql_generation_pipeline,
-    ENABLE_RULE_STRICT_TABLE_CHECK, extract_forced_table_candidates,
+    run_sql_generation_pipeline,
+    ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
 )
 from services.rag_retriever import (
     hybrid_retrieve_ddl,
@@ -158,10 +157,13 @@ class ComplexQueryEngine:
     def __init__(self, tenant_vn, llm_client, llm_model, tenant_settings,
                  dialect, isolation_customer_id, tenant_id, username,
                  active_db_name, selected_llm_id,
-                 sub_task_prompt_base=""):
+                 sub_task_prompt_base="", planner_llm_client=None,
+                 planner_llm_model: str | None = None):
         self.tenant_vn = tenant_vn
         self.client = llm_client
         self.model = llm_model
+        self.planner_client = planner_llm_client or llm_client
+        self.planner_model = planner_llm_model or llm_model
         self.settings = tenant_settings
         self.dialect = dialect
         self.isolation_customer_id = isolation_customer_id
@@ -179,7 +181,8 @@ class ComplexQueryEngine:
     #  LLM 调用辅助
     # =========================================================
 
-    def _call_llm(self, prompt: str, temperature: float = 0.0) -> str:
+    def _call_llm(self, prompt: str, temperature: float = 0.0,
+                  client=None, model: str | None = None) -> str:
         """
         调用 LLM 并返回原始响应文本。
 
@@ -194,8 +197,10 @@ class ComplexQueryEngine:
             str: LLM 的原始响应文本（已去除首尾空白）
         """
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model,
+            active_client = client or self.client
+            active_model = model or self.model
+            resp = active_client.chat.completions.create(
+                model=active_model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
             )
@@ -398,7 +403,12 @@ class ComplexQueryEngine:
             context_str=context_str or "无历史上下文",
         )
         try:
-            raw = self._call_llm(prompt, 0.0)
+            raw = self._call_llm(
+                prompt,
+                0.0,
+                client=self.planner_client,
+                model=self.planner_model,
+            )
             raw = raw.replace("```json", "").replace("```", "").strip()
             result = json.loads(raw)
             return {
@@ -558,7 +568,7 @@ class ComplexQueryEngine:
             query=query,
             vector_ddl=vector_ddl,
             ddl_corpus=self._ddl_corpus_cache,
-            max_items=8,
+            max_items=max(1, min(int(self.settings.get("rag_ddl_top_k", 8)), 20)),
         )
         ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
@@ -566,6 +576,7 @@ class ComplexQueryEngine:
         matched_rules_prompt = ""
         top_rules = []
         forced_table_candidates: set[str] = set()
+        forbidden_table_candidates: set[str] = set()
         try:
             if self._keyword_docs_cache is None:
                 with self._cache_lock:
@@ -589,7 +600,7 @@ class ComplexQueryEngine:
                     f"{rules_text}\n"
                 )
             if ENABLE_RULE_STRICT_TABLE_CHECK:
-                forced_table_candidates = extract_forced_table_candidates(rule_docs)
+                forced_table_candidates, forbidden_table_candidates = extract_rule_table_constraints(top_rules)
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
 
@@ -621,7 +632,9 @@ class ComplexQueryEngine:
             enable_isolation_injection=True,
             pre_generated_sql=None,
             forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
+            forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
             ddl=related_ddl,
+            matched_rules=top_rules,
         )
 
         elapsed = time.time() - start_time
@@ -642,6 +655,7 @@ class ComplexQueryEngine:
                 "error": pipeline_result["error"],
                 "elapsed_time": elapsed,
                 "thought_process": thought_process,
+                "timings": pipeline_result.get("timings") or [],
                 "sql_generation_prompt": task_prompt,
                 "matched_rules": top_rules,
             }
@@ -660,6 +674,7 @@ class ComplexQueryEngine:
             "elapsed_time": elapsed,
             "thought_process": thought_process,
             "token_usage": {"user": 0, "ai": 0},
+            "timings": pipeline_result.get("timings") or [],
             "sql_generation_prompt": task_prompt,
             "matched_rules": top_rules,
         }

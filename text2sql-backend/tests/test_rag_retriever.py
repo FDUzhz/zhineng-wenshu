@@ -2,12 +2,19 @@
 
 from services.query_context import QueryContext, RetrievedContext
 from services.rag_retriever import (
+    build_sql_search_corpus,
     build_similar_sql_hint,
+    estimate_ddl_retrieval_quality,
     estimate_retrieval_confidence,
+    estimate_rule_retrieval_quality,
+    estimate_similar_sql_quality,
     extract_table_names_from_ddl,
+    filter_rule_docs_by_relevance,
     filter_similar_sql_items,
+    filter_sql_items_by_relevance,
     hybrid_retrieve_ddl,
     hybrid_retrieve_rule_docs,
+    merge_sql_search_items,
 )
 
 
@@ -110,6 +117,81 @@ def test_hybrid_retrieve_rule_docs_reranks_keyword_candidates():
     assert docs[0].startswith("[GLOBAL] 流失会员")
 
 
+def test_filter_rule_docs_by_relevance_removes_irrelevant_vector_candidates():
+    docs = [
+        "[GLOBAL] 流失会员必须使用 mka_memberses 表，按 LastLoginAt 判断",
+        "[GLOBAL] 积分余额使用 TotalPoints - UsePoints",
+    ]
+
+    assert filter_rule_docs_by_relevance("完全无关的随机词", docs) == []
+
+
+def test_filter_rule_docs_by_relevance_keeps_keyword_matches():
+    docs = [
+        "[GLOBAL] 流失会员必须使用 mka_memberses 表，按 LastLoginAt 判断",
+        "[GLOBAL] 积分余额使用 TotalPoints - UsePoints",
+    ]
+
+    assert filter_rule_docs_by_relevance("流失会员有多少", docs) == [docs[0]]
+
+
+def test_filter_sql_items_by_relevance_removes_irrelevant_vector_candidates():
+    items = [
+        {"question": "统计订单数", "sql": "SELECT count(*) FROM ord_orders"},
+        {"question": "查询会员积分余额", "sql": "SELECT TotalPoints - UsePoints FROM members"},
+    ]
+
+    assert filter_sql_items_by_relevance("完全无关的随机词", items) == []
+
+
+def test_filter_sql_items_by_relevance_keeps_question_and_sql_matches():
+    items = [
+        {"question": "统计订单数", "sql": "SELECT count(*) FROM ord_orders"},
+        {"question": "查询会员积分余额", "sql": "SELECT TotalPoints - UsePoints FROM members"},
+    ]
+
+    assert filter_sql_items_by_relevance("订单数", items) == [items[0]]
+    assert filter_sql_items_by_relevance("TotalPoints", items) == [items[1]]
+
+
+def test_build_sql_search_corpus_includes_sql_content_from_training_rows():
+    rows = [
+        {
+            "id": "sql_1",
+            "training_data_type": "sql",
+            "question": "查询会员积分余额",
+            "content": "SELECT TotalPoints - UsePoints AS balance FROM members",
+        },
+        {
+            "id": "doc_1",
+            "training_data_type": "documentation",
+            "content": "TotalPoints 是总积分",
+        },
+    ]
+
+    corpus = build_sql_search_corpus(rows)
+
+    assert corpus == [
+        {
+            "id": "sql_1",
+            "question": "查询会员积分余额",
+            "sql": "SELECT TotalPoints - UsePoints AS balance FROM members",
+        }
+    ]
+    assert filter_sql_items_by_relevance("UsePoints", corpus) == corpus
+
+
+def test_merge_sql_search_items_adds_keyword_corpus_when_vector_misses_sql_content():
+    vector_items = [{"question": "统计订单数", "sql": "SELECT count(*) FROM ord_orders"}]
+    keyword_corpus = [
+        {"id": "sql_2", "question": "查询会员积分余额", "sql": "SELECT TotalPoints - UsePoints FROM members"}
+    ]
+
+    merged = merge_sql_search_items(vector_items, keyword_corpus)
+
+    assert filter_sql_items_by_relevance("UsePoints", merged) == [keyword_corpus[0]]
+
+
 def test_filter_rule_docs_by_scope_keeps_tenant_rules_and_legacy_user_rules():
     from services.rag_retriever import _filter_rule_docs_by_scope
 
@@ -151,9 +233,38 @@ def test_retrieved_context_confidence_reflects_available_context():
         rule_docs=["规则"],
         similar_items=[{"question": "q", "sql": "SELECT 1"}],
         forced_table_candidates={"orders"},
+        retrieval_quality={"ddl": 0.8, "rules": 0.5, "similar_sql": 0.6},
     )
 
-    assert estimate_retrieval_confidence(ctx) == 0.8
+    assert estimate_retrieval_confidence(ctx) == 0.71
+
+
+def test_retrieval_confidence_does_not_increase_with_weak_rule_count():
+    base = {
+        "ddl": "CREATE TABLE orders (Id String);",
+        "retrieval_quality": {"ddl": 0.8, "rules": 0.2},
+    }
+    one_rule = RetrievedContext(rule_docs=["弱相关规则"], **base)
+    eight_rules = RetrievedContext(rule_docs=[f"弱相关规则{i}" for i in range(8)], **base)
+
+    assert estimate_retrieval_confidence(one_rule) == estimate_retrieval_confidence(eight_rules)
+
+
+def test_retrieval_quality_uses_relevance_and_source_agreement():
+    query = "本月订单金额"
+    ddl = "CREATE TABLE orders (Amount Decimal COMMENT '订单金额');"
+    rule = "统计订单金额必须排除取消订单"
+
+    ddl_quality = estimate_ddl_retrieval_quality(query, ddl, ddl)
+    rule_quality = estimate_rule_retrieval_quality(query, [rule], [rule])
+    similar_quality = estimate_similar_sql_quality(
+        query,
+        [{"question": "本月订单金额", "sql": "SELECT 1"}],
+    )
+
+    assert ddl_quality > 0.5
+    assert rule_quality > 0.5
+    assert similar_quality == 1.0
 
 
 def test_query_context_trace_hides_isolation_customer_id():

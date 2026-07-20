@@ -36,8 +36,12 @@ from services.rag_retriever import (
     build_matched_rules_prompt,
     build_similar_sql_hint,
     collect_tables_from_sql_examples,
+    estimate_ddl_retrieval_quality,
     estimate_retrieval_confidence,
+    estimate_rule_retrieval_quality,
+    estimate_similar_sql_quality,
     extract_table_names_from_ddl,
+    filter_sql_items_by_relevance,
     filter_similar_sql_items,
     hybrid_retrieve_ddl,
     hybrid_retrieve_rule_docs,
@@ -387,6 +391,11 @@ exact_sql_cache = {}     # 精确 SQL 缓存: {cache_key: {"sql": str, "source":
 rag_similar_cache = {}   # RAG 相似问题缓存: {cache_key: {"items": list, "ts": float}}
 
 
+def _elapsed_ms(start_time: float) -> int:
+    """Return elapsed milliseconds for lightweight request tracing."""
+    return int((time.time() - start_time) * 1000)
+
+
 def normalize_question_text(text: str) -> str:
     """
     归一化问题文本：去首尾空白 → 小写 → 合并多余空格。
@@ -512,6 +521,13 @@ def set_cached_rag_similar(cache_key: str, items: list):
     now_ts = time.time()
     with cache_lock:
         rag_similar_cache[cache_key] = {"items": items or [], "ts": now_ts}
+
+
+def invalidate_question_caches(cache_key: str):
+    """Invalidate generated SQL and retrieval caches without mutating training data."""
+    with cache_lock:
+        exact_sql_cache.pop(cache_key, None)
+        rag_similar_cache.pop(cache_key, None)
 
 
 def load_feedback_records():
@@ -658,6 +674,16 @@ def dataframe_to_json_records(df) -> list[dict]:
     return safe_df.to_dict(orient='records')
 
 
+def build_empty_result_presentation() -> dict:
+    """Return the deterministic presentation used when SQL returns no rows."""
+    return {
+        "title": "未查询到数据",
+        "message": "本次查询未找到符合条件的数据。",
+        "chart_suggestion": "table",
+        "suggestions": [],
+    }
+
+
 def _replace_simple_function(sql: str, mysql_name: str, clickhouse_name: str) -> str:
     return re.sub(rf'\b{mysql_name}\s*\(', f'{clickhouse_name}(', sql, flags=re.IGNORECASE)
 
@@ -792,19 +818,38 @@ def fix_clickhouse_sql(sql: str) -> str:
     return _join_clickhouse_tail(fixed, settings_tail, format_tail)
 
 
-def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: str = "mysql", ddl: str | None = None) -> dict:
-    """
-    由 LLM 进行 SQL 语法审查。
+def _select_review_ddl(sql: str, ddl: str | None) -> str:
+    """Keep only DDL blocks for physical tables referenced by the reviewed SQL."""
+    if not ddl:
+        return ""
+    sql_tables = extract_sql_table_names(sql)
+    if not sql_tables:
+        return ddl
 
-    让 LLM 以 SQL 审查专家的角色检查语法问题并尝试自动修复。
-    返回结构化的审查结果，包含：
+    selected = []
+    for block in re.split(r"\n(?=CREATE\s+(?:TEMPORARY\s+)?TABLE\b)", ddl, flags=re.IGNORECASE):
+        if extract_table_names_from_ddl(block) & sql_tables:
+            selected.append(block.strip())
+    return "\n\n".join(selected) if selected else ddl
+
+
+def review_sql_syntax_with_llm(
+    client: OpenAI,
+    model: str,
+    sql: str,
+    dialect: str = "mysql",
+    ddl: str | None = None,
+    question: str = "",
+    matched_rules: list[str] | None = None,
+) -> dict:
+    """
+    由 LLM 审查已通过技术校验的最终 SQL。
+
+    技术语法由 sqlglot/真实数据库校验负责；本阶段聚焦用户问题、
+    业务规则、表字段和统计口径是否一致。返回结构化的审查结果：
     - passed: 是否通过审查
     - sql: 修正后的 SQL（或原 SQL）
     - reason: 审查意见
-
-    防御层：
-    - 兼容 LLM 的矛盾判断（说"不通过"但理由说"语法可通过"）
-    - 二次兜底：用 sqlglot 本地解析器验证 SQL 是否可解析
 
     Args:
         client: OpenAI 客户端
@@ -815,25 +860,49 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
     Returns:
         dict: {"passed": bool, "sql": str, "reason": str}
     """
-    ddl_section = f"\n【相关表结构参考】\n{ddl}\n" if ddl else ""
+    review_ddl = _select_review_ddl(sql, ddl)
+    ddl_section = f"\n【SQL 实际引用表的结构】\n{review_ddl}\n" if review_ddl else ""
+    rules = [str(rule).strip() for rule in (matched_rules or []) if str(rule).strip()]
+    rules_section = (
+        "\n【必须遵守的业务规则】\n"
+        + "\n".join(f"{idx}. {rule}" for idx, rule in enumerate(rules[:3], start=1))
+        + "\n"
+        if rules else ""
+    )
     review_prompt = f"""
-        你是资深 SQL 审查专家。请对以下 SQL 进行语法与可执行性审查。
+        你是资深数据口径审查专家。以下 SQL 已通过本地解析和真实数据库方言校验。
+        请核对它是否完整、准确地回答用户问题并遵守业务规则。
 
         要求：
-        1. 仅检查语法、字段引用合理性、括号/引号/别名等问题，不要改变业务语义。
-        2. 如果 SQL 有问题，请在尽量不改业务语义前提下修复。
-        3. 最终只输出 JSON，不要输出任何解释性文字。
+        1. 检查表和字段选择、统计指标、分组维度、去重口径、过滤条件、时间范围和 JOIN 关系。
+        2. 用户明确要求的每个指标都必须返回，不得为了图表展示删除指标。
+        3. 不得删除或放宽 CustomerId 等租户隔离条件。
+        4. 如果能在不改变用户意图的前提下修正，返回修正后 SQL 并设 passed=true。
+        5. 如果缺少关键业务定义或无法确保口径正确，设 passed=false，不要猜测。
+        6. 最终只输出 JSON，不要输出任何解释性文字。
 
         输出格式：
         {{
         "passed": true/false,
         "sql": "修正后的SQL或原SQL",
-        "reason": "简短原因"
+        "reason": "简短原因",
+        "checks": {{
+          "answers_question": true/false,
+          "tables_correct": true/false,
+          "metrics_correct": true/false,
+          "dimensions_correct": true/false,
+          "filters_correct": true/false,
+          "time_range_correct": true/false,
+          "tenant_isolation_preserved": true/false
+        }}
         }}
 
+        【用户问题】
+        {question}
+        {rules_section}
         {ddl_section}
         方言：{dialect}
-        待审查 SQL：
+        【待审查的最终 SQL】
         {sql}
     """
 
@@ -859,25 +928,10 @@ def review_sql_syntax_with_llm(client: OpenAI, model: str, sql: str, dialect: st
 
         reason = str(payload.get("reason") or "")
 
-        # 兼容大模型"语法可通过但建议修正"的矛盾表达，避免误拦截可执行 SQL
-        if not passed and reason and ("不影响语法通过" in reason or "语法通过" in reason):
-            passed = True
-
-        # 二次兜底：只要 SQL 能被 sqlglot 解析器解析，则视为语法层通过
-        if not passed:
-            try:
-                sqlglot.parse_one(reviewed_sql, read=dialect)
-                passed = True
-                if reason:
-                    reason = f"{reason}；本地解析器校验可通过"
-                else:
-                    reason = "本地解析器校验可通过"
-            except Exception:
-                pass
-
-        return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason}
+        checks = payload.get("checks") if isinstance(payload.get("checks"), dict) else {}
+        return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason, "checks": checks}
     except Exception as e:
-        return {"passed": False, "sql": sql, "reason": f"语法审查异常: {str(e)}"}
+        return {"passed": False, "sql": sql, "reason": f"语义审查异常: {str(e)}", "checks": {}}
 
 
 def repair_sql_with_validation_error(
@@ -887,6 +941,8 @@ def repair_sql_with_validation_error(
     dialect: str,
     validation_error: str,
     original_question: str = "",
+    ddl: str | None = None,
+    matched_rules: list[str] | None = None,
 ) -> dict:
     """
     Ask the LLM to repair a SQL statement using the real database validation error.
@@ -894,6 +950,15 @@ def repair_sql_with_validation_error(
     This is intentionally generic: database/parser errors are fed back to the
     model, while code only enforces output shape and safety checks later.
     """
+    repair_ddl = _select_review_ddl(sql, ddl)
+    ddl_section = f"\n【SQL 引用表的精准结构】\n{repair_ddl}\n" if repair_ddl else ""
+    rules = [str(rule).strip() for rule in (matched_rules or []) if str(rule).strip()]
+    rules_section = (
+        "\n【必须保持的业务规则】\n"
+        + "\n".join(f"{idx}. {rule}" for idx, rule in enumerate(rules[:3], start=1))
+        + "\n"
+        if rules else ""
+    )
     repair_prompt = f"""
         你是资深 {dialect} SQL 修复专家。下面这条 SQL 已经生成完成，但真实数据库语法校验失败。
 
@@ -913,6 +978,8 @@ def repair_sql_with_validation_error(
 
         用户问题：
         {original_question}
+        {rules_section}
+        {ddl_section}
 
         方言：
         {dialect}
@@ -955,8 +1022,9 @@ def validate_final_sql_before_execution(tenant_vn, sql: str, dialect: str, timeo
     """
     对最终将执行的 SQL 做本地解析与轻量真实方言校验。
 
-    LLM 审查发生在后处理之前，因此这里校验的是已经完成租户注入、
-    ClickHouse 修正和 LIMIT 注入后的最终 SQL。
+    这里校验已完成租户注入、ClickHouse 修正和 LIMIT 注入的 SQL。
+    只有技术校验通过后才进入最终 LLM 语义审查；审查若改写 SQL，
+    调用方会再次执行本校验。
     """
     dialect_name = (dialect or "").lower()
     parse_sql = sql
@@ -1093,12 +1161,49 @@ def _build_precise_ddl_supplement(
     )
 
 
+def extract_rule_table_constraints(docs: list[str]) -> tuple[set[str], set[str]]:
+    """Extract positive and negative physical-table constraints from rule clauses."""
+    required_tables = set()
+    forbidden_tables = set()
+    table_token_pattern = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*)\s*表")
+    positive_markers = re.compile(r"(必须|只能|务必|一律|仅可|应当|需要)")
+    negative_markers = re.compile(r"(严禁|禁止|不得|不能|不可|避免)")
+
+    for raw_doc in docs or []:
+        for clause in re.split(r"[，,;；。\n]", str(raw_doc or "")):
+            table_matches = list(table_token_pattern.finditer(clause))
+            if not table_matches:
+                continue
+            markers = [
+                (match.start(), "forbidden") for match in negative_markers.finditer(clause)
+            ] + [
+                (match.start(), "required") for match in positive_markers.finditer(clause)
+            ]
+            if not markers:
+                continue
+
+            for table_match in table_matches:
+                table_name = (table_match.group(1) or table_match.group(2) or "").strip().lower()
+                if not re.match(r"^[a-z_][a-z0-9_]*$", table_name):
+                    continue
+                preceding = [item for item in markers if item[0] <= table_match.start()]
+                marker = max(preceding, default=min(markers, key=lambda item: abs(item[0] - table_match.start())))
+                if marker[1] == "forbidden":
+                    forbidden_tables.add(table_name)
+                    required_tables.discard(table_name)
+                elif table_name not in forbidden_tables:
+                    required_tables.add(table_name)
+
+    return required_tables, forbidden_tables
+
+
 def extract_forced_table_candidates(docs: list[str]) -> set[str]:
     """
     从命中的业务规则文档中提取强约束的表名候选。
 
-    查找包含"必须"、"只能"、"务必"、"一律"、"严禁"、"仅可"等
-    强制性词汇的规则，提取其中引用的物理表名。
+    仅返回"必须/只能/务必/仅可"等正向约束中的物理表名。
+    "严禁/禁止/不得"等负向约束由 extract_rule_table_constraints
+    单独返回，不会被误当成必须表。
 
     这些表名将用于后续的 forced_table_candidates 校验：
     AI 生成的 SQL 必须使用这些表，否则触发重试。
@@ -1109,31 +1214,8 @@ def extract_forced_table_candidates(docs: list[str]) -> set[str]:
     Returns:
         set[str]: 强制表名集合（小写）
     """
-    if not docs:
-        return set()
-
-    forced_tables = set()
-    strong_rule_pattern = re.compile(r"(必须|只能|务必|一律|严禁|仅可|不得)")
-    table_token_pattern = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*)\s*表")
-
-    for raw_doc in docs:
-        doc = (raw_doc or "").strip()
-        if not doc:
-            continue
-
-        if not strong_rule_pattern.search(doc):
-            continue
-
-        for m in table_token_pattern.finditer(doc):
-            table_name = (m.group(1) or m.group(2) or "").strip()
-            if not table_name:
-                continue
-            # 过滤非物理表名的中文词，仅保留英文字母/下划线风格的库表名
-            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name):
-                continue
-            forced_tables.add(table_name.lower())
-
-    return forced_tables
+    required_tables, _ = extract_rule_table_constraints(docs)
+    return required_tables
 
 
 def extract_rule_referenced_tables(docs: list[str], max_docs: int = 8) -> set[str]:
@@ -1215,12 +1297,14 @@ def run_sql_generation_pipeline(
     enable_isolation_injection: bool = True,
     pre_generated_sql: str | None = None,
     forced_table_candidates: set | None = None,
+    forbidden_table_candidates: set | None = None,
     ddl: str | None = None,
+    matched_rules: list[str] | None = None,
     on_progress=None,
 ) -> dict:
     """
     核心 SQL 生成管线：多轮 LLM 调用 → think 标签提取 → SQL 提取
-    → 语法审查 → 安全检查 → 规则表名校验 → 隔离注入 → 执行。
+    → 安全检查 → 规则表名校验 → 隔离注入 → 真实方言校验 → LLM 审查 → 执行。
 
     每轮流程：
     1. LLM 调用（首轮可用缓存 SQL）
@@ -1228,11 +1312,12 @@ def run_sql_generation_pipeline(
     3. 提取 SQL 代码块
     4. 伪 SQL 检测（CLARIFY / CHAT / ERROR）
     5. 基本格式检查（必须以 SELECT/WITH 开头）
-    6. 语法审查（LLM + sqlglot 双重验证）
-    7. 安全关键字检查
-    8. 规则表名强校验（可选）
-    9. AST 租户隔离注入
-    10. SQL 执行（带超时控制）
+    6. 安全关键字检查和规则表名强校验
+    7. AST 租户隔离注入与方言修正
+    8. sqlglot + 真实数据库方言校验，失败时定向修复
+    9. 仅对技术校验通过的最终 SQL 进行 LLM 审查
+    10. LLM 改写后重新做安全与方言校验
+    11. SQL 执行（带超时控制）
 
     最多重试 max_rounds 轮，全部失败则返回错误信息。
 
@@ -1270,11 +1355,72 @@ def run_sql_generation_pipeline(
     df = None
     last_failure_reason = ""
     _p = on_progress or (lambda stage, msg: None)
+    timings = []
+
+    def record_timing(stage: str, start_time: float, **detail):
+        timings.append({
+            "stage": stage,
+            "elapsed_ms": _elapsed_ms(start_time),
+            **detail,
+        })
+
     isolation_eligible_tables = None
     _ddl_source = ddl or full_prompt or ""
     if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in _ddl_source.upper():
         isolation_eligible_tables = extract_tables_with_column_from_ddl(_ddl_source)
     precise_ddl_supplement = ""
+
+    def merge_precise_ddl_supplement(supplement: str):
+        nonlocal precise_ddl_supplement, isolation_eligible_tables
+        precise_ddl_supplement += supplement
+        if enable_isolation_injection and isolation_customer_id:
+            if isolation_eligible_tables is None:
+                isolation_eligible_tables = set()
+            isolation_eligible_tables.update(extract_tables_with_column_from_ddl(supplement))
+
+    def prepare_candidate_sql(candidate_sql: str, round_no: int, source: str) -> tuple[str | None, str]:
+        """Apply every safety and dialect transformation before DB validation."""
+        prepared_sql = strip_sql_fence(candidate_sql or "")
+        sql_for_check = re.sub(r'--.*?\n|/\*.*?\*/', '', prepared_sql, flags=re.DOTALL).strip()
+        if not re.match(r'^(SELECT|WITH)\b', sql_for_check, re.IGNORECASE):
+            return None, f"第 {round_no} 轮{source}的 SQL 不是可执行的 SELECT/WITH 查询"
+
+        if not tenant_vn.is_sql_safe(prepared_sql):
+            return None, f"第 {round_no} 轮{source}的 SQL 触发安全规则（包含危险关键词）"
+
+        if forced_table_candidates:
+            sql_tables = extract_sql_table_names(prepared_sql)
+            if sql_tables and forced_table_candidates.isdisjoint(sql_tables):
+                return None, (
+                    f"第 {round_no} 轮{source}违反业务规则：SQL 使用表 {sorted(sql_tables)}，"
+                    f"但命中规则要求优先使用 {sorted(forced_table_candidates)}"
+                )
+
+        if forbidden_table_candidates:
+            sql_tables = extract_sql_table_names(prepared_sql)
+            forbidden_hits = sql_tables & forbidden_table_candidates
+            if forbidden_hits:
+                return None, (
+                    f"第 {round_no} 轮{source}违反业务规则："
+                    f"SQL 使用了明确禁止的表 {sorted(forbidden_hits)}"
+                )
+
+        if enable_isolation_injection and isolation_customer_id:
+            fixed_sql = auto_inject_tenant_isolation(
+                prepared_sql,
+                str(isolation_customer_id),
+                dialect=dialect,
+                eligible_tables=isolation_eligible_tables,
+            )
+            if fixed_sql and (str(isolation_customer_id) in fixed_sql or isolation_eligible_tables == set()):
+                prepared_sql = fixed_sql
+            else:
+                return None, f"第 {round_no} 轮{source}存在越权风险：隔离注入失败，已物理拦截。"
+
+        if (dialect or "").lower() == "clickhouse":
+            prepared_sql = fix_clickhouse_sql(prepared_sql)
+
+        return enforce_sql_limit(prepared_sql, max_limit=max_limit, dialect=dialect), ""
 
     for round_no in range(1, max_rounds + 1):
         _p("generating_sql", f"正在进行第 {round_no}/{max_rounds} 轮 SQL 生成与校验…")
@@ -1295,11 +1441,19 @@ def run_sql_generation_pipeline(
             pre_generated_sql = None
         else:
             task_query = full_prompt + precise_ddl_supplement + round_hint
+            llm_start = None
             try:
+                llm_start = time.time()
                 resp = llm_client.chat.completions.create(
                     model=llm_model,
                     messages=[{"role": "user", "content": task_query}],
                     temperature=temperature,
+                )
+                record_timing(
+                    "pipeline.llm_generate_sql",
+                    llm_start,
+                    round=round_no,
+                    prompt_chars=len(task_query or ""),
                 )
                 raw_response = resp.choices[0].message.content
 
@@ -1324,6 +1478,8 @@ def run_sql_generation_pipeline(
                     raw_sql = sql_content.replace('```', '').strip()
 
             except Exception as e:
+                if llm_start is not None:
+                    record_timing("pipeline.llm_generate_sql_failed", llm_start, round=round_no)
                 last_failure_reason = f"大模型 API 请求失败: {str(e)}"
                 _p("generating_sql", last_failure_reason)
                 continue
@@ -1343,6 +1499,7 @@ def run_sql_generation_pipeline(
                     "token_usage": {"user": 0, "ai": 0},
                     "is_pseudo_sql": False,
                     "pseudo_message": None,
+                    "timings": timings,
                 }
 
             is_chat = "CHAT:" in raw_sql
@@ -1358,6 +1515,7 @@ def run_sql_generation_pipeline(
                 "token_usage": {"user": 0, "ai": 0},
                 "is_pseudo_sql": True,
                 "pseudo_message": pseudo_msg,
+                "timings": timings,
             }
 
         # ---- 基本格式检查 ----
@@ -1370,71 +1528,32 @@ def run_sql_generation_pipeline(
             _p("generating_sql", last_failure_reason)
             continue
 
-        # ---- 语法审查 ----
-        _p("generating_sql", "候选 SQL 格式有效，正在进行语法审查…")
-        syntax_review = review_sql_syntax_with_llm(
-            client=llm_client,
-            model=llm_model,
-            sql=clean_sql,
-            dialect=dialect,
-            ddl=ddl,
-        )
-        if not syntax_review.get("passed"):
-            last_failure_reason = f"第 {round_no} 轮语法审查未通过: {syntax_review.get('reason', '未知原因')}"
-            _p("generating_sql", last_failure_reason)
-            clean_sql = syntax_review.get("sql", clean_sql)
-            continue
-
-        clean_sql = syntax_review.get("sql", clean_sql)
-        _p("generating_sql", "语法审查通过，正在进行安全与租户隔离检查…")
-
-        # ---- 安全检查 ----
-        if not tenant_vn.is_sql_safe(clean_sql):
-            last_failure_reason = f"第 {round_no} 轮 SQL 触发安全规则（包含危险关键词）"
+        # ---- 安全处理与技术校验 ----
+        safe_sql, preparation_error = prepare_candidate_sql(clean_sql, round_no, "候选")
+        if not safe_sql:
+            last_failure_reason = preparation_error
             _p("generating_sql", last_failure_reason)
             continue
 
-        # ---- 规则表名强校验（可选） ----
-        if forced_table_candidates:
-            sql_tables = extract_sql_table_names(clean_sql)
-            if sql_tables and forced_table_candidates.isdisjoint(sql_tables):
-                last_failure_reason = (
-                    f"第 {round_no} 轮违反业务规则：SQL 使用表 {sorted(sql_tables)}，"
-                    f"但命中规则要求优先使用 {sorted(forced_table_candidates)}"
-                )
-                _p("generating_sql", last_failure_reason)
-                continue
-
-        # ---- AST 隔离注入 ----
-        if enable_isolation_injection and isolation_customer_id:
-            fixed_sql = auto_inject_tenant_isolation(
-                clean_sql,
-                str(isolation_customer_id),
-                dialect=dialect,
-                eligible_tables=isolation_eligible_tables,
-            )
-            if fixed_sql and (str(isolation_customer_id) in fixed_sql or isolation_eligible_tables == set()):
-                clean_sql = fixed_sql
-            else:
-                last_failure_reason = f"第 {round_no} 轮越权风险：隔离注入失败，已物理拦截。"
-                _p("generating_sql", last_failure_reason)
-                continue
-
-        # ---- ClickHouse SQL 预执行修正 ----
-        if (dialect or "").lower() == "clickhouse":
-            clean_sql = fix_clickhouse_sql(clean_sql)
-
-        # ---- SQL 执行 ----
         try:
-            safe_sql = enforce_sql_limit(clean_sql, max_limit=max_limit, dialect=dialect)
             _p("generating_sql", "SQL 已追加安全行数限制，正在做最终执行前校验…")
+            validation_start = time.time()
             valid, validation_reason = validate_final_sql_before_execution(
                 tenant_vn=tenant_vn,
                 sql=safe_sql,
                 dialect=dialect,
                 timeout_sec=timeout_sec,
             )
+            record_timing(
+                "pipeline.validate_final_sql",
+                validation_start,
+                round=round_no,
+                valid=bool(valid),
+                dialect=dialect,
+            )
             if not valid:
+                repair_succeeded = False
+                repair_start = time.time()
                 repair_result = repair_sql_with_validation_error(
                     client=llm_client,
                     model=llm_model,
@@ -1442,76 +1561,143 @@ def run_sql_generation_pipeline(
                     dialect=dialect,
                     validation_error=validation_reason,
                     original_question=question,
+                    ddl=(ddl or "") + precise_ddl_supplement,
+                    matched_rules=matched_rules,
+                )
+                record_timing(
+                    "pipeline.llm_repair_sql",
+                    repair_start,
+                    round=round_no,
+                    repaired=bool(repair_result.get("repaired")),
                 )
                 repaired_sql = repair_result.get("sql") or safe_sql
                 if repair_result.get("repaired") and repaired_sql.strip() != safe_sql.strip():
-                    if (dialect or "").lower() == "clickhouse":
-                        repaired_sql = fix_clickhouse_sql(repaired_sql)
-                    repaired_sql = enforce_sql_limit(repaired_sql, max_limit=max_limit, dialect=dialect)
-
-                    if not tenant_vn.is_sql_safe(repaired_sql):
-                        last_failure_reason = f"第 {round_no} 轮 SQL 修复后触发安全规则（包含危险关键词）"
+                    repaired_sql, preparation_error = prepare_candidate_sql(repaired_sql, round_no, "LLM 修复后")
+                    if not repaired_sql:
+                        last_failure_reason = preparation_error
                         _p("generating_sql", last_failure_reason)
                         continue
 
-                    if enable_isolation_injection and isolation_customer_id and str(isolation_customer_id) not in repaired_sql:
-                        last_failure_reason = f"第 {round_no} 轮 SQL 修复后丢失租户隔离条件，已物理拦截。"
-                        _p("generating_sql", last_failure_reason)
-                        continue
-
+                    repaired_validation_start = time.time()
                     repaired_valid, repaired_reason = validate_final_sql_before_execution(
                         tenant_vn=tenant_vn,
                         sql=repaired_sql,
                         dialect=dialect,
                         timeout_sec=timeout_sec,
                     )
+                    record_timing(
+                        "pipeline.validate_repaired_sql",
+                        repaired_validation_start,
+                        round=round_no,
+                        valid=bool(repaired_valid),
+                        dialect=dialect,
+                    )
                     if repaired_valid:
                         safe_sql = repaired_sql
-                        _p("generating_sql", "最终校验通过，正在执行修复后的 SQL…")
-                        future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
-                        df = future.result(timeout=timeout_sec)
-                        _p("generating_sql", f"SQL 执行完成，返回 {len(df) if df is not None else 0} 行。")
-                        break
+                        repair_succeeded = True
+                    else:
+                        last_failure_reason = (
+                            f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
+                            f"LLM 修复后仍失败: {repaired_reason}"
+                        )
+                        _p("generating_sql", last_failure_reason)
+                        supplement = _build_precise_ddl_supplement(
+                            tenant_vn=tenant_vn,
+                            sql=repaired_sql,
+                            error_text=f"{validation_reason}\n{repaired_reason}",
+                            current_ddl=(ddl or "") + precise_ddl_supplement,
+                        )
+                        if supplement and supplement not in precise_ddl_supplement:
+                            merge_precise_ddl_supplement(supplement)
+                            _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
+                        clean_sql = repaired_sql
+                        continue
 
+                if not repair_succeeded:
                     last_failure_reason = (
                         f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
-                        f"LLM 修复后仍失败: {repaired_reason}"
+                        f"LLM 修复未产生有效 SQL: {repair_result.get('reason', '')}"
                     )
                     _p("generating_sql", last_failure_reason)
                     supplement = _build_precise_ddl_supplement(
                         tenant_vn=tenant_vn,
-                        sql=repaired_sql,
-                        error_text=f"{validation_reason}\n{repaired_reason}",
+                        sql=safe_sql,
+                        error_text=validation_reason,
                         current_ddl=(ddl or "") + precise_ddl_supplement,
                     )
                     if supplement and supplement not in precise_ddl_supplement:
-                        precise_ddl_supplement += supplement
+                        merge_precise_ddl_supplement(supplement)
                         _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
-                    clean_sql = repaired_sql
                     continue
 
-                last_failure_reason = (
-                    f"第 {round_no} 轮最终 SQL 校验失败: {validation_reason}；"
-                    f"LLM 修复未产生有效 SQL: {repair_result.get('reason', '')}"
-                )
+            # ---- 只对通过真实方言校验的最终候选 SQL 进行 LLM 审查 ----
+            _p("generating_sql", "最终 SQL 已通过技术校验，正在进行 LLM 审查…")
+            review_start = time.time()
+            syntax_review = review_sql_syntax_with_llm(
+                client=llm_client,
+                model=llm_model,
+                sql=safe_sql,
+                dialect=dialect,
+                ddl=ddl,
+                question=question,
+                matched_rules=matched_rules,
+            )
+            record_timing(
+                "pipeline.llm_review_sql",
+                review_start,
+                round=round_no,
+                passed=bool(syntax_review.get("passed")),
+                sql_chars=len(safe_sql or ""),
+                reason=str(syntax_review.get("reason") or "")[:300],
+                checks=syntax_review.get("checks") or {},
+            )
+            if not syntax_review.get("passed"):
+                last_failure_reason = f"第 {round_no} 轮 LLM 审查未通过: {syntax_review.get('reason', '未知原因')}"
                 _p("generating_sql", last_failure_reason)
-                supplement = _build_precise_ddl_supplement(
-                    tenant_vn=tenant_vn,
-                    sql=safe_sql,
-                    error_text=validation_reason,
-                    current_ddl=(ddl or "") + precise_ddl_supplement,
-                )
-                if supplement and supplement not in precise_ddl_supplement:
-                    precise_ddl_supplement += supplement
-                    _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
                 continue
 
-            _p("generating_sql", "最终校验通过，正在执行 SQL 查询…")
+            reviewed_sql = syntax_review.get("sql") or safe_sql
+            if reviewed_sql.strip() != safe_sql.strip():
+                reviewed_sql, preparation_error = prepare_candidate_sql(reviewed_sql, round_no, "LLM 审查改写后")
+                if not reviewed_sql:
+                    last_failure_reason = preparation_error
+                    _p("generating_sql", last_failure_reason)
+                    continue
+                reviewed_validation_start = time.time()
+                reviewed_valid, reviewed_reason = validate_final_sql_before_execution(
+                    tenant_vn=tenant_vn,
+                    sql=reviewed_sql,
+                    dialect=dialect,
+                    timeout_sec=timeout_sec,
+                )
+                record_timing(
+                    "pipeline.validate_reviewed_sql",
+                    reviewed_validation_start,
+                    round=round_no,
+                    valid=bool(reviewed_valid),
+                    dialect=dialect,
+                )
+                if not reviewed_valid:
+                    last_failure_reason = f"第 {round_no} 轮 LLM 审查改写后技术校验失败: {reviewed_reason}"
+                    _p("generating_sql", last_failure_reason)
+                    continue
+                safe_sql = reviewed_sql
+
+            _p("generating_sql", "最终 SQL 审查通过，正在执行查询…")
+            execute_start = time.time()
             future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
             df = future.result(timeout=timeout_sec)
+            record_timing(
+                "pipeline.execute_sql",
+                execute_start,
+                round=round_no,
+                row_count=len(df) if df is not None else 0,
+            )
             _p("generating_sql", f"SQL 执行完成，返回 {len(df) if df is not None else 0} 行。")
             break  # 执行成功，退出重试循环
         except concurrent.futures.TimeoutError:
+            if 'execute_start' in locals():
+                record_timing("pipeline.execute_sql_timeout", execute_start, round=round_no)
             last_failure_reason = f"第 {round_no} 轮执行超时（{timeout_sec}s）"
             _p("generating_sql", last_failure_reason)
             continue
@@ -1542,7 +1728,7 @@ def run_sql_generation_pipeline(
                 current_ddl=(ddl or "") + precise_ddl_supplement,
             )
             if supplement and supplement not in precise_ddl_supplement:
-                precise_ddl_supplement += supplement
+                merge_precise_ddl_supplement(supplement)
                 _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
             continue
 
@@ -1557,6 +1743,7 @@ def run_sql_generation_pipeline(
             "token_usage": {"user": 0, "ai": 0},
             "is_pseudo_sql": False,
             "pseudo_message": None,
+            "timings": timings,
         }
 
     # NaN/NaT 清洗：转换为 JSON 兼容的 None
@@ -1579,6 +1766,7 @@ def run_sql_generation_pipeline(
         "token_usage": {"user": 0, "ai": 0},
         "is_pseudo_sql": False,
         "pseudo_message": None,
+        "timings": timings,
     }
 
 
@@ -1669,6 +1857,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         # ---- 获取租户配置 ----
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+        rag_ddl_top_k = max(1, min(int(tenant_settings.get("rag_ddl_top_k", 8)), 20))
 
         saved_llms = tenant_settings.get("saved_llms", [])
         default_id = tenant_settings.get("default_llm_id", "")
@@ -1683,6 +1872,15 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         user_bubble_tokens = get_token_count(request.query, target_llm["model"])
         new_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+        planner_llm_id = str(tenant_settings.get("planner_llm_id") or "").strip()
+        planner_llm = next((llm for llm in saved_llms if llm.get("id") == planner_llm_id), None)
+        if not planner_llm:
+            planner_llm = target_llm
+        planner_client = (
+            new_client
+            if planner_llm is target_llm
+            else OpenAI(api_key=planner_llm["api_key"], base_url=planner_llm["base_url"])
+        )
 
         # ---- 恢复/校验活跃数据源 ----
         # app_state 是进程内状态，服务重启后租户的 active_db_* 会丢失。
@@ -1696,12 +1894,14 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 })
                 await emit_task("data_source_restore_started", "running", "正在恢复租户默认数据源连接…")
                 try:
+                    restore_start = time.time()
                     from routers.database import _connect_with_source_config
                     await asyncio.to_thread(_connect_with_source_config, source, tenant_id)
                     query_trace.add("data_source_restored", {
                         "source_id": source.get("id", ""),
                         "active_db_name": app_state.active_db_names.get(tenant_id, ""),
                         "active_db_type": app_state.active_db_types.get(tenant_id, ""),
+                        "elapsed_ms": _elapsed_ms(restore_start),
                     })
                     await emit_task(
                         "data_source_restored",
@@ -1809,6 +2009,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         # ====== 对话上下文 Gate + 必要时意图重写 ======
         actual_search_query = request.query
+        context_gate_start = time.time()
         use_context, context_reason, context_source = await asyncio.to_thread(
             should_use_conversation_context,
             client=new_client,
@@ -1821,6 +2022,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "reason": context_reason,
             "source": context_source,
             "history_count": len(request.history or []),
+            "elapsed_ms": _elapsed_ms(context_gate_start),
         })
         await emit_task(
             "context_gate",
@@ -1852,6 +2054,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             要求：只输出最终重写后的一个句子，绝对不要包含任何解释、分析，不要带引号。
             """
             try:
+                rewrite_start = time.time()
                 rewrite_res = await asyncio.to_thread(
                     new_client.chat.completions.create,
                     model=target_llm["model"],
@@ -1859,6 +2062,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     temperature=0.0,
                 )
                 actual_search_query = rewrite_res.choices[0].message.content.strip()
+                query_trace.add("intent_rewrite_llm", {
+                    "elapsed_ms": _elapsed_ms(rewrite_start),
+                    "prompt_chars": len(rewrite_prompt or ""),
+                })
                 print(f"[多轮对话大模型重写] 原提问: '{request.query}' -> 重写后: '{actual_search_query}'")
             except Exception as e:
                 print(f"[大模型重写意图失败] 降级使用原提问: {e}")
@@ -1886,10 +2093,16 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         # ====== RAG 混合检索增强 ======
         retrieved_context = RetrievedContext()
+        keyword_docs_start = time.time()
         keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username, tenant_id)
+        query_trace.add("keyword_docs_loaded", {
+            "doc_count": len(keyword_docs_cache or []),
+            "elapsed_ms": _elapsed_ms(keyword_docs_start),
+        })
 
         try:
             # 召回并过滤业务规则（直接调用过滤逻辑，不 monkey-patch 单例）
+            rules_start = time.time()
             _raw_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
             _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, username, tenant_id)
             matched_rule_docs = hybrid_retrieve_rule_docs(
@@ -1900,19 +2113,31 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             ) or []
             retrieved_context.rule_docs = matched_rule_docs
             forced_table_candidates = set()
+            forbidden_table_candidates = set()
+            prompt_rule_docs = list(matched_rule_docs[:3])
+            retrieved_context.retrieval_quality["rules"] = estimate_rule_retrieval_quality(
+                actual_search_query,
+                prompt_rule_docs,
+                _valid_vector_docs,
+            )
             if ENABLE_RULE_STRICT_TABLE_CHECK:
-                forced_table_candidates = extract_forced_table_candidates(matched_rule_docs)
+                forced_table_candidates, forbidden_table_candidates = extract_rule_table_constraints(prompt_rule_docs)
                 if forced_table_candidates:
                     print(f"[规则约束] 命中强规则候选表: {sorted(forced_table_candidates)}")
+                if forbidden_table_candidates:
+                    print(f"[规则约束] 命中禁止使用表: {sorted(forbidden_table_candidates)}")
             retrieved_context.forced_table_candidates = forced_table_candidates
+            retrieved_context.forbidden_table_candidates = forbidden_table_candidates
 
             # 构建 Top 3 规则提示
-            matched_rules_prompt = build_matched_rules_prompt(matched_rule_docs, max_items=3)
+            matched_rules_prompt = build_matched_rules_prompt(prompt_rule_docs, max_items=3)
             retrieved_context.rule_prompt = matched_rules_prompt
             query_trace.add("rules_retrieved", {
                 "rule_count": len(matched_rule_docs),
                 "prompt_rule_count": min(3, len(matched_rule_docs)),
                 "forced_tables": sorted(forced_table_candidates),
+                "forbidden_tables": sorted(forbidden_table_candidates),
+                "elapsed_ms": _elapsed_ms(rules_start),
             })
             await emit_task(
                 "rules_retrieved",
@@ -1922,6 +2147,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     "rule_count": len(matched_rule_docs),
                     "prompt_rule_count": min(3, len(matched_rule_docs)),
                     "forced_tables": sorted(forced_table_candidates),
+                    "forbidden_tables": sorted(forbidden_table_candidates),
                 },
             )
 
@@ -2075,7 +2301,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             无论用户问什么，当你生成真实 SQL 时必须遵守：
             {dialect_rule}
             {final_output_alias_rule}
-            - 【单一指标原则】：为了让前端图表能够完美渲染，在生成 SQL 时，请尽量只 SELECT 1 个核心数值指标（加 1 到 2 个分类维度）。绝对不要在同一个 SQL 里同时查多个量纲不同的数值（如同时查人数和金额），这会导致画图失败！
+            - 【用户指标完整性】：用户明确要求的指标必须全部返回。如果用户同时询问次数、数量、人数、金额等多个指标，可以在同一条 SQL 中返回多个数值列；前端不适合画图时使用表格展示，不得为了图表渲染删除用户要求的指标。
             - 【聚合嵌套红线】：当你需要统计"满足某类聚合特征的对象总数"时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
             - 【全局衍生指标换算铁律】：如果查询"占比"、"比例"、"某某率"，你【必须】自己在 SQL 中进行除法运算！
                a. 必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
@@ -2101,33 +2327,56 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             # 来源A：命中的业务规则文档里显式标注的表名（人工编写、语义明确，
             #        此时 matched_rule_docs 已检索完毕，直接可用）。包含强规则候选表，
             #        避免规则要求使用某表但 DDL 向量召回因注释稀疏漏掉该表。
-            _supplemental_tables: set[str] = set()
-            _supplemental_tables.update(extract_rule_referenced_tables(matched_rule_docs, max_docs=8))
-            _supplemental_tables.update(forced_table_candidates or set())
+            _rule_supplemental_tables = extract_rule_referenced_tables(prompt_rule_docs, max_docs=3)
+            _rule_supplemental_tables.update(forced_table_candidates or set())
             # 来源B：已匹配的 SQL 示例里引用的表名（直接编码"问题→表"映射，
             #        弥补规则文档未明确提及、但历史 SQL 用过的表）
-            _supplemental_tables.update(
-                collect_tables_from_sql_examples(_early_sql_items, active_db_type)
+            _relevant_early_sql_items = filter_sql_items_by_relevance(
+                actual_search_query,
+                _early_sql_items,
+                max_items=3,
+            )
+            _sql_supplemental_tables = collect_tables_from_sql_examples(
+                _relevant_early_sql_items,
+                active_db_type,
+            )
+            _supplemental_tables = _rule_supplemental_tables | _sql_supplemental_tables
+            _supplemental_evidence_quality = max(
+                retrieved_context.retrieval_quality.get("rules", 0.0)
+                if _rule_supplemental_tables else 0.0,
+                estimate_similar_sql_quality(actual_search_query, _relevant_early_sql_items)
+                if _sql_supplemental_tables else 0.0,
             )
 
+            ddl_start = time.time()
             vector_related_ddl = tenant_vn.get_related_ddl(actual_search_query)
             ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
             related_ddl = hybrid_retrieve_ddl(
                 query=actual_search_query,
                 vector_ddl=vector_related_ddl or "",
                 ddl_corpus=ddl_corpus,
-                max_items=8,
+                max_items=rag_ddl_top_k,
                 supplemental_table_names=_supplemental_tables or None,
             )
             retrieved_context.ddl = related_ddl or ""
+            retrieved_context.retrieval_quality["ddl"] = estimate_ddl_retrieval_quality(
+                actual_search_query,
+                related_ddl or "",
+                vector_related_ddl or "",
+                _supplemental_tables,
+                _supplemental_evidence_quality,
+            )
             if not related_ddl:
                 retrieved_context.missing_slots.append("ddl")
             query_trace.add("ddl_retrieved", {
                 "ddl_chars": len(related_ddl or ""),
                 "vector_ddl_chars": len(vector_related_ddl or ""),
                 "ddl_corpus_count": len(ddl_corpus),
+                "configured_top_k": rag_ddl_top_k,
+                "quality": retrieved_context.retrieval_quality.get("ddl", 0.0),
                 "tables_with_customer_id": sorted(extract_tables_with_column_from_ddl(related_ddl or "")),
                 "table_count": len(extract_table_names_from_ddl(related_ddl or "")),
+                "elapsed_ms": _elapsed_ms(ddl_start),
             })
             await emit_task(
                 "ddl_retrieved",
@@ -2205,7 +2454,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         active_db_name=active_db_name,
                         selected_llm_id=selected_llm_id,
                         sub_task_prompt_base=clarify_instruction,
+                        planner_llm_client=planner_client,
+                        planner_llm_model=planner_llm["model"],
                     )
+                    complex_start = time.time()
                     complex_result = await asyncio.to_thread(
                         engine.run, actual_search_query, context_str, related_ddl or "",
                         matched_rules_text=matched_rules_prompt,
@@ -2214,6 +2466,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     query_trace.add("complex_planner_finished", {
                         "mode": complex_result.get("mode"),
                         "sub_result_count": len(complex_result.get("sub_results") or []),
+                        "planner_llm_id": planner_llm.get("id", ""),
+                        "planner_llm_model": planner_llm.get("model", ""),
+                        "elapsed_ms": _elapsed_ms(complex_start),
                     })
 
                     if complex_result.get("mode") == "complex":
@@ -2282,22 +2537,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             # ====== 缓存与 RAG 准备 ======
             await emit_progress("checking_cache", "正在检查缓存与知识库…")
             cached_sql = None
+            cache_start = time.time()
 
-            # 强制刷新模式：跳过精确缓存并清除该问题的历史向量
+            # 强制刷新模式：只失效请求缓存，不修改知识库训练数据
             if getattr(request, 'force_refresh', False):
                 print("[强制刷新] 接收到重试指令，无视内存精确缓存，触发深度思考！")
+                invalidate_question_caches(question_cache_key)
                 cached_sql = None
-
-                try:
-                    training_data = tenant_vn.get_training_data()
-                    if training_data is not None and not training_data.empty:
-                        sql_docs = training_data[training_data['training_data_type'] == 'sql']
-                        for index, row in sql_docs.iterrows():
-                            if normalize_question_text(actual_search_query) == normalize_question_text(str(row['question'])):
-                                tenant_vn.remove_training_data(id=row['id'])
-                        print(f"[强制刷新清创] 已清空该问题 '{actual_search_query}' 对应的历史向量。")
-                except Exception:
-                    pass
             else:
                 # 一级缓存：精确 SQL 缓存
                 cached_sql = get_cached_exact_sql(question_cache_key)
@@ -2306,6 +2552,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             query_trace.add("exact_sql_cache_checked", {
                 "hit": bool(cached_sql),
                 "force_refresh": getattr(request, 'force_refresh', False),
+                "elapsed_ms": _elapsed_ms(cache_start),
             })
             await emit_task(
                 "exact_sql_cache_checked",
@@ -2318,6 +2565,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             similar_sql_hint = ""
             raw_similar_count = 0
             if not cached_sql:
+                similar_start = time.time()
                 is_force_refresh = getattr(request, 'force_refresh', False)
                 similar_items = None if is_force_refresh else get_cached_rag_similar(question_cache_key)
 
@@ -2345,13 +2593,19 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     )
                     retrieved_context.similar_sql_hint = similar_sql_hint
 
+            retrieved_context.retrieval_quality["similar_sql"] = estimate_similar_sql_quality(
+                actual_search_query,
+                retrieved_context.similar_items,
+            )
             retrieved_context.confidence = estimate_retrieval_confidence(retrieved_context)
             query_trace.add("similar_sql_retrieved", {
                 "raw_similar_count": raw_similar_count,
                 "similar_count": len(retrieved_context.similar_items),
                 "hint_chars": len(similar_sql_hint or ""),
                 "confidence": retrieved_context.confidence,
+                "quality": retrieved_context.retrieval_quality,
                 "missing_slots": retrieved_context.missing_slots,
+                "elapsed_ms": _elapsed_ms(similar_start) if not cached_sql else 0,
             })
             await emit_task(
                 "similar_sql_retrieved",
@@ -2367,6 +2621,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
             # ====== 调用共享 SQL 生成管线 ======
             await emit_progress("generating_sql", "正在生成并审查 SQL…")
+            pipeline_start = time.time()
             pipeline_result = await asyncio.to_thread(
                 run_sql_generation_pipeline,
                 question=actual_search_query,
@@ -2383,7 +2638,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 enable_isolation_injection=True,
                 pre_generated_sql=cached_sql,
                 forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
+                forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
                 ddl=related_ddl,
+                matched_rules=prompt_rule_docs,
                 on_progress=emit_threadsafe,
             )
             query_trace.add("sql_pipeline_finished", {
@@ -2392,6 +2649,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "has_sql": bool(pipeline_result.get("sql")),
                 "row_count": len(pipeline_result.get("data") or []),
                 "retrieval": retrieved_context.to_trace(),
+                "elapsed_ms": _elapsed_ms(pipeline_start),
+                "timings": pipeline_result.get("timings") or [],
             })
             await emit_task(
                 "sql_pipeline_finished",
@@ -2441,7 +2700,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 )
                 await emit_done(add_total_elapsed({
                     "title": "SQL任务执行失败",
-                    "message": f"系统已按任务链自动重试 3 轮（生成->语法审查->执行），仍未成功。最后原因：{fail_msg}",
+                    "message": f"系统已按任务链自动重试 3 轮（生成->技术校验->语义审查->执行），仍未成功。最后原因：{fail_msg}",
                     "sql": pipeline_result["sql"],
                     "data": [],
                     "error": fail_msg,
@@ -2475,69 +2734,87 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         real_prompt_tokens = 0
         ai_bubble_tokens = 0
 
-        try:
-            sample_keys = list(json_data[0].keys()) if json_data else []
-            has_numeric = False
-            if json_data:
+        formatting_start = time.time()
+        formatting_skipped = not json_data
+        if formatting_skipped:
+            empty_presentation = build_empty_result_presentation()
+            title = empty_presentation["title"]
+            message = empty_presentation["message"]
+            chart_suggestion = empty_presentation["chart_suggestion"]
+            suggestions = empty_presentation["suggestions"]
+        else:
+            try:
+                sample_keys = list(json_data[0].keys())
+                has_numeric = False
                 for k, v in json_data[0].items():
                     if isinstance(v, (int, float)) or (isinstance(v, str) and v.replace('.', '', 1).isdigit()):
                         has_numeric = True
                         break
 
-            current_limit = tenant_settings.get("max_limit", 500)
-            is_truncated = len(json_data) >= current_limit
+                current_limit = tenant_settings.get("max_limit", 500)
+                is_truncated = len(json_data) >= current_limit
 
-            count_info = f"共 {len(json_data)} 条"
-            if is_truncated:
-                count_info += f"（警报：由于全局安全阈值，底层数据已被强制截断为 {current_limit} 条。这并非真实的数据库全量！）"
+                count_info = f"共 {len(json_data)} 条"
+                if is_truncated:
+                    count_info += f"（警报：由于全局安全阈值，底层数据已被强制截断为 {current_limit} 条。这并非真实的数据库全量！）"
 
-            await emit_progress("formatting", "正在总结数据…")
+                await emit_progress("formatting", "正在总结数据…")
 
-            # 让 LLM 根据数据样本和统计特征生成自然语言总结和可视化建议
-            llm_prompt = f"""
-            用户问题：{request.query}
-            SQL执行结果：{count_info}
-            数据包含的列名：{sample_keys}
-            【系统物理判定：该数据是否包含数值型指标？】：{'是' if has_numeric else '否'}
-            前3条数据样本：{json_data[:3]}
+                # 让 LLM 根据数据样本和统计特征生成自然语言总结和可视化建议
+                llm_prompt = f"""
+                用户原始问题：{request.query}
+                本次实际执行的完整查询意图：{actual_search_query}
+                SQL执行结果：{count_info}
+                数据包含的列名：{sample_keys}
+                【系统物理判定：该数据是否包含数值型指标？】：{'是' if has_numeric else '否'}
+                前3条数据样本：{json_data[:3]}
 
-            请严格按JSON格式输出以下字段：
-            {{
-                "title": "概括性标题(限10字内)",
-                "message": "一句话回答用户。如果系统提示了数据被截断，你【必须】在回复中明确说明'受单次查询最大返回行数限制，仅为您展示前 {current_limit} 条记录'，绝不能误导用户这是真实全量！",
-                "chart": "建议的渲染模式",
-                "suggestions": ["追问1", "追问2"]
-            }}
+                请严格按JSON格式输出以下字段：
+                {{
+                    "title": "概括性标题(限10字内)",
+                    "message": "一句话回答用户。如果系统提示了数据被截断，你【必须】在回复中明确说明'受单次查询最大返回行数限制，仅为您展示前 {current_limit} 条记录'，绝不能误导用户这是真实全量！",
+                    "chart": "建议的渲染模式",
+                    "suggestions": ["追问1", "追问2"]
+                }}
 
-            【chart字段极度严苛的红线规则】：
-            1. 仅限可选值：table, bar, line, pie
-            2. 【一票否决】：如果【系统物理判定】为"否"，【强制】输出 table，绝对禁止画图！
-            3. 【一票否决】：如果用户明确是在查"明细"、"名单"或数据只有 1 条，【强制】输出 table！
-            4. 【强烈建议画图】：如果【系统物理判定】为"是"，且含有分类维度，请务必选择 bar, line 或 pie！
-            """
+                【chart字段极度严苛的红线规则】：
+                1. 仅限可选值：table, bar, line, pie
+                2. 【一票否决】：如果【系统物理判定】为"否"，【强制】输出 table，绝对禁止画图！
+                3. 【一票否决】：如果用户明确是在查"明细"、"名单"或数据只有 1 条，【强制】输出 table！
+                4. 【强烈建议画图】：如果【系统物理判定】为"是"，且含有分类维度，请务必选择 bar, line 或 pie！
+                """
 
-            response = await asyncio.to_thread(
-                new_client.chat.completions.create,
-                model=target_llm["model"],
-                messages=[{"role": "user", "content": llm_prompt}],
-                temperature=tenant_settings.get("temperature", 0.1),
-            )
+                response = await asyncio.to_thread(
+                    new_client.chat.completions.create,
+                    model=target_llm["model"],
+                    messages=[{"role": "user", "content": llm_prompt}],
+                    temperature=tenant_settings.get("temperature", 0.1),
+                )
 
-            real_prompt_tokens = getattr(response.usage, "prompt_tokens", 0)
-            ai_bubble_tokens = getattr(response.usage, "completion_tokens", 0)
-            print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
+                real_prompt_tokens = getattr(response.usage, "prompt_tokens", 0)
+                ai_bubble_tokens = getattr(response.usage, "completion_tokens", 0)
+                print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
 
-            json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
-            if json_str:
-                res_dict = json.loads(json_str.group())
-                message = res_dict.get("message", message)
-                suggestions = res_dict.get("suggestions", [])
-                title = res_dict.get("title", title)
-                parsed_chart = res_dict.get("chart", "table").lower()
-                chart_suggestion = parsed_chart if parsed_chart in ['bar', 'line', 'pie', 'table'] else 'table'
+                json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
+                if json_str:
+                    res_dict = json.loads(json_str.group())
+                    message = res_dict.get("message", message)
+                    suggestions = res_dict.get("suggestions", [])
+                    title = res_dict.get("title", title)
+                    parsed_chart = res_dict.get("chart", "table").lower()
+                    chart_suggestion = parsed_chart if parsed_chart in ['bar', 'line', 'pie', 'table'] else 'table'
 
-        except Exception as e:
-            print("AI生成总结和图表建议失败:", str(e))
+            except Exception as e:
+                print("AI生成总结和图表建议失败:", str(e))
+
+        query_trace.add("formatting_finished", {
+            "elapsed_ms": _elapsed_ms(formatting_start),
+            "row_count": len(json_data or []),
+            "chart_suggestion": chart_suggestion,
+            "suggestion_count": len(suggestions or []),
+            "skipped": formatting_skipped,
+            "skip_reason": "empty_result" if formatting_skipped else "",
+        })
 
         await emit_task(
             "formatting",

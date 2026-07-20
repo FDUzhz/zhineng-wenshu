@@ -154,6 +154,8 @@ class SystemSettingsRequest(BaseModel):
         timeout: LLM 调用超时时间（秒）
         saved_llms: 已保存的多个 LLM 提供商列表
         default_llm_id: 当前使用的默认 LLM ID
+        planner_llm_id: 复杂查询规划器使用的 LLM ID（仅管理员可配置）
+        rag_ddl_top_k: RAG 每次最多召回的 DDL 表数（仅管理员可配置）
     """
     api_key: Optional[str] = None
     base_url: Optional[str] = None
@@ -167,6 +169,8 @@ class SystemSettingsRequest(BaseModel):
     timeout: Optional[int] = None
     saved_llms: Optional[list] = None
     default_llm_id: Optional[str] = None
+    planner_llm_id: Optional[str] = None
+    rag_ddl_top_k: Optional[int] = None
 
 
 # =============================================================================
@@ -373,6 +377,7 @@ class SubTaskResult(BaseModel):
         error: 子任务执行错误信息（如 SQL 生成失败或执行失败）
         elapsed_time: 子任务执行耗时（秒）
         token_usage: LLM 调用的 token 消耗详情
+        timings: 子任务内部管线的分段耗时明细
         thought_process: AI 的思考过程文本（用于调试和可解释性）
         sql_generation_prompt: 生成 SQL 时发送给 LLM 的完整 prompt（用于调试）
         matched_rules: 匹配到的业务规则文档列表
@@ -390,6 +395,7 @@ class SubTaskResult(BaseModel):
     error: Optional[str] = None
     elapsed_time: Optional[float] = None
     token_usage: Optional[dict] = None
+    timings: Optional[list] = None
     thought_process: Optional[str] = None
     sql_generation_prompt: Optional[str] = None
     matched_rules: Optional[list] = None

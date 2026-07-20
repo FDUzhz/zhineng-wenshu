@@ -872,8 +872,30 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             settings["rbac_policies"] = req.rbac_policies
         if req.saved_llms is not None:
             settings["saved_llms"] = req.saved_llms
+            saved_ids = {str(item.get("id")) for item in req.saved_llms if isinstance(item, dict) and item.get("id")}
+            if settings.get("planner_llm_id") and settings["planner_llm_id"] not in saved_ids:
+                settings["planner_llm_id"] = ""
         if req.default_llm_id is not None:
             settings["default_llm_id"] = req.default_llm_id
+        if req.planner_llm_id is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置规划器模型")
+            planner_llm_id = str(req.planner_llm_id or "").strip()
+            available_ids = {
+                str(item.get("id"))
+                for item in settings.get("saved_llms", [])
+                if isinstance(item, dict) and item.get("id")
+            }
+            if planner_llm_id and planner_llm_id not in available_ids:
+                raise HTTPException(status_code=400, detail="规划器模型不在当前模型资产池中")
+            settings["planner_llm_id"] = planner_llm_id
+        if req.rag_ddl_top_k is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置 DDL 召回数量")
+            rag_ddl_top_k = int(req.rag_ddl_top_k)
+            if not 1 <= rag_ddl_top_k <= 20:
+                raise HTTPException(status_code=400, detail="DDL 召回数量必须在 1 到 20 之间")
+            settings["rag_ddl_top_k"] = rag_ddl_top_k
 
         tenant.settings = settings
         db.commit()
@@ -893,5 +915,7 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
                 _connect_with_source_config(current_source, tenant_id)
 
         return {"status": "success", "message": "系统全局配置已生效！"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"配置保存失败: {str(e)}")

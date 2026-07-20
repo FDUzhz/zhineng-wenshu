@@ -52,6 +52,8 @@ def get_default_tenant_settings():
         "timeout": 30,                          # SQL 执行超时（秒）
         "saved_llms": env_llm_config["saved_llms"],
         "default_llm_id": env_llm_config["default_llm_id"],
+        "planner_llm_id": "",                  # 复杂查询规划器模型（空值时复用当前问答模型）
+        "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
         "rbac_policies": {

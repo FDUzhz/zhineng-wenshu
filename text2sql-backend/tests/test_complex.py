@@ -2,6 +2,7 @@
 测试复杂查询引擎：拓扑排序、调度逻辑（纯逻辑，不调 LLM）。
 """
 import pytest
+from unittest.mock import MagicMock
 from routers.complex_engine import ComplexQueryEngine
 
 
@@ -75,6 +76,38 @@ class TestDispatchTopology:
         engine = _make_engine()
         batches = engine.dispatch([])
         assert batches == []
+
+
+def test_plan_uses_dedicated_planner_model():
+    main_client = MagicMock()
+    planner_client = MagicMock()
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content=(
+        '{"is_complex": false, "reason": "单条 SQL 可完成", "estimated_sub_queries": 1}'
+    )))]
+    planner_client.chat.completions.create.return_value = response
+
+    engine = ComplexQueryEngine(
+        tenant_vn=None,
+        llm_client=main_client,
+        llm_model="main-model",
+        planner_llm_client=planner_client,
+        planner_llm_model="fast-planner-model",
+        tenant_settings={},
+        dialect="sqlite",
+        isolation_customer_id=None,
+        tenant_id="test",
+        username="test",
+        active_db_name="test",
+        selected_llm_id="test",
+    )
+
+    result = engine.plan("统计本月订单数")
+
+    assert result["is_complex"] is False
+    planner_client.chat.completions.create.assert_called_once()
+    assert planner_client.chat.completions.create.call_args.kwargs["model"] == "fast-planner-model"
+    main_client.chat.completions.create.assert_not_called()
 
 
 def _make_engine():
