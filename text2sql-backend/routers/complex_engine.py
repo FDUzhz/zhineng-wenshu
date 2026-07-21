@@ -24,6 +24,7 @@ from schemas.payloads import SubTaskResult
 from routers.chat import (
     run_sql_generation_pipeline,
     ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
+    add_token_usage, extract_llm_token_usage, new_token_usage,
 )
 from services.rag_retriever import (
     hybrid_retrieve_ddl,
@@ -172,6 +173,7 @@ class ComplexQueryEngine:
         self.active_db_name = active_db_name
         self.selected_llm_id = selected_llm_id
         self.sub_task_prompt_base = sub_task_prompt_base
+        self.token_usage = new_token_usage()
         # 语料缓存：在 run() 生命周期内惰性加载一次，避免每个子任务重复读取
         self._ddl_corpus_cache: list[str] | None = None
         self._keyword_docs_cache: list[str] | None = None
@@ -204,7 +206,12 @@ class ComplexQueryEngine:
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
             )
-            return resp.choices[0].message.content.strip()
+            content = resp.choices[0].message.content.strip()
+            add_token_usage(
+                self.token_usage,
+                extract_llm_token_usage(resp, prompt, content, active_model),
+            )
+            return content
         except Exception as e:
             raise RuntimeError(f"LLM 调用失败: {str(e)}")
 
@@ -655,6 +662,7 @@ class ComplexQueryEngine:
                 "error": pipeline_result["error"],
                 "elapsed_time": elapsed,
                 "thought_process": thought_process,
+                "token_usage": pipeline_result.get("token_usage") or {},
                 "timings": pipeline_result.get("timings") or [],
                 "sql_generation_prompt": task_prompt,
                 "matched_rules": top_rules,
@@ -673,7 +681,7 @@ class ComplexQueryEngine:
             "error": None,
             "elapsed_time": elapsed,
             "thought_process": thought_process,
-            "token_usage": {"user": 0, "ai": 0},
+            "token_usage": pipeline_result.get("token_usage") or {},
             "timings": pipeline_result.get("timings") or [],
             "sql_generation_prompt": task_prompt,
             "matched_rules": top_rules,
@@ -954,4 +962,5 @@ class ComplexQueryEngine:
             "sub_results": [SubTaskResult(**r) for r in all_results],
             "total_elapsed_time": round(total_elapsed, 4),
             "plan_reason": plan_result["reason"],
+            "token_usage": self.token_usage,
         }

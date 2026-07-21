@@ -88,6 +88,85 @@ def get_token_count(text: str, model="gpt-3.5-turbo"):
     return len(encoding.encode(str(text)))
 
 
+def _as_int_token(value) -> int | None:
+    """Return token values from SDK/model objects without trusting mock objects."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value))
+    return None
+
+
+def new_token_usage() -> dict:
+    """Create a token usage accumulator compatible with the existing frontend."""
+    return {
+        "user": 0,
+        "ai": 0,
+        "prompt": 0,
+        "completion": 0,
+        "total": 0,
+        "estimated": False,
+    }
+
+
+def merge_token_usage(*usages: dict | None) -> dict:
+    """Merge multiple token usage dictionaries."""
+    merged = new_token_usage()
+    for usage in usages:
+        if not usage:
+            continue
+        for key in ("user", "ai", "prompt", "completion", "total"):
+            merged[key] += _as_int_token(usage.get(key)) or 0
+        merged["estimated"] = bool(merged["estimated"] or usage.get("estimated"))
+    if not merged["total"]:
+        merged["total"] = merged["prompt"] + merged["completion"]
+    if not merged["ai"]:
+        merged["ai"] = merged["completion"]
+    return merged
+
+
+def add_token_usage(target: dict, usage: dict | None):
+    """Accumulate token usage in-place."""
+    merged = merge_token_usage(target, usage)
+    target.clear()
+    target.update(merged)
+
+
+def extract_llm_token_usage(response, prompt: str, content: str, model: str) -> dict:
+    """
+    Extract token usage from an LLM response, falling back to tiktoken estimates.
+
+    OpenAI-compatible providers do not always return usage, especially in tests
+    or proxy deployments. The fallback keeps accounting non-zero and explicit.
+    """
+    usage_obj = getattr(response, "usage", None)
+    prompt_tokens = _as_int_token(getattr(usage_obj, "prompt_tokens", None)) if usage_obj else None
+    completion_tokens = _as_int_token(getattr(usage_obj, "completion_tokens", None)) if usage_obj else None
+    total_tokens = _as_int_token(getattr(usage_obj, "total_tokens", None)) if usage_obj else None
+    estimated = False
+
+    if prompt_tokens is None:
+        prompt_tokens = get_token_count(prompt or "", model)
+        estimated = True
+    if completion_tokens is None:
+        completion_tokens = get_token_count(content or "", model)
+        estimated = True
+    if total_tokens is None:
+        total_tokens = prompt_tokens + completion_tokens
+        estimated = True
+
+    return {
+        "user": 0,
+        "ai": completion_tokens,
+        "prompt": prompt_tokens,
+        "completion": completion_tokens,
+        "total": total_tokens,
+        "estimated": estimated,
+    }
+
+
 def init_audit_db():
     """
     初始化审计日志数据库。
@@ -841,6 +920,7 @@ def review_sql_syntax_with_llm(
     ddl: str | None = None,
     question: str = "",
     matched_rules: list[str] | None = None,
+    token_usage_tracker: dict | None = None,
 ) -> dict:
     """
     由 LLM 审查已通过技术校验的最终 SQL。
@@ -913,9 +993,12 @@ def review_sql_syntax_with_llm(
             temperature=0
         )
         content = (resp.choices[0].message.content or "").strip()
+        call_usage = extract_llm_token_usage(resp, review_prompt, content, model)
+        if token_usage_tracker is not None:
+            add_token_usage(token_usage_tracker, call_usage)
         json_match = re.search(r'\{.*\}', content, re.DOTALL)
         if not json_match:
-            return {"passed": False, "sql": sql, "reason": "语法审查返回非 JSON"}
+            return {"passed": False, "sql": sql, "reason": "语法审查返回非 JSON", "token_usage": call_usage}
 
         payload = json.loads(json_match.group())
         reviewed_sql = strip_sql_fence(payload.get("sql") or sql)
@@ -929,7 +1012,7 @@ def review_sql_syntax_with_llm(
         reason = str(payload.get("reason") or "")
 
         checks = payload.get("checks") if isinstance(payload.get("checks"), dict) else {}
-        return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason, "checks": checks}
+        return {"passed": bool(passed), "sql": reviewed_sql, "reason": reason, "checks": checks, "token_usage": call_usage}
     except Exception as e:
         return {"passed": False, "sql": sql, "reason": f"语义审查异常: {str(e)}", "checks": {}}
 
@@ -943,6 +1026,7 @@ def repair_sql_with_validation_error(
     original_question: str = "",
     ddl: str | None = None,
     matched_rules: list[str] | None = None,
+    token_usage_tracker: dict | None = None,
 ) -> dict:
     """
     Ask the LLM to repair a SQL statement using the real database validation error.
@@ -998,9 +1082,12 @@ def repair_sql_with_validation_error(
             temperature=0,
         )
         content = (resp.choices[0].message.content or "").strip()
+        call_usage = extract_llm_token_usage(resp, repair_prompt, content, model)
+        if token_usage_tracker is not None:
+            add_token_usage(token_usage_tracker, call_usage)
         json_match = re.search(r'\{.*\}', content, re.DOTALL)
         if not json_match:
-            return {"repaired": False, "sql": sql, "reason": "SQL 修复返回非 JSON"}
+            return {"repaired": False, "sql": sql, "reason": "SQL 修复返回非 JSON", "token_usage": call_usage}
 
         payload = json.loads(json_match.group())
         repaired_sql = strip_sql_fence(payload.get("sql") or sql)
@@ -1013,6 +1100,7 @@ def repair_sql_with_validation_error(
             "repaired": bool(repaired),
             "sql": repaired_sql,
             "reason": str(payload.get("reason") or ""),
+            "token_usage": call_usage,
         }
     except Exception as e:
         return {"repaired": False, "sql": sql, "reason": f"SQL 修复异常: {str(e)}"}
@@ -1344,7 +1432,14 @@ def run_sql_generation_pipeline(
             "chart_suggestion": str,
             "thought_process": str,
             "error": str | None,
-            "token_usage": {"user": int, "ai": int},
+            "token_usage": {
+                "user": int,        # 用户气泡文本 token
+                "ai": int,          # LLM completion token 总量
+                "prompt": int,      # LLM prompt token 总量
+                "completion": int,  # LLM completion token 总量
+                "total": int,       # LLM prompt + completion token 总量
+                "estimated": bool,  # provider 未返回 usage 时是否使用 tiktoken 估算
+            },
             "is_pseudo_sql": bool,
             "pseudo_message": str | None,
         }
@@ -1356,6 +1451,7 @@ def run_sql_generation_pipeline(
     last_failure_reason = ""
     _p = on_progress or (lambda stage, msg: None)
     timings = []
+    token_usage = new_token_usage()
 
     def record_timing(stage: str, start_time: float, **detail):
         timings.append({
@@ -1456,6 +1552,10 @@ def run_sql_generation_pipeline(
                     prompt_chars=len(task_query or ""),
                 )
                 raw_response = resp.choices[0].message.content
+                add_token_usage(
+                    token_usage,
+                    extract_llm_token_usage(resp, task_query, raw_response, llm_model),
+                )
 
                 # 1. 提取 <think> 标签（深度思考过程）
                 thought_match = re.search(r'<think>(.*?)</think>', raw_response, re.DOTALL | re.IGNORECASE)
@@ -1496,7 +1596,7 @@ def run_sql_generation_pipeline(
                     "chart_suggestion": "text_only",
                     "thought_process": thought_process,
                     "error": error_msg,
-                    "token_usage": {"user": 0, "ai": 0},
+                    "token_usage": token_usage.copy(),
                     "is_pseudo_sql": False,
                     "pseudo_message": None,
                     "timings": timings,
@@ -1512,7 +1612,7 @@ def run_sql_generation_pipeline(
                 "chart_suggestion": "text_only",
                 "thought_process": thought_process,
                 "error": f"触发 AI 拦截与反问: {pseudo_msg}",
-                "token_usage": {"user": 0, "ai": 0},
+                "token_usage": token_usage.copy(),
                 "is_pseudo_sql": True,
                 "pseudo_message": pseudo_msg,
                 "timings": timings,
@@ -1563,6 +1663,7 @@ def run_sql_generation_pipeline(
                     original_question=question,
                     ddl=(ddl or "") + precise_ddl_supplement,
                     matched_rules=matched_rules,
+                    token_usage_tracker=token_usage,
                 )
                 record_timing(
                     "pipeline.llm_repair_sql",
@@ -1641,6 +1742,7 @@ def run_sql_generation_pipeline(
                 ddl=ddl,
                 question=question,
                 matched_rules=matched_rules,
+                token_usage_tracker=token_usage,
             )
             record_timing(
                 "pipeline.llm_review_sql",
@@ -1740,7 +1842,7 @@ def run_sql_generation_pipeline(
             "chart_suggestion": "text_only",
             "thought_process": thought_process,
             "error": last_failure_reason or f"所有 {max_rounds} 轮均失败",
-            "token_usage": {"user": 0, "ai": 0},
+            "token_usage": token_usage.copy(),
             "is_pseudo_sql": False,
             "pseudo_message": None,
             "timings": timings,
@@ -1763,7 +1865,7 @@ def run_sql_generation_pipeline(
         "chart_suggestion": chart,
         "thought_process": thought_process,
         "error": None,
-        "token_usage": {"user": 0, "ai": 0},
+        "token_usage": token_usage.copy(),
         "is_pseudo_sql": False,
         "pseudo_message": None,
         "timings": timings,
@@ -1871,6 +1973,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             raise HTTPException(status_code=400, detail="系统未配置可用大模型，请联系管理员。")
 
         user_bubble_tokens = get_token_count(request.query, target_llm["model"])
+        request_token_usage = new_token_usage()
+        request_token_usage["user"] = user_bubble_tokens
         new_client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
         planner_llm_id = str(tenant_settings.get("planner_llm_id") or "").strip()
         planner_llm = next((llm for llm in saved_llms if llm.get("id") == planner_llm_id), None)
@@ -2062,6 +2166,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     temperature=0.0,
                 )
                 actual_search_query = rewrite_res.choices[0].message.content.strip()
+                add_token_usage(
+                    request_token_usage,
+                    extract_llm_token_usage(rewrite_res, rewrite_prompt, actual_search_query, target_llm["model"]),
+                )
                 query_trace.add("intent_rewrite_llm", {
                     "elapsed_ms": _elapsed_ms(rewrite_start),
                     "prompt_chars": len(rewrite_prompt or ""),
@@ -2512,7 +2620,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                                 matched_experiences=similar_items,
                             )
 
-                        total_ai_tokens = sum((r.token_usage or {}).get("ai", 0) for r in sub_results)
+                        total_complex_usage = merge_token_usage(
+                            request_token_usage,
+                            complex_result.get("token_usage") or {},
+                            *[(r.token_usage or {}) for r in sub_results],
+                        )
+                        total_complex_usage["user"] = user_bubble_tokens
                         complex_payload = add_total_elapsed({
                             "mode": "complex",
                             "title": "综合分析结果",
@@ -2523,7 +2636,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                             "suggestions": [],
                             "sub_results": [r.model_dump() for r in sub_results],
                             "thought_process": complex_result.get("thought_process", ""),
-                            "token_usage": {"user": user_bubble_tokens, "ai": total_ai_tokens},
+                            "real_usage": total_complex_usage.get("prompt", 0),
+                            "token_usage": total_complex_usage,
                         })
                         # 复杂模式不展示顶层 prompt 和规则（各子任务已独立展示）
                         complex_payload["sql_generation_prompt"] = None
@@ -2671,6 +2785,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
             # ---- 处理 CLARIFY / CHAT 伪 SQL ----
             if pipeline_result["is_pseudo_sql"]:
+                final_usage = merge_token_usage(request_token_usage, pipeline_result.get("token_usage") or {})
+                final_usage["user"] = user_bubble_tokens
                 await emit_done(add_total_elapsed({
                     "message": pipeline_result["pseudo_message"],
                     "sql": None,
@@ -2679,14 +2795,16 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     "chart_suggestion": None,
                     "suggestions": [],
                     "thought_process": pipeline_result["thought_process"],
-                    "token_usage": {"user": user_bubble_tokens, "ai": 0},
+                    "real_usage": final_usage.get("prompt", 0),
+                    "token_usage": final_usage,
                 }))
                 return
 
             # ---- 处理执行错误 ----
             if pipeline_result["error"]:
                 fail_msg = pipeline_result["error"]
-                ai_bubble_tokens = get_token_count(fail_msg, target_llm["model"])
+                final_usage = merge_token_usage(request_token_usage, pipeline_result.get("token_usage") or {})
+                final_usage["user"] = user_bubble_tokens
                 log_sql_failure_sample(
                     tenant_id=tenant_id,
                     username=username,
@@ -2707,7 +2825,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     "chart_suggestion": "text_only",
                     "suggestions": [],
                     "thought_process": pipeline_result["thought_process"],
-                    "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens},
+                    "real_usage": final_usage.get("prompt", 0),
+                    "token_usage": final_usage,
                 }))
                 return
 
@@ -2732,7 +2851,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         title = "数据洞察"
         actual_model = target_llm["model"]
         real_prompt_tokens = 0
-        ai_bubble_tokens = 0
+        formatting_token_usage = new_token_usage()
 
         formatting_start = time.time()
         formatting_skipped = not json_data
@@ -2791,8 +2910,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                     temperature=tenant_settings.get("temperature", 0.1),
                 )
 
-                real_prompt_tokens = getattr(response.usage, "prompt_tokens", 0)
-                ai_bubble_tokens = getattr(response.usage, "completion_tokens", 0)
+                formatting_token_usage = extract_llm_token_usage(
+                    response,
+                    llm_prompt,
+                    response.choices[0].message.content or "",
+                    target_llm["model"],
+                )
+                real_prompt_tokens = formatting_token_usage.get("prompt", 0)
                 print(f"[Token 探针] 本次发送上下文真实消耗: {real_prompt_tokens} Tokens")
 
                 json_str = re.search(r'\{.*\}', response.choices[0].message.content, re.DOTALL)
@@ -2842,6 +2966,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             print(f"日志记录流程异常: {log_err}")
 
         # ---- 发送最终结果 ----
+        final_token_usage = merge_token_usage(
+            request_token_usage,
+            pipeline_result.get("token_usage") if "pipeline_result" in locals() else {},
+            formatting_token_usage,
+        )
+        final_token_usage["user"] = user_bubble_tokens
         await emit_done(add_total_elapsed({
             "title": title,
             "message": message,
@@ -2850,9 +2980,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "chart_suggestion": chart_suggestion,
             "suggestions": suggestions,
             "actual_model": actual_model,
-            "real_usage": real_prompt_tokens,
+            "real_usage": final_token_usage.get("prompt", 0),
             "thought_process": thought_process,
-            "token_usage": {"user": user_bubble_tokens, "ai": ai_bubble_tokens}
+            "token_usage": final_token_usage
         }))
         return
 
