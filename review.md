@@ -1,234 +1,414 @@
-# Text2SQL 业务知识与表结构检索代码审查报告
+# 代码审查与 DDL 缺陷分析报告
 
-**审查范围**：`text2sql-backend/routers/chat.py` 及其关联模块的 TEXT2SQL 问答流程  
-**审查重点**：业务知识检索、表结构（DDL）检索相关的 BUG 与潜在问题
-
----
-
-## 🔴 严重问题
-
-### 1. `extract_table_names_from_ddl` 无法处理 schema-qualified 表名，导致 DDL 去重错误丢失表结构
-
-**位置**：`text2sql-backend/services/rag_retriever.py:180-192`
-
-```python
-r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?"
-```
-
-**问题描述**：
-该正则只能匹配单个标识符。如果 DDL 语句为 `CREATE TABLE db.my_table (...)`，提取结果会是 `db` 而非 `my_table`。
-
-**影响**：
-`hybrid_retrieve_ddl` 中的 `seen_tables` 去重逻辑会基于错误的表名去重。如果多个表属于同一个 schema（如 `db.users` 和 `db.orders`），都会被误认为表名 `db`，导致**仅保留第一个 DDL，其余表结构被静默丢弃**，最终生成 SQL 时因缺少关键表结构而出错。
-
-**修复建议**：
-修改正则表达式以支持 `schema.table` 格式，或在提取后统一调用 `_normalize_sql_table_name` 逻辑处理带点号的表名。
+> 审查日期：2026-07-01
+> 审查范围：git diff 改动 + DDL 文件 + 评估报告交叉分析
 
 ---
 
-### 2. 复杂引擎子任务 DDL 检索未使用混合检索增强，召回质量显著降级
+## 第一部分：代码审查（Git Diff 改动）
 
-**位置**：`text2sql-backend/routers/complex_engine.py:530`
+审查文件：
+- `text2sql-backend/core/settings.py`
+- `text2sql-backend/core/vanna_custom.py`
+- `text2sql-backend/routers/chat.py`
+- `text2sql-backend/routers/database.py`
+- `text2sql-backend/services/rag_retriever.py`
+- `text2sql-frontend/src/config.js`
+- `text2sql-frontend/vite.config.js`
+
+### 🔴 严重 Bug
+
+#### 1. `domain_prompt` 硬编码了特定租户的表名和业务规则
+
+**文件**: `text2sql-backend/routers/chat.py:1838-1845`
 
 ```python
-related_ddl = self.tenant_vn.get_related_ddl(query) or ""
+domain_prompt = """
+【专属业务逻辑防坑指南（极其重要）】
+1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件...
+2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时...
+3. 首购判定红线：判断首购...必须且只能通过 `fls_firstbuy_member` 表...
+4. 积分与余额口径：...去 `mka_integraldetails` 表按 `PointType`...
+5. 【复杂嵌套与别名红线】：...
+"""
 ```
 
-**问题描述**：
-`chat.py` 主流程中使用了 `hybrid_retrieve_ddl`（向量 + 关键词混合检索）来增强 DDL 召回：
+**问题**：这段 prompt 之前叫"蜂铃系统专属业务逻辑防坑指南"，改名去掉了"蜂铃系统"字样但内容完全没变。`afe_activity_record`、`afe_activity`、`mka_memberses`、`fls_firstbuy_member`、`mka_integraldetails` 这些表名对**所有租户**都会注入到 prompt 中。如果有租户连接的是完全不同的数据库，LLM 会被这些无关规则误导。
 
-```python
-vector_related_ddl = tenant_vn.get_related_ddl(actual_search_query)
-ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
-related_ddl = hybrid_retrieve_ddl(
-    query=actual_search_query,
-    vector_ddl=vector_related_ddl or "",
-    ddl_corpus=ddl_corpus,
-    max_items=8,
-)
-```
+**影响**：多租户场景下，非蜂铃系统的租户会得到错误的 SQL 生成指导，尝试引用不存在的表和字段。
 
-但 `complex_engine.py` 的 `execute_single_sub_task` **直接调用原始的 Vanna 向量检索**，没有关键词 fallback 和混合重排序。
-
-**影响**：
-当向量检索召回不足时（尤其是问题表述与 DDL 文本语义差异较大时），子任务可用的表结构会远少于主流程，导致 SQL 生成质量下降，甚至出现"猜表猜字段"的情况。
-
-**修复建议**：
-在 `complex_engine.py` 中复用 `hybrid_retrieve_ddl`，传入 `ddl_corpus` 做混合检索增强。
+**建议**：将 `domain_prompt` 也改为从向量库中的 documentation 训练数据动态检索获得，或至少从租户配置中按需加载。
 
 ---
 
-### 3. 复杂引擎子任务缺失规则表名强校验
+#### 2. `_supplemental_tables` 过滤条件过于激进，会漏掉合法表名
 
-**位置**：`text2sql-backend/routers/complex_engine.py:561-576`
+**文件**: `text2sql-backend/routers/chat.py:1943`
 
 ```python
-pipeline_result = run_sql_generation_pipeline(
-    # ...
-    forced_table_candidates=None,  # <-- 未传入
-    # ...
-)
+if len(_t) > 4 and "_" in _t:
+    _supplemental_tables.add(_t.lower())
 ```
 
-**问题描述**：
-`chat.py` 主流程会根据命中的强规则（含"必须/只能/务必"等词）提取 `forced_table_candidates`，并传入 `run_sql_generation_pipeline` 进行表名校验。但复杂引擎的子任务**完全没有传入此参数**。
+**问题**：这个过滤条件要求表名长度 > 4 且必须包含下划线。以下合法表名会被**排除**：
+- `users`、`orders`、`items`、`logs`、`sales`（无下划线）
+- `user`、`item`、`log`、`tag`、`msg`（长度 ≤ 4）
 
-**影响**：
-如果业务规则强制要求"必须使用 `fls_firstbuy_member` 表判断首购"，子任务生成的 SQL 若使用了错误的表（如 `mka_memberses`），**不会被拦截**，直接通过校验执行，产生数据口径错误。
+**影响**：如果规则文档中用反引号标注了 `users` 表，但由于缺少下划线被过滤掉，那么这个表不会被补充到 DDL 检索中，导致语义鸿沟问题依然存在。
 
-**修复建议**：
-将主流程中提取的 `forced_table_candidates` 也传入复杂引擎的 `run_sql_generation_pipeline` 调用中。
+**建议**：改为更宽松的过滤：
+```python
+if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', _t) and len(_t) >= 2:
+    _supplemental_tables.add(_t.lower())
+```
 
 ---
 
-### 4. `tenant_vn.get_related_documentation` 临时替换存在并发竞争风险
+### 🟡 中等问题
 
-**位置**：`text2sql-backend/routers/chat.py:1711-1737`、`2232-2233`
+#### 3. `filter_similar_sql_items` 在 DDL 为空时不过滤任何 SQL 示例
+
+**文件**: `text2sql-backend/services/rag_retriever.py:372-373`
 
 ```python
-original_get_docs = tenant_vn.get_related_documentation
-# ...
-tenant_vn.get_related_documentation = filtered_get_docs
-try:
-    # ...
-finally:
-    tenant_vn.get_related_documentation = original_get_docs
+available_tables = extract_table_names_from_ddl(current_ddl)
+if available_tables and sql_tables and not sql_tables.issubset(available_tables):
+    continue
 ```
 
-**问题描述**：
-`tenant_vn` 是**进程内单例**，所有并发请求共享同一实例。请求 A 临时替换方法后，在 `finally` 恢复前，请求 B 可能也进入此代码块，导致：
-- 请求 B 使用了请求 A 的 `filtered_get_docs`（可能捕获了错误的 `username`）
-- 请求 A 在 `finally` 中恢复时，可能把请求 B 的设置覆盖掉
+**问题**：如果 `current_ddl` 为空字符串（DDL 检索完全失败），`available_tables` 为空集合。此时条件 `available_tables and ...` 为 `False`，**所有 SQL 示例都会通过**。
 
-**影响**：
-多用户并发提问时，业务规则检索可能发生**越权泄漏**（用户 A 看到了用户 B 的个人规则 `[USER:xxx]`）或检索失效（规则过滤逻辑被意外恢复）。
+**影响**：当 DDL 检索失败时，可能注入完全不相关的 few-shot SQL 示例。虽然在 `ask_database` 中会在 DDL 为空时提前拦截（RAG 质量闸门），但如果 `filter_similar_sql_items` 被其他路径调用，仍有风险。
 
-**修复建议**：
-避免运行时 monkey-patch `tenant_vn`。应通过依赖注入或上下文对象传递增强后的检索逻辑，例如在 `ComplexQueryEngine` 中显式传入 `filtered_get_docs` 函数而非修改实例方法。
+**建议**：当 `available_tables` 为空时，至少检查 `_sql_looks_cross_dialect`。
 
 ---
 
-## 🟡 中等问题
+#### 4. `get_similar_question_sql` 被调用了两次
 
-### 5. 关键词语料缓存每次请求重复加载，性能开销大
+**文件**: `text2sql-backend/routers/chat.py:1928-1934, 2160-2167`
 
-**位置**：`text2sql-backend/routers/chat.py:1715-1734`
-
-```python
-def filtered_get_docs(*args, **kwargs):
-    nonlocal keyword_docs_cache
-    # ...
-    if keyword_docs_cache is None:
-        keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username)
-```
-
-**问题描述**：
-`keyword_docs_cache` 是 `filtered_get_docs` 闭包的局部变量。**每次请求都会创建新的闭包**，因此 `keyword_docs_cache` 永远是 `None`，`_load_keyword_docs_from_training_data` 会被反复执行。在复杂引擎场景下，`get_related_documentation` 会被调用多次，进一步放大性能问题。
-
-**影响**：
-每次问答都会全量读取 ChromaDB/训练数据，增加 I/O 和内存开销，尤其在大规模知识库下响应延迟明显增加。
-
-**修复建议**：
-将 `_load_keyword_docs_from_training_data` 的缓存提升到请求级别（如 `_run_impl` 局部变量传入），或使用 `functools.lru_cache` / 租户级缓存字典。
+第一次在 DDL 检索前（用于提取 supplemental tables），第二次在 DDL 检索后（用于 few-shot 示例）。虽然有缓存，但如果缓存 TTL 极短或有并发问题，两次调用可能返回不同结果。
 
 ---
 
-### 6. `hybrid_retrieve_rule_docs` 硬编码 score 阈值可能过滤掉有效关键词文档
+#### 5. PostgreSQL schema 硬编码为 `'public'`
 
-**位置**：`text2sql-backend/services/rag_retriever.py:278`
+**文件**: `text2sql-backend/routers/database.py:100, 633`
 
 ```python
-return [doc for score, doc in reranked if score >= 3][:max_items]
+# _fetch_table_comment_map
+WHERE n.nspname = 'public' AND c.relname IN (...)
+# get_database_tables
+WHERE t.table_schema = 'public' AND t.table_type IN (...)
 ```
 
-**问题描述**：
-`score >= 3` 的阈值对于短查询过于严格。例如用户问"首购人数"：
-- `_build_query_match_terms` 可能只提取到 `首购`、`人数`
-- 某个规则包含"首购判定必须使用 `fls_firstbuy_member` 表"
-- 关键词匹配得分可能只有 2 分（`首购` 命中 1 次，长度 2）
-- 该文档会被过滤掉，即使它包含关键业务规则
-
-虽然向量检索的文档有 +8 分保底，但**纯关键词补充召回的文档容易被误杀**。
-
-**影响**：
-部分应被召回的关键业务规则（尤其是向量检索未命中、但关键词可匹配的规则）会被静默丢弃。
-
-**修复建议**：
-将 `score >= 3` 改为可配置参数（如 `MIN_RULE_SCORE`），或根据查询长度/term 数量动态调整阈值。
+**问题**：不支持多 schema 部署的 PostgreSQL 数据库。
 
 ---
 
-### 7. 租户隔离条件提取范围过大，可能误解析 prompt 中的非 DDL 文本
+### 🟢 低风险问题
 
-**位置**：`text2sql-backend/routers/chat.py:1126-1127`
+#### 6. `_build_table_ddl_map` 未知表名兜底逻辑
+
+**文件**: `text2sql-backend/routers/database.py:202-206`
 
 ```python
-if enable_isolation_injection and isolation_customer_id and "CREATE TABLE" in (full_prompt or "").upper():
-    isolation_eligible_tables = extract_tables_with_column_from_ddl(full_prompt)
+else:
+    table_dict[target_t] = []  # 为意外表创建新条目
 ```
 
-**问题描述**：
-`full_prompt` 是整个 LLM prompt（含指令、业务规则、DDL）。如果业务规则或指令中恰好包含 `CREATE TABLE` 字样（例如规则文档提到"禁止 CREATE TABLE"），`extract_tables_with_column_from_ddl` 会尝试从整个 prompt 中解析 DDL 块。
+如果 database 对表名做了大小写转换，可能导致最终 DDL 映射 key 不匹配。
 
-虽然 `create_pattern` 要求匹配 `CREATE TABLE ... (` 格式，但如果指令文本中恰好有类似格式，可能被误解析为 DDL，导致**错误的表被认定为包含 CustomerId**，进而被错误注入隔离条件。
+#### 7. `db_name` 提取逻辑在多冒号场景下脆弱
 
-**影响**：
-某些不含 `CustomerId` 的表可能被误判为含隔离列，导致 SQL 注入多余的 `CustomerId = 'xxx'` 条件，引发执行错误。
+**文件**: `text2sql-backend/routers/database.py:87`
 
-**修复建议**：
-从 `full_prompt` 中提取改为从已确定的 `related_ddl` 中精确提取，或增加更严格的 DDL 格式校验。
+```python
+db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
+```
+
+`split(":")[-1]` 在多冒号情况下只取最后一段，实践中极少发生。
+
+#### 8. `DisabledBgeEmbeddingFunction` 错误提示中文硬编码
+
+**文件**: `text2sql-backend/core/vanna_custom.py:43-46`
+
+国际化部署时需要修改。
 
 ---
 
-### 8. 强制刷新时向量删除逻辑存在误删风险
+### ✅ 确认安全的改进
 
-**位置**：`text2sql-backend/routers/chat.py:2059-2062`
+以下改动经审查确认无问题：
 
-```python
-sql_docs = training_data[training_data['training_data_type'] == 'sql']
-for index, row in sql_docs.iterrows():
-    if actual_search_query in row['question']:
-        tenant_vn.remove_training_data(id=row['id'])
-```
-
-**问题描述**：
-使用子串匹配 `actual_search_query in row['question']`。如果 `actual_search_query` 是"会员数量"，而训练数据中有一条问题是"查询**会员数量**和销售额"，后者会被**误删**。
-
-**影响**：
-强制刷新时会意外删除不相关的历史训练数据，破坏知识库的完整性。
-
-**修复建议**：
-使用精确匹配或设置相似度阈值（如编辑距离 < 0.1），而非简单的子串包含判断。
+1. **`_sql_literal` 替代直接 f-string 拼接** — 修复了潜在的 SQL 注入风险
+2. **ClickHouse 表注释读取** — 从 `''` 改为 `comment` 列
+3. **BGE 模型优雅降级** — 离线环境不会 crash
+4. **`_with_temp_env` 环境变量管理** — 正确恢复原始值
+5. **表注释规范化 `_normalize_db_comment`** — 正确处理 NaN/None/null
+6. **ClickHouse 时间函数 prompt 规范** — 函数名一致正确（`subtractMonths`/`subtractDays`）
 
 ---
 
-## 🟢 低风险/优化项
+## 第二部分：DDL 缺陷分析（结合评估报告）
 
-### 9. `similar_sql_hint` 未参与缓存 key 构建
+评估报告样本：`test/evaluation_report_quick_clusters.csv`（32 个失败用例）
+DDL 来源：`doc/data_asset_schemas_1782876932722.sql`
 
-**位置**：`text2sql-backend/routers/chat.py:2137`
+### 评估结果根因分布
 
-```python
-full_prompt=final_query + similar_sql_hint,
-```
-
-**问题描述**：
-`question_cache_key` 只基于 `(tenant_id, db_name, llm_id, question)`，未包含 `similar_sql_hint`。如果 RAG 相似问题召回结果不同（比如新训练了 SQL 示例），缓存中命中的旧 SQL 可能基于不同的 few-shot 上下文生成。
-
-**修复建议**：
-若需严格保证 few-shot 一致性，可将 `similar_sql_hint` 的 hash 加入缓存 key；或接受缓存带来的 slight inconsistency（通常可接受）。
+| 根因分类 | 数量 | 占比 |
+|---------|------|------|
+| AI 用错表 | 14 | 43.8% |
+| 输出字段缺失 | 9 | 28.1% |
+| RAG 召回缺表 | 8 | 25.0% |
+| 基准SQL失败 | 1 | — |
 
 ---
 
-## 修复优先级建议
+### 🔴 严重问题：表级注释缺失或歧义（导致 RAG 无法命中、AI 选错表）
 
-| 优先级 | 问题 | 理由 |
-|--------|------|------|
-| **P0** | 问题 1：DDL 表名正则缺陷 | 直接导致表结构丢失，SQL 生成错误 |
-| **P0** | 问题 4：并发竞争风险 | 数据安全（规则越权）+ 多用户稳定性 |
-| **P1** | 问题 2：复杂引擎 DDL 检索降级 | 复杂问题场景下 SQL 准确率显著下降 |
-| **P1** | 问题 3：复杂引擎缺失规则校验 | 业务规则约束失效，数据口径风险 |
-| **P1** | 问题 5：关键词语料重复加载 | 性能瓶颈，影响用户体验 |
-| **P2** | 问题 6：硬编码 score 阈值 | 部分规则召回不全 |
-| **P2** | 问题 7：隔离条件提取范围过大 | 偶发性 SQL 注入错误 |
-| **P2** | 问题 8：强制刷新误删 | 知识库数据完整性风险 |
+#### 1. 5 张表完全没有 COMMENT
+
+| 表名 | 影响题目 |
+|------|---------|
+| `lgs_client_instoreorderdetails` | Q-W01, W02, P03 |
+| `lgs_clientallocationdetails` | Q-W01, W02, W04, P03 |
+| `lgs_clientexitstoreorderdetails` | Q-W01, W02, W06 |
+| `lgs_clientoutstoreorderdetails` | Q-W01, W02, W06, W07, W09 |
+| `lgs_allocationdetails` | Q-W04 |
+
+**问题**：这些表在 RAG 向量检索阶段完全无法靠语义匹配到。建议补充：
+
+```sql
+-- lgs_client_instoreorderdetails  COMMENT '经销商入库明细表（按月份+经销商+产品维度）'
+-- lgs_clientallocationdetails     COMMENT '经销商调拨明细表（记录经销商之间产品调拨的收发双方和数量）'
+-- lgs_clientexitstoreorderdetails COMMENT '经销商退货/退库明细表（按月份+经销商+产品维度）'
+-- lgs_clientoutstoreorderdetails  COMMENT '经销商出库明细表（按月份+经销商+产品维度）'
+-- lgs_allocationdetails           COMMENT '仓库调拨明细表（记录仓库之间产品调拨的收发双方和数量）'
+```
+
+---
+
+#### 2. `lgs_fakeqrecs` vs `afe_scanqrcode_record` 语义混淆（导致 4+ 题全错）
+
+这是**最严重**的 DDL 语义问题。
+
+| 表 | 当前 COMMENT | 问题 |
+|----|-------------|------|
+| `lgs_fakeqrecs` | `'防伪码查询记录表'` | 基本清晰 |
+| `afe_scanqrcode_record` | `'扫码记录表（关联 afe_activity.ActivityId）'` | **误导性极强** |
+
+**受影响题目**：Q-S02, S03, S04, S06（全部选错表 — 标准答案需 `lgs_fakeqrecs`，AI 选了 `afe_scanqrcode_record`）
+
+**根因分析**：
+
+1. 用户问"防伪码查询"，`afe_scanqrcode_record` 的 `QrcodeType` 枚举值含 `'AntiFake=防伪码'`，还有 `IsFleeing`（窜货），LLM 优先联想该表
+2. `lgs_fakeqrecs` 的字段以 `F` 前缀开头（`FantiFakeBar`、`FQryStatus`、`FQryType`），这是 C# 遗留命名，LLM 不熟悉
+3. `FQryStatus` 注释 `窜货状态: 1=未窜货, 2=窜货, 3=未知` — 列名叫"查询状态"但注释却说"窜货状态"，自相矛盾
+4. 两表都有 `IsFleeing`（窜货），含义重叠但业务边界不清晰
+
+**建议修复**：
+
+- `afe_scanqrcode_record` COMMENT 改为：
+  ```
+  '营销扫码记录表 — 消费者扫码参与营销活动/积分的记录，非防伪码查询。防伪码查询请使用 lgs_fakeqrecs'
+  ```
+
+- `lgs_fakeqrecs.FQryStatus` 注释修正为：
+  ```
+  '查询状态: 1=首次查询, 2=多次查询, 3=冻结, 4=错误, 6=未激活'
+  ```
+  （此字段与 `QueryStatus` 存在重复，需确认业务含义后修正）
+
+- `lgs_fakeqrecs.FQryType` 补充枚举值说明
+
+---
+
+#### 3. `bis_store` 与 `mka_memberses.StoreId` 的业务边界不清晰（4 题用错表）
+
+| 题目 | 用户问法 | 标准表 | AI 选的表 |
+|------|---------|--------|----------|
+| Q-068 | 各经销商名下分别有多少家门店？ | `mka_memberses` | `bis_store` |
+| Q-070 | 哪些门店至今没有任何会员注册？ | `afe_scanqrcode_record` + `mka_memberses` | `bis_store` |
+| Q-072 | 近90天有/无扫码行为的门店各有多少？ | `afe_scanqrcode_record` + `mka_memberses` | `bis_store` |
+| Q-075 | 各经销商下门店新增情况 | `mka_memberses` | `bis_store` |
+
+**根因**：`bis_store` COMMENT `'门店主表'` 太诱人了。LLM 看到任何"门店"相关问题直接选它。但本业务系统中"门店"存在多个维度：
+
+| 表 | 门店含义 | 说明 |
+|----|---------|------|
+| `bis_store` | 组织架构中的门店注册数据 | 系统行政注册的门店 |
+| `mka_memberses.StoreId` | 会员所属门店 | 会员注册时绑定的门店 |
+| `afe_scanqrcode_record.StoreId` | 扫码发生门店 | 消费者扫码时的地理位置门店 |
+
+**建议修复**：
+
+- `bis_store` COMMENT 改为：
+  ```
+  '组织架构门店注册表 — 仅记录行政/系统层面的门店主数据。业务查询中"门店"通常指向发生过业务行为的门店，应优先使用对应业务表的StoreId字段'
+  ```
+
+- 在各业务表的门店字段上补充说明其业务含义，例如 `mka_memberses.StoreId` 注释补充 `此字段代表会员注册/绑定的门店，可用于按门店统计会员数`
+
+---
+
+### 🟡 中等问题：列级注释误导或缺失
+
+#### 4. `lgs_clientstock` 字段注释与字段名矛盾
+
+```sql
+MonthAllocationStoreNum Nullable(Int32) -- 期末库存,
+MonthEndStock Nullable(Int32) -- 盘点库存,
+ChangedStock Nullable(String) -- 实际库存,
+```
+
+**问题**：
+
+| 字段 | 字段名含义 | 注释 |
+|------|-----------|------|
+| `MonthAllocationStoreNum` | 本月调拨数 | `期末库存` |
+| `MonthEndStock` | 月末库存 | `盘点库存` |
+| `ChangedStock` | 变更库存 | `实际库存` |
+
+三个字段的注释与字段名之间存在矛盾。LLM 无法判断哪个字段才是真正的"期末库存"、"当前库存"。评估中 Q-P02、W08 等题目受此影响。
+
+**建议**：修正注释以匹配实际字段含义，例如：
+
+```sql
+MonthAllocationStoreNum Nullable(Int32) -- 本月调拨/分配数量,
+MonthEndStock Nullable(Int32) -- 月末库存（期末库存），当前库存请用此字段,
+ChangedStock Nullable(String) -- 库存变更记录（文本），非数值字段,
+```
+
+---
+
+#### 5. `mka_integraldetails` 收支判断有两个维度
+
+```sql
+Points Nullable(Int32) -- 积分值(正=收入, 负=支出),
+PointType Nullable(Int32) -- 积分类型: 0=收入(扫码积分), 1=支出(积分兑换),
+```
+
+**问题**：两个字段都能判断收入/支出，但用的是不同的体系（数值正负号 vs 枚举值）。标准 SQL 用 `PointType`，但 LLM 可能用 `Points > 0` 来判断，导致统计范围不一致（Q-050 受影响）。
+
+**建议**：在 `Points` 注释中明确说明：
+```
+积分值(正=收入, 负=支出) — 注意：若需区分收入/支出类型应优先使用 PointType 枚举，而非正负号判断
+```
+
+---
+
+#### 6. `lgs_clientallocationdetails` 与 `lgs_allocationdetails` 无法区分
+
+| 表 | COMMENT（当前） | 实际业务含义 |
+|----|----------------|-------------|
+| `lgs_clientallocationdetails` | **无** | 经销商之间的调拨 |
+| `lgs_allocationdetails` | **无** | 仓库之间的调拨 |
+
+**问题**：两张表都没有 COMMENT，字段结构极其相似（`BillDate`、`BatchCode`、`GoodsCode`、`FactNum`...）。唯一的区别是前者用 `ClientId/OutClientId`（经销商维度），后者用 `DepotId/OutDepotId`（仓库维度）。LLM 在 Q-W04（仓库调拨）时无法确定该选哪个。
+
+**建议**：
+```sql
+-- lgs_clientallocationdetails  COMMENT '经销商间调拨明细表（ClientId=收货方, OutClientId=发货方）'
+-- lgs_allocationdetails        COMMENT '仓库间调拨明细表（DepotId=收货仓库, OutDepotId=发货仓库）'
+```
+
+---
+
+#### 7. `bis_client` 与 `lgs_clients` 都自称"经销商主表"
+
+```sql
+-- bis_client    COMMENT '经销商主表'
+-- lgs_clients   COMMENT '经销商主表（lgs端）'
+```
+
+**问题**：两个"经销商主表"，LLM 无法区分什么场景用哪个。Q-W09 中标准 SQL 用 `lgs_clients`（因为出库数据在 lgs 侧），但 AI 选了 `bis_client`。
+
+**建议**：
+```sql
+-- bis_client  COMMENT '经销商主表（营销/会员业务侧）— 用于活动、积分、会员等业务场景的经销商维度'
+-- lgs_clients COMMENT '经销商主表（物流仓储侧）— 用于库存、出入库、调拨等物流场景的经销商维度'
+```
+
+---
+
+### 🟢 低风险问题
+
+#### 8. `mka_member_ownership_record.Content` JSON 字段不透明
+
+```sql
+Content Nullable(String) -- 变更内容(JSON,含新旧渠道值)
+```
+
+Q-073 要求找"发生过归属变更的门店"，但变更详情全在 `Content` JSON 中，DDL 没有给出 JSON 结构示例。LLM 不知道里面有什么字段，评估中甚至幻觉出 `mka_orderchange` 表。
+
+**建议**：
+```sql
+Content Nullable(String) -- 变更内容(JSON)，示例: {"OldStoreId":123,"NewStoreId":456,"OldClientCode":"C001","NewClientCode":"C002"}
+```
+
+---
+
+#### 9. `mka_memberses.PromoterUserId` COMMENT 误导 JOIN 方向
+
+```sql
+PromoterUserId Nullable(Int32) -- 归属导购ID,关联Promoter表,
+```
+
+COMMENT 写"关联Promoter表"暗示 LLM 需要 JOIN 才能获取导购信息。但 Q-025 "导购名下会员"的标准答案仅用 `mka_memberses` 单表聚合即可。
+
+**建议**：
+```sql
+PromoterUserId Nullable(Int32) -- 归属导购ID，可直接按此字段 GROUP BY 统计导购名下会员数（如需导购名称等信息再关联 mka_promoters）
+```
+
+---
+
+#### 10. `lgs_clientexitstoreorderdetails` 术语"退库" = "退货"
+
+所有字段注释都用"退库"一词（C# 遗留），但业务问题是问"退货率/退货数量"。LLM 需要在"退库=退货"之间做概念映射。
+
+**建议**：在表 COMMENT 中建立术语对应：
+```
+'经销商退货/退库明细表 — 业务上"退库"="退货"，均为经销商退回产品的记录'
+```
+
+---
+
+#### 11. `mka_promoters` 积分字段重复
+
+```sql
+TotalPoints Nullable(Int32) -- 累计积分,
+TotalIntegral Nullable(Int32) -- 累计积分,
+UsePoints Nullable(Int32) -- 已用积分,
+UsedIntegral Nullable(Int32) -- 已用积分,
+```
+
+`TotalPoints`/`TotalIntegral`、`UsePoints`/`UsedIntegral` 两对字段含义相同但名称不同，LLM 不确定用哪个。
+
+---
+
+## 第三部分：改进建议汇总
+
+### P0（立即修复，影响准确率 >20%）
+
+1. **`domain_prompt` 去硬编码**：将硬编码的业务规则迁移到向量知识库 documentation
+2. **`_supplemental_tables` 过滤条件修正**：改为宽松的正则匹配
+3. **`afe_scanqrcode_record` COMMENT 修正**：明确标注"营销扫码，非防伪码查询"
+4. **5 张 lgs 明细表补充 COMMENT**
+
+### P1（影响准确率 5-15%）
+
+5. **`bis_store` COMMENT 修正**：标注"组织架构门店注册表"并说明与业务表门店字段的关系
+6. **`lgs_clientstock` 字段注释修正**：解决字段名与注释矛盾
+7. **`bis_client`/`lgs_clients` COMMENT 区分**：明确营销侧 vs 物流侧
+8. **`lgs_clientallocationdetails`/`lgs_allocationdetails` COMMENT 区分**：经销商调拨 vs 仓库调拨
+
+### P2（改善优化）
+
+9. 补充 `mka_member_ownership_record.Content` JSON 示例
+10. 修正 `mka_memberses.PromoterUserId` COMMENT 引导方向
+11. 统一"退库/退货"术语
+12. 补充 `lgs_fakeqrecs` 字段枚举值说明

@@ -2013,7 +2013,15 @@ export default function App() {
                         校验 SQL 经验
                       </Button>
                     )}
-                    <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
+                    <Input.Search
+                      placeholder="语义检索 (如: 统计业绩最好)"
+                      allowClear
+                      onSearch={handleSearchKB}
+                      onChange={(e) => {
+                        if (!e.target.value.trim()) setSearchSqlResults(null);
+                      }}
+                      style={{ width: 280 }}
+                    />
                     <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
                   </Space>
                 </div>
