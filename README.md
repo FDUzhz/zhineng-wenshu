@@ -1,36 +1,33 @@
-# 小蜂助手 (Little Bee Assistant) - 核心技术架构与产品文档
+# 小蜂助手 (Little Bee Assistant) - 核心技术与产品文档
 
-## 快速启动 (How to Run)
+## 快速启动
 
-### 1. 准备工作
+### 1. 环境准备
 
-请确保您的开发环境中已安装以下基础依赖：
+- **Python 3.10+**
+- **Node.js 18+**
 
-* **Python 3.10+**
-* **Node.js 18+**
-* (可选) 在 `text2sql-backend` 根目录下创建 `.env` 文件，并填入大模型密钥，格式如下：
-  ```json
-  LLM='[
-    {
-        "别名":"DeepSeek V3",                 // 填写给用户看的别名
-        "model_name":"deepseek-chat",   
-        "url":"https://api.deepseek.com/v1",  // 强烈建议以 /v1 结尾，确保兼容 OpenAI 官方 SDK 路由
-        "api_key":"sk-..."    
-    }
-  ]'
-  ```
-  *注：如果没有在 `.env` 中设置，也可在系统首屏的“中央控制台”弹出窗口中进行可视化配置。*
+可选：在 `text2sql-backend` 目录下创建 `.env` 文件配置大模型：
 
-*（可选）如果首次下载 `BAAI/bge-m3` 较慢，可在 `.env` 中配置国内镜像优先：*
+```json
+LLM='[
+  {
+      "别名": "DeepSeek V3",
+      "model_name": "deepseek-chat",
+      "url": "https://api.deepseek.com/v1",
+      "api_key": "sk-..."
+  }
+]'
+```
+
+也可以在首屏的"中央控制台"可视化配置。如需加速首次向量模型下载：
+
 ```bash
 BGE_M3_MIRROR_ENDPOINT=https://hf-mirror.com
 BGE_M3_OFFICIAL_ENDPOINT=https://huggingface.co
 ```
-*注：系统会优先使用国内镜像加载向量模型，失败后自动回退官方源。*
 
-### 2. 运行后端服务
-
-打开终端，进入后端目录，安装依赖并启动 FastAPI 服务：
+### 2. 启动后端
 
 ```bash
 cd text2sql-backend
@@ -38,27 +35,22 @@ pip install -r requirements.txt
 uvicorn main:app --reload --port 8080
 ```
 
-高并发压测或生产建议（多进程 + 线程池 + 缓存命中）：
+生产部署建议：
 
 ```bash
-cd text2sql-backend
 export SQL_EXECUTOR_MAX_WORKERS=24
 export SQL_EXACT_CACHE_TTL_SEC=1800
 export RAG_SIMILAR_CACHE_TTL_SEC=300
 uvicorn main:app --host 0.0.0.0 --port 8080 --workers 4
 ```
 
-参数说明：
-* `SQL_EXECUTOR_MAX_WORKERS`：单进程内 SQL 执行线程池大小。
-* `SQL_EXACT_CACHE_TTL_SEC`：完全相同问题对应 SQL 的缓存时长（秒）。
-* `RAG_SIMILAR_CACHE_TTL_SEC`：相似问题召回结果缓存时长（秒）。
-* `--workers 4`：开启 4 个后端进程，提升多用户并发吞吐能力。
+| 环境变量 | 说明 |
+|---|---|
+| `SQL_EXECUTOR_MAX_WORKERS` | 单进程 SQL 执行线程池大小 |
+| `SQL_EXACT_CACHE_TTL_SEC` | 相同问题 SQL 缓存时长（秒） |
+| `RAG_SIMILAR_CACHE_TTL_SEC` | 相似问题召回结果缓存时长（秒） |
 
-*(注：首次启动时，系统会自动下载内置示例数据库（Chinook），并在根目录创建 `data/` 物理隔离仓用于存储 ChromaDB 向量数据与缓存。)*
-
-### 3. 运行前端应用
-
-打开一个新的终端窗口（保持后端服务在后台运行），进入前端目录，安装依赖并启动开发服务器：
+### 3. 启动前端
 
 ```bash
 cd text2sql-frontend
@@ -66,103 +58,247 @@ npm install
 npm run dev
 ```
 
-启动完成后，在浏览器中访问控制台输出的本地地址（通常为 `http://localhost:5173`），即可开始体验。
+浏览器访问 `http://localhost:5173` 开始体验。
 
 ---
 
-## 一、 核心业务功能 (Core Features)
+## 一、核心业务功能
 
 ### 1. 智能数据探索 (Natural Language Data Exploration)
-* **对话式分析 (Text-to-SQL)**：用户无需编写 SQL，通过自然语言提问，AI 自动理解意图并生成高精度 SQL 并在目标数据库中执行。
-* **智能图表与物理探针**：系统不仅能根据数据结构自动渲染柱状、折线、饼图或明细表，还内置了**数值物理探针**，精准识别纯文本明细数据（如邮箱、姓名），强制阻断 AI 乱画图表的幻觉。
-* **秒级智能推荐 (Dynamic Suggestions)**：打开新对话时，系统基于底层数据库特征，瞬间从离线预生成的缓存题库中随机召回 4 个高质量的探索问题，打破用户的“冷启动”障碍。
-* **自适应 Token 消耗预估仪**：在对话输入框上方实时显示发车 Token 载量，精准感知底层大模型上下文窗口压力，让每一次提问的消耗都透明可控。
+
+- **对话式分析 (Text-to-SQL)**：用户无需编写 SQL，通过自然语言提问，AI 自动理解意图、检索相关表结构和业务规则，生成高精度 SQL 并在目标数据库中执行。
+- **简单 + 复杂双模式管线**：
+  - 简单模式：单轮 SQL 生成 → 语法审查 → 安全校验 → 隔离注入 → 执行 → 图表推荐，全程 SSE 流式推送进度。
+  - 复杂模式：六阶段多智能体管线（规划 → 拆解 → 调度 → 执行 → 验证 → 汇总），自动将多指标、多维度问题拆解为拓扑排序后的子任务并行执行，最终由 LLM 汇总为业务分析报告。
+- **派生计算**：复杂管线支持无 SQL 的纯计算子任务（如占比 ratio、增长率 growth_rate、差值 difference），直接基于上游子任务数值结果运算。
+- **深度思考 (Chain-of-Thought)**：每个 SQL 生成均包含 `<think>` 标签，按"业务意图 → 取数步骤 → 技术映射"三段式记录思考过程，可在前端展开查看。
+- **智能图表与物理探针**：根据数据结构自动渲染柱状图、折线图、饼图或明细表，内置数值物理探针识别纯文本数据（如邮箱、姓名），强制阻断无意义的图表渲染。
+- **动态推荐问题**：新对话基于底层数据库特征，从 LLM 生成的缓存题库中随机抽取 4 个高质量探索问题，支持"换一批"即时重生成。
+- **自适应 Token 消耗预估**：在输入框上方实时显示预估 Token 开销，基于真实 API 响应的 `prompt_tokens` 反向测算 RAG 隐藏载量。
 
 ### 2. 交互式可视化看板 (Interactive Dashboard)
-* **积木式布局**：支持将聊天中的任意图表或数据卡片推送到全局看板，自由拖拽、缩放，构建千人千面的个性化 BI 大屏。
-* **双模状态流转**：
-  * **实时联动**：看板图表与原对话保持连接，当聊天框中修改提问或更新 SQL 时，看板图表瞬间同步最新数据。
-  * **固定快照 (Snapshot)**：一键冻结图表当前状态，不受后续对话修改的影响，完美定格关键业务瞬间。
-* **全景无缝 PDF 导出**：引入测算算法，一键生成打破视口限制、无截断、无幽灵高度的超清自适应长图 PDF 报告。
+
+- **积木式布局**：将聊天中的任意图表或数据卡片推送到全局看板，支持自由拖拽、缩放。
+- **双模状态**：实时联动（看板同步对话修改）与固定快照（一键冻结当前状态）。
+- **全景 PDF 导出**：基于像素雷达扫描算法的超清自适应长图 PDF 报告，消除视口截断和幽灵高度。
 
 ### 3. 数据资产管家 (Data Asset Manager)
-* **精准靶向同步**：告别传统的“全量拉取”，为管理员提供可视化的资产面板，支持一键识别底层所有的实体表 (Table) 与数据视图 (View)。
-* **毫秒级检索**：支持对海量表名及业务注释进行双字段的极速模糊搜索。
-* **按需挂载**：管理员可手动勾选核心业务表同步给 AI 大脑，从源头切断系统表或备份表对 AI 的干扰，彻底解决大模型 API 超时与元数据污染问题。
+
+- **多数据源支持**：MySQL、PostgreSQL、ClickHouse、SQL Server、SQLite（本地文件 / Chinook 示例）、CSV 导入。
+- **精准靶向同步**：可视化资产面板，支持按需勾选核心业务表同步给 AI，从源头过滤系统表、备份表。
+- **毫秒级检索**：对表名和业务注释进行双字段模糊搜索。
 
 ### 4. 专家级业务知识库 (RAG Knowledge Base)
-* **跨轮次业务规则提炼**：大模型具备卓越的上下文指代消解能力，能从多轮对话中自动提炼复杂的业务黑话（如“高消费用户”），并支持将其自动拆分为独立的规则实体入库。
-* **伪 SQL 劫持反问**：遇到未定义的业务词汇时，系统会强制阻断 AI 的“预训练脑补”，通过生成伪 SQL 触发拦截器，主动向用户反问口径定义，确保业务严谨性。
-* **向量级语义检索 (Semantic Search)**：内置纯血 ChromaDB，无论是表结构还是业务规则，均通过向量匹配召回，实现对模糊自然语言的高效映射。
 
-### 5. 系统与安全管控 (System & Security)
-* **八大核心权限矩阵 (Dynamic RBAC)**：细粒度管控 `config_llm` (配置大模型)、`manage_db` (管理数据库)、`view_sql` (查看源码)、`manage_dashboard` (看板管理) 等 8 项核心操作，实现 Admin、Workspace Admin 与普通用户的三级隔离。
-* **全局查询熔断 (Global SQL Interceptor)**：底层物理级安全防线。智能拦截无限制的跨表大查询，强制追加全局阈值上限（如 LIMIT 500），并配备 Python 级线程超时硬熔断，彻底杜绝把业务库拖宕机。
-* **多数据源隔离沙箱**：不同用户的聊天记录、看板布局完全隔离；同一用户切换不同底层数据库时，其工作区缓存也会瞬间跟随切换，绝不串号。
+- **混合检索 (Hybrid Retrieval)**：向量检索 (ChromaDB) + 关键词打分检索 + doc/ 目录 grep 兜底搜索，三层安全网防止术语遗漏。
+- **跨轮次规则提炼**：LLM 从多轮对话中自动提炼业务术语定义，拆分为独立规则实体写入向量库。
+- **伪 SQL 劫持反问**：遇到未定义业务词汇时，LLM 生成 `CLARIFY:` 伪 SQL，后端捕获后转为 UI 反问，阻断预训练幻觉。
+- **歧义前置检测**：SQL 生成前用 LLM 检查 DDL + 规则 + 问题三方是否存在术语歧义或列缺失，high risk 时向前端推送警告。
 
----
+### 5. 系统安全与多租户管控
 
-## 二、 核心技术栈 (Tech Stack)
-
-### 1. 前端技术栈 (Frontend)
-* **核心框架**: React 18 (基于 Functional Components 与 React Hooks)
-* **UI 组件库**: Ant Design (利用受控组件、唯一 Key 消息防抖等高级特性)
-* **图表引擎**: ECharts (`echarts-for-react` 封装)
-* **可拖拽大屏引擎**: `react-grid-layout` & `react-resizable`
-* **高清全景导出引擎**: `html2canvas` + `jspdf`
-* **状态管理**: 响应式 React State + 本地 `localStorage` 多重隔离沙箱
-
-### 2. 后端技术栈 (Backend)
-* **核心框架**: FastAPI (Python 异步 Web 框架)
-* **大语言模型引擎**: 兼容 OpenAI API 规范的通用接入层 (支持 DeepSeek, Qwen, Kimi 等动态热切换)
-* **AI 数据分析核心**: Vanna.AI (深度定制：重写 Prompt 中枢、强化 RAG 上下文组装)
-* **并发与熔断**: Python `concurrent.futures.ThreadPoolExecutor`
-* **数据处理**: Pandas (DataFrame 过滤、清洗与 NaN 序列化修复)
-
-### 3. 数据层与底层存储 (Data & Storage)
-* **关系型数据库驱动**: MySQL, PostgreSQL, SQLite
-* **向量数据库 (Vector DB)**: ChromaDB (纯本地化部署，数据零外泄)
-* **持久化模拟器**: 内存级配置字典 (未来可无缝迁移至 Redis/MySQL) + 本地 JSON 高速缓存。
+- **八大权限矩阵 (RBAC)**：细粒度管控 `config_llm`、`manage_db`、`view_sql`、`manage_dashboard` 等 8 项操作，实现 platform_admin / admin / workspace_admin / user 四级隔离。
+- **AST 级租户隔离**：基于 sqlglot 语法树的 `CustomerId` 条件自动注入，遍历所有 SELECT 子查询块，按表级精准注入而非无差别追加。支持 EQ 和 IN 两种条件模式的重复检测。
+- **全局查询熔断**：智能拦截无 LIMIT 的大查询，强制追加全局上限（默认 LIMIT 500），ClickHouse 自动识别 SETTINGS/FORMAT 子句位置正确插入。
+- **线程级硬熔断**：SQL 执行放入 ThreadPoolExecutor 隔离运行，超时触发 TimeoutError 并反馈优化建议。
+- **多数据源隔离沙箱**：不同用户、不同数据源的对话记录和看板布局完全隔离。
+- **安全关键字拦截**：阻止 UPDATE / DELETE / DROP / ALTER 等写操作 SQL 执行。
 
 ---
 
-## 三、 核心技术实现方案 (Implementation Details)
+## 二、核心技术栈
 
-### 1. 动态图表渲染与“双写记忆体引擎” (Dual-Write Cache)
-* **ECharts 幽灵状态清除**: 结合 `notMerge={true}` 并绑定动态 `key={widget.chartType}`，强制 React Virtual DOM 在切换图表类型时全量重绘，杜绝跨 Series 的坐标轴残留。
-* **双写记忆体 (Zoom State Preserver)**：为解决“图表从对话孤立到看板后，拖拽状态重置”的问题，系统在监听 ECharts `datazoom` 事件时，同步将坐标写入“聊天级缓存”和“快照级备份缓存”。即使源对话被物理删除，图表也能无缝切换至备份频道，永远保持用户的最后一次缩放坐标。
+### 前端
 
-### 2. 全景视角 PDF 导出算法 (God-View Export)
-* **打破视口截断与 Transform 逃逸**：彻底抛弃传统的 `scrollHeight` 与 A4 比例固定算法。在点击导出的瞬间：
-  1. 强行清除容器的 `minHeight` 与外部滚动偏移，执行 `window.scrollTo(0, 0)` 将浏览器视口死死锁定在原点。
-  2. 启用**像素雷达扫描** (`getBoundingClientRect`)，遍历所有被 `transform` 绝对定位的图表卡片，精准算出极其极限的最右 (`maxRight`) 和最下 (`maxBottom`) 物理边界。
-  3. 按照物理边界撑开绝对无裁切的 DOM，并调用 `html2canvas` 强制执行 `scale: 2` 的超高清采样。
-  4. 根据算出宽高比智能适配长卷模式（横向 `l` 或纵向 `p`），生成的 PDF 数据大屏严丝合缝，彻底消除幽灵高度和截断盲区。
+| 类别 | 技术 |
+|---|---|
+| 核心框架 | React 19 (Functional Components + Hooks) |
+| UI 组件库 | Ant Design 6 |
+| 图表引擎 | ECharts 6 (echarts-for-react) |
+| 拖拽大屏 | react-grid-layout + react-resizable |
+| Markdown 渲染 | react-markdown |
+| PDF 导出 | html2canvas + jspdf |
+| HTTP 客户端 | axios |
+| 构建工具 | Vite 8 |
 
-### 3. 跨轮次规则提炼与结构化抽取引擎 (Structured RAG Extraction)
-* **根治“信息密度偏见”与“合并惯性”**：传统的 RAG 抽取容易丢失多轮对话中的指代信息，或将不同的概念揉成一段话。
-* 系统利用 `[{role}]` 角色标识强化历史对话边界，并通过 Prompt 强制大模型进行跨轮次推理，最后利用正则表达式 `re.search(r'\[.*\]')` 捕获大模型输出的严谨 **JSON 数组**。
-* 后端通过遍历数组，将“高销月”和“低销月”等规则**拆分为独立的 Document 循环写入 ChromaDB**，大幅度提高未来 SQL 检索阶段的向量命中精度。
+### 后端
 
-### 4. 多模态认知防线：物理探针与伪 SQL 劫持
-* **数值物理探针 (Numeric Physical Probe)**：大模型看到 JSON 就有画图的冲动。系统在 Python 引擎侧前置拦截，遍历第一行数据判断是否存在 `int/float` 类型的字段 (`has_numeric`)。如果查出的全是邮箱或姓名，将强制向 LLM 下发【一票否决】指令，死死将渲染模式锁定为 `table`。
-* **伪 SQL 劫持反脑补 (Pseudo-SQL Hijack)**：当用户提问包含未定义的业务词汇时，大模型往往会滥用预训练知识“瞎编”口径。系统在 Vanna 的 Prompt 中植入最高行为指令：遇到未知词汇，必须停止生成有效查询，并输出形如 `SELECT 'CLARIFY: 什么是XXX'` 的**合法伪 SQL**。后端捕获该特征后，瞬间转换为友好的 UI 反问，彻底堵死大模型幻觉。
+| 类别 | 技术 |
+|---|---|
+| 核心框架 | FastAPI (Python 异步 Web) |
+| LLM 接入层 | 兼容 OpenAI API 规范（支持 DeepSeek、Qwen、Kimi 等动态热切换） |
+| AI 核心 | 深度定制 Vanna.AI（Prompt 中枢重写、RAG 上下文组装增强） |
+| SQL 解析 | sqlglot（AST 语法树解析、租户隔离注入、方言转换） |
+| 向量数据库 | ChromaDB（纯本地部署，嵌入模型 BGE-M3） |
+| 并发与熔断 | concurrent.futures.ThreadPoolExecutor |
+| 数据处理 | Pandas |
+| Token 计量 | tiktoken |
+| 数据库驱动 | clickhouse-connect、pymssql、SQLAlchemy、sqlite3 |
 
-### 5. 防 OOM 物理拦截与线程级熔断 (SQL Safety Interceptor)
-* **SQL 语法级拦截**：利用正则表达式精准识别纯聚合查询（如 COUNT/SUM，直接放行），对常规的 SELECT 实施物理级别的强制篡改与截断（自动追加 `LIMIT 500` 配置值）。
-* **线程池硬熔断**：将数据库 `run_sql` 放入 `ThreadPoolExecutor` 隔离运行。结合用户设置的 Timeout 阈值，一旦查询超时立刻引发 `TimeoutError` 并强制关闭线程池（拔网线），并将优化建议（如增加时间范围条件）反馈给用户，彻底保护底层数据库免受“大表全表扫描”的毁灭性打击。
+### 数据层
 
-### 6. RAG 架构下的 Token 探针与高水位线算法
-* **剥离 RAG 盲盒机制**：摒弃传统的字符乘法预估模型。通过抓取大模型响应报文中的 `real_usage.prompt_tokens` 真实消耗，反向测算出每次隐藏的向量知识库（RAG）附加长度。
-* **自适应高水位线校准**：利用 `Math.max(prevOffset, hiddenRagTokens)` 算法记录当前会话的最大附加载量，确保仪表盘的 Token 百分比进度稳步攀升，消除 RAG 黑盒带来的视觉恐慌。
-
-## 四、待持久化数据池 (Pending Persistence)
-目前系统状态主要依赖本地存储 (localStorage) 与后端内存字典 (Memory Dict) 运行以保证极速的开发测试体验。未来向生产环境部署时，需将以下核心数据迁移至关系型数据库（如 PostgreSQL/MySQL）：
-- 系统用户账号表及权限树映射 (Role-Based Policies)
-- 全局动态设置 (Temperature, Context Length, Timeout)
-- 底层 AI 大模型基座凭证 (API Keys, Base URLs 及 Default 路由)
-- 用户历史对话 JSON 树及仪表盘布局 (Dashboard Layouts) 状态表
+| 类别 | 技术 |
+|---|---|
+| 关系型数据库 | MySQL、PostgreSQL、ClickHouse、SQL Server、SQLite |
+| 向量数据库 | ChromaDB（纯本地化） |
+| 缓存 | JSON 文件缓存 + 内存级配置字典 |
+| 审计日志 | SQLite（qa_audit_log.db） |
 
 ---
 
-*(本文档记录截至当前架构重构版本。随着后续迭代，可继续扩充分布式部署与生产级网关方案)*
+## 三、系统架构
+
+### 后端模块结构
+
+```
+text2sql-backend/
+├── main.py                    # FastAPI 应用入口、中间件、路由注册
+├── core/
+│   ├── vanna_custom.py        # 深度定制 Vanna 基类（Prompt 中枢、SQL 安全、AST 隔离）
+│   ├── config.py              # 全局配置与默认值
+│   ├── state.py               # 全局应用状态（租户 VN 实例、活跃数据源）
+│   ├── security.py            # JWT 鉴权、Bearer Token 提取
+│   ├── models.py              # SQLAlchemy ORM 模型
+│   ├── db.py                  # 数据库连接与 Session 管理
+│   ├── logging.py             # 统一日志
+│   ├── metrics.py             # 系统指标监控端点
+│   ├── rate_limit.py          # 请求频率限制
+│   ├── error_handler.py       # 全局异常处理
+│   ├── exceptions.py          # 自定义异常
+│   └── settings.py            # 动态配置管理
+├── routers/
+│   ├── chat.py                # 核心对话端点（/api/ask、简单+复杂管线、SQL 生成管线）
+│   ├── complex_engine.py      # 复杂问题多智能体管线引擎（6 阶段）
+│   ├── database.py            # 数据源管理、表结构训练、系统设置
+│   ├── auth.py                # 用户认证、租户管理、RBAC
+│   ├── knowledge.py           # 知识库管理（规则/问答对/表结构训练）
+│   └── sessions.py            # 会话与仪表板云同步
+├── services/
+│   ├── rag_retriever.py       # RAG 混合检索（向量+关键词+grep）、歧义检测、相似 SQL 过滤
+│   ├── context_gate.py        # 对话上下文依赖判断（规则+LLM 分类）
+│   └── query_context.py       # 检索上下文与 Trace 数据模型
+├── schemas/
+│   └── payloads.py            # Pydantic 请求/响应模型
+├── migrations/                # 数据库迁移脚本
+├── tests/                     # pytest 测试套件
+└── data/                      # 运行时数据（ChromaDB、缓存、审计日志）
+```
+
+### 请求处理管线
+
+```
+用户提问 → Context Gate(历史依赖判断)
+  → RAG 混合检索(DDL + 业务规则)
+    → grep doc/ 兜底补充
+      → 歧义检测(LLM 校验)
+        → [简单] SQL 生成管线 / [复杂] 多智能体管线
+          → AST 租户隔离注入
+            → 安全关键字拦截
+              → SQL 执行(线程池+超时熔断)
+                → 图表渲染建议
+                  → 审计日志记录
+```
+
+### SQL 生成管线
+
+```
+LLM 调用 → <think> 思考提取 → SQL 代码块提取
+  → 伪 SQL 检测(CLARIFY/CHAT/ERROR)
+    → 格式校验(SELECT/WITH 开头)
+      → LLM 语法审查 + sqlglot 解析验证
+        → 安全关键字检查
+          → 规则表名强校验
+            → AST 租户隔离注入
+              → ClickHouse SQL 预修正(IFNULL→ifNull、SETTINGS 追加)
+                → LIMIT 强制追加
+                  → 执行(超时熔断)
+```
+
+### 复杂查询管线
+
+```
+规划(Plan) → 拆解(Decompose) → 调度(Dispatch)
+  → 批次执行(Execute)
+    → SQL 子任务: 复用 SQL 生成管线
+    → 派生子任务: 基于上游结果数值计算(ratio/growth/difference)
+      → 验证(Verify)
+        → 汇总(Summarize): 深度思考聚合 + 业务报告生成
+```
+
+---
+
+## 四、核心技术实现
+
+### 1. AST 级租户隔离
+
+基于 sqlglot 将 SQL 解析为语法树，遍历所有 SELECT 查询块（含子查询），按表级精准注入 `CustomerId = 'tenant_id'` 条件。
+
+处理流程：
+1. 从 Prompt/DDL 中识别包含 `CustomerId` 的物理表（`extract_tables_with_column_from_ddl`）
+2. 遍历 AST 找到每个 SELECT 的 FROM 主表引用
+3. 仅对含隔离列的表追加 `alias.CustomerId = 'value'`
+4. 检测已有隔离条件（EQ + IN 两种模式），避免重复注入
+5. 解析失败时触发物理拦截，返回错误而非执行不安全的 SQL
+
+### 2. ClickHouse 方言兼容
+
+LLM 默认偏向 MySQL 语法。系统通过三层机制保障 ClickHouse 兼容：
+
+- **Prompt 规则**：10 条专项语法红线，覆盖 9 类函数映射（`IFNULL`→`ifNull`、`DATE_SUB`→`subtractDays`、`GROUP_CONCAT`→`groupArray`/`arrayStringConcat`、`CAST`→`toInt64`/`toString` 等）、JOIN SETTINGS、大小写敏感、列别名限制、GROUP BY 严格模式。
+- **预执行修正**：`fix_clickhouse_sql()` 在 SQL 执行前自动替换 `IFNULL`→`ifNull`，并为含 JOIN 的查询自动追加 `SETTINGS distributed_product_mode = 'allow'`。
+- **错误诊断增强**：执行失败时根据错误消息关键词附加 ClickHouse 专项修复提示，帮助 LLM 在重试轮中自我纠正。
+
+### 3. RAG 混合检索与歧义检测
+
+三层检索安全网：
+
+1. **向量检索**：ChromaDB 语义相似度召回 DDL 和业务规则
+2. **关键词检索**：基于中文分词+英文 token 的关键词命中重排序，过滤不相关文档
+3. **grep 兜底**：从 `doc/` 目录的 Markdown 数据字典中按关键词搜索，补充向量检索可能遗漏的术语定义
+
+检索完成后，在 SQL 生成前执行歧义检测：将 DDL + 规则 + 问题 + 方言打包发给 LLM，从术语歧义、列缺失、表缺失、方言兼容、规则冲突 5 个维度审查，high risk 时通过 SSE 向前端推送警告。
+
+### 4. 对话上下文依赖判断 (Context Gate)
+
+避免将无关历史对话噪声注入 prompt。通过两层判断：
+1. **快速规则**：检测指代词（"这个"、"那一类"、"上面的"等 12 个标记）
+2. **LLM 分类**：规则未命中时用轻量 LLM 调用判断问题是否需要历史上下文补全
+
+### 5. 伪 SQL 劫持反幻觉
+
+当用户使用未定义的业务术语时，Prompt 指示 LLM 生成 `CLARIFY:` 或 `CHAT:` 伪 SQL。后端捕获后：
+- 返回 `is_pseudo_sql: true` 和澄清消息
+- 前端渲染为友好的反问 UI，而非尝试执行无效 SQL
+- 避免 LLM 使用预训练知识"脑补"未定义的业务口径
+
+### 6. 防 OOM 物理拦截与线程级熔断
+
+- **SQL 语法级**：识别纯聚合查询（COUNT/SUM 无 GROUP BY）直接放行，其余 SELECT 强制追加 LIMIT
+- **线程池硬熔断**：`run_sql` 放入 ThreadPoolExecutor 隔离运行，超时触发 TimeoutError
+- ClickHouse 场景特殊处理：LIMIT 插入在 SETTINGS/FORMAT 子句之前，符合 ClickHouse 语法顺序
+
+### 7. Token 探针与自适应负载估算
+
+- 从 LLM 响应 `usage.prompt_tokens` 真实消耗反向测算 RAG 附加载量
+- 用 `Math.max(prevOffset, hiddenRagTokens)` 高水位线算法记录会话最大附加量
+- 消除 RAG 黑盒带来的 Token 预估偏差
+
+### 8. 双写记忆体引擎 (Dashboard Zoom Preserver)
+
+图表从对话孤立到看板后拖拽状态重置的问题，通过"聊天级缓存"和"快照级备份缓存"双通道写入解决。监听 ECharts `datazoom` 事件时同步写入两个缓存通道，即使源对话被物理删除，图表也能从备份通道恢复最后一次缩放坐标。
+
+---
+
+## 五、数据持久化与扩展方向
+
+当前系统状态主要依赖后端内存字典 + 本地 JSON 文件 + SQLite 审计日志。向生产环境部署时建议迁移：
+
+- 系统用户账号表及权限树映射
+- 全局动态设置 (Temperature、Context Length、Timeout)
+- LLM 基座凭证 (API Keys、Base URLs)
+- 对话历史与仪表板布局
+- 会话同步与云备份
+
+---
+
+*(本文档记录截至当前架构版本。随后续迭代持续更新。)*

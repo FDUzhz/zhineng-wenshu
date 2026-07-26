@@ -1,0 +1,407 @@
+﻿"ID","典型提问","标准 SQL","训练类型"
+"b37660fb-a442-552d-856e-9db446709390-sql","按注册来源/渠道查询注册会员数","SELECT
+    m.StoreName AS `归属门店`,
+    m.ClientName AS `归属经销商`,
+    COUNT(DISTINCT m.Id) AS `注册会员数`
+FROM fengling20191112.mka_memberses m
+WHERE m.CustomerId = ?
+GROUP BY m.StoreName, m.ClientName
+ORDER BY `注册会员数` DESC;","sql"
+"838f52d8-08b9-570c-99c9-df72e6020283-sql","查询活动参与人数","SELECT
+    a.ActivityId,
+    a.ActivityName,
+    COUNT(DISTINCT r.ParticipantId) AS `参与人数`,
+    COUNT(r.RecordId) AS `参与人次`
+FROM fengling20191112.afe_activity a
+INNER JOIN fengling20191112.afe_activity_record r
+    ON r.ActivityId = a.ActivityId
+    AND r.CustomerId = a.CustomerId
+WHERE a.CustomerId = ?
+  AND a.ActivityId = ?
+  AND a.SuitableTarget = 'Customer'
+  AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+  AND r.CreatedAt BETWEEN ? AND ?
+GROUP BY a.ActivityId, a.ActivityName
+SETTINGS distributed_product_mode = 'allow';","sql"
+"f4083dd5-5001-576a-bef9-73ff5801eaf9-sql","查询注册会员数","SELECT COUNT(DISTINCT m.Id) AS `注册会员数`
+FROM fengling20191112.mka_memberses m
+WHERE m.CustomerId = ?;","sql"
+"a0af4ec9-f0a3-5e6f-a8db-8de225a46d20-sql","查询活跃会员数","SELECT COUNT(DISTINCT u.UserId) AS `活跃会员数`
+FROM (
+    SELECT sr.UserId
+    FROM fengling20191112.afe_scanqrcode_record sr
+    WHERE sr.CustomerId = ?
+      AND sr.CreatedAt BETWEEN ? AND ?
+      AND sr.UserId IS NOT NULL
+      AND sr.UserId > 0
+
+    UNION ALL
+
+    SELECT id.UserId
+    FROM fengling20191112.mka_integraldetails id
+    WHERE id.CustomerId = ?
+      AND id.CreatedTime BETWEEN ? AND ?
+      AND id.UserId IS NOT NULL
+      AND id.UserId > 0
+      AND id.PointType = 0
+      AND id.IsDeleted = 0
+) u;","sql"
+"167fb8a6-d3e7-5481-8663-fe5d674bb845-sql","带渠道信息首购会员数","SELECT
+    f_info.CodeClientName AS `首购经销商`,
+    f_info.CodeStoreName AS `首购门店`,
+    COUNT(DISTINCT f_info.MemberId) AS `首购会员数`
+FROM (
+    SELECT f.MemberId, f.CodeClientName, f.CodeStoreName
+    FROM fengling20191112.fls_firstbuy_member f
+    INNER JOIN (
+        SELECT MemberId, MIN(CreatedAt) AS first_time
+        FROM fengling20191112.fls_firstbuy_member
+        WHERE CustomerId = ?
+        GROUP BY MemberId
+    ) dedup ON f.MemberId = dedup.MemberId AND f.CreatedAt = dedup.first_time
+    WHERE f.CustomerId = ?
+      AND f.CreatedAt BETWEEN ? AND ?
+) f_info
+GROUP BY f_info.CodeClientName, f_info.CodeStoreName
+ORDER BY `首购会员数` DESC
+SETTINGS distributed_product_mode = 'allow';","sql"
+"21354f39-a6a2-576d-a88e-c030a5ee51a3-sql","查询会员标签分布","SELECT
+    t.TagName AS `标签名称`,
+    t.TagCode AS `标签类型`,
+    COUNT(DISTINCT mt.TargetId) AS `会员数量`,
+    ROUND(
+        COUNT(DISTINCT mt.TargetId)
+        / (SELECT COUNT(DISTINCT Id) FROM fengling20191112.mka_memberses WHERE CustomerId = ?) * 100
+    , 2) AS `占注册会员比例`
+FROM fengling20191112.fls_member_tag mt
+INNER JOIN fengling20191112.fls_tag t
+    ON t.TagId = mt.TagId
+WHERE t.CustomerId = ?
+  AND mt.TargetType = 1
+GROUP BY t.TagName, t.TagCode
+ORDER BY `会员数量` DESC
+SETTINGS distributed_product_mode = 'allow';","sql"
+"64625168-caa9-534b-ae85-52be9f4c4a43-sql","查询异常渠道商 — R1 无动销检测","SELECT
+    sr.ClientId,
+    sr.ClientName,
+    dateDiff('day', MAX(sr.CreatedAt), now()) AS `距上次扫码天数`
+FROM fengling20191112.afe_scanqrcode_record sr
+WHERE sr.CustomerId = ?
+GROUP BY sr.ClientId, sr.ClientName
+HAVING dateDiff('day', MAX(sr.CreatedAt), now()) > ?
+ORDER BY `距上次扫码天数` DESC;
+-- 第二个 ? 传入 no_sales_days，默认 90","sql"
+"d9a59b12-6d72-59a3-9802-1dabab477073-sql","积分支出分析积分参与次数","SELECT
+    COUNT(*) AS `积分兑换次数`,
+    SUM(d.Points) AS `消耗积分总量`,
+    COUNT(DISTINCT d.UserId) AS `兑换人数`
+FROM fengling20191112.mka_integraldetails d
+WHERE d.CustomerId = ?
+  AND d.PointType = 1
+  AND d.CreatedTime BETWEEN ? AND ?;","sql"
+"324612d9-f5bd-5551-b18b-fb0c1eadc8a5-sql","按门店+产品查询（复购 & 新客）复购会员数","SELECT
+    StoreName,
+    GoodsName,
+    COUNT(DISTINCT CASE WHEN f.MemberId IS NOT NULL THEN buys.UserId END) AS `新客人数`,
+    COUNT(DISTINCT CASE WHEN f.MemberId IS NULL
+                            AND buys.action_count >= 2 THEN buys.UserId END) AS `复购会员人数`
+FROM (
+    SELECT UserId, StoreName, GoodsId, GoodsName, COUNT(*) AS action_count
+    FROM (
+        SELECT d.UserId, d.StoreName, d.GoodsId, d.GoodsName, d.CreatedTime
+        FROM fengling20191112.mka_integraldetails d
+        WHERE d.CustomerId = ?
+          AND d.PointType = 0
+          AND d.CreatedTime BETWEEN ? AND ?
+
+        UNION ALL
+
+        SELECT r.ParticipantId AS UserId,
+               '' AS StoreName,
+               '' AS GoodsId,
+               '' AS GoodsName,
+               r.CreatedAt AS CreatedTime
+        FROM fengling20191112.afe_activity_record r
+        INNER JOIN fengling20191112.afe_activity a
+            ON a.ActivityId = r.ActivityId AND a.CustomerId = r.CustomerId
+        WHERE r.CustomerId = ?
+          AND a.SuitableTarget = 'Customer'
+          AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+          AND r.CreatedAt BETWEEN ? AND ?
+          AND r.ParticipantId > 0
+    ) all_buys
+    GROUP BY UserId, StoreName, GoodsId, GoodsName
+) buys
+LEFT JOIN (
+    SELECT MemberId, MIN(CreatedAt) AS first_buy_time
+    FROM fengling20191112.fls_firstbuy_member
+    WHERE CustomerId = ?
+    GROUP BY MemberId
+    HAVING MIN(CreatedAt) BETWEEN ? AND ?
+) f ON buys.UserId = f.MemberId
+WHERE buys.StoreName != '' AND buys.GoodsName != ''
+GROUP BY StoreName, GoodsId, GoodsName
+ORDER BY `新客人数` DESC
+SETTINGS distributed_product_mode = 'allow';","sql"
+"a2d6cdd8-fca8-5ccf-b07c-799a76f65497-sql","首购产品维度新增会员数","SELECT
+    f_dedup.GoodsCode AS `首购产品编码`,
+    f_dedup.GoodsName AS `首购产品名称`,
+    COUNT(DISTINCT m.Id) AS `会员数`
+FROM fengling20191112.mka_memberses m
+INNER JOIN (
+    SELECT MemberId, GoodsCode, GoodsName, MIN(CreatedAt) AS first_buy_time
+    FROM fengling20191112.fls_firstbuy_member
+    WHERE CustomerId = ?
+    GROUP BY MemberId, GoodsCode, GoodsName
+) f_dedup ON f_dedup.MemberId = m.Id
+WHERE m.CustomerId = ?
+  AND m.CreatedTime BETWEEN ? AND ?
+GROUP BY f_dedup.GoodsCode, f_dedup.GoodsName
+ORDER BY `会员数` DESC;","sql"
+"333845a3-0082-591b-930e-a14904374bb1-sql","查询窜出次数","SELECT
+    sr.ClientId,
+    sr.ClientName,
+    sr.ClientProvinceName AS `经销商省份`,
+    sr.Province AS `查询区域省份`,
+    COUNT(*) AS `窜出次数`,
+    COUNT(DISTINCT sr.GoodsId) AS `涉及产品数`,
+    COUNT(DISTINCT sr.Qrcode) AS `涉及码数`
+FROM fengling20191112.afe_scanqrcode_record sr
+WHERE sr.CustomerId = ?
+  AND sr.IsFleeing = 1
+  AND sr.CreatedAt BETWEEN ? AND ?
+GROUP BY sr.ClientId, sr.ClientName, sr.ClientProvinceName, sr.Province
+ORDER BY `窜出次数` DESC;","sql"
+"03df4588-5cb8-5a33-b3ae-f098a9fdba51-sql","多活动对比活动参与人数","SELECT
+    a.ActivityId,
+    a.ActivityName,
+    COUNT(DISTINCT r.ParticipantId) AS `参与人数`,
+    COUNT(r.RecordId) AS `参与人次`
+FROM fengling20191112.afe_activity a
+INNER JOIN fengling20191112.afe_activity_record r
+    ON r.ActivityId = a.ActivityId
+    AND r.CustomerId = a.CustomerId
+WHERE a.CustomerId = ?
+  AND a.SuitableTarget = 'Customer'
+  AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+  AND r.CreatedAt BETWEEN ? AND ?
+GROUP BY a.ActivityId, a.ActivityName
+ORDER BY `参与人数` DESC
+SETTINGS distributed_product_mode = 'allow';","sql"
+"a6e21029-634a-59f1-8623-055a43225396-sql","查询渠道动销率","SELECT COUNT(DISTINCT sr.GoodsId) AS `动销SKU数`
+FROM fengling20191112.afe_scanqrcode_record sr
+WHERE sr.CustomerId = ?
+  AND sr.ClientId = ?
+  AND sr.IsChannelAwarded = 0
+  AND sr.CreatedAt BETWEEN ? AND ?;
+-- 动销率 = 动销SKU数 / 在库SKU总数（应用层计算）","sql"
+"2aecaf74-896e-533c-bb38-2c95c00769d3-sql","查询防伪查询总次数","SELECT
+    COUNT(*) AS `查询总次数`,
+    COUNT(DISTINCT sr.Qrcode) AS `被查询码数`,
+    COUNT(DISTINCT sr.UserId) AS `查询会员数`
+FROM fengling20191112.afe_scanqrcode_record sr
+WHERE sr.CustomerId = ?
+  AND sr.CreatedAt BETWEEN ? AND ?;","sql"
+"213148dc-df4d-5194-a884-f8200900b68e-sql","多标签交叉分析会员标签分布","SELECT COUNT(DISTINCT m.Id) AS `交叉会员数`
+FROM fengling20191112.mka_memberses m
+INNER JOIN fengling20191112.fls_member_tag mt1
+    ON mt1.TargetId = m.Id AND mt1.TargetType = 1 AND mt1.TagId = ?
+INNER JOIN fengling20191112.fls_member_tag mt2
+    ON mt2.TargetId = m.Id AND mt2.TargetType = 1 AND mt2.TagId = ?
+WHERE m.CustomerId = ?
+SETTINGS distributed_product_mode = 'allow';","sql"
+"7f8d1973-7b68-5bb5-94e8-821bed0cda0e-sql","查询会员留存率","SELECT
+    COUNT(DISTINCT active_members.UserId) AS `留存会员数`,
+    COUNT(DISTINCT m.Id) AS `队列总会员数`,
+    ROUND(COUNT(DISTINCT active_members.UserId) / COUNT(DISTINCT m.Id) * 100, 2) AS `三十日留存率`
+FROM fengling20191112.mka_memberses m
+LEFT JOIN (
+    SELECT sr.UserId
+    FROM fengling20191112.afe_scanqrcode_record sr
+    WHERE sr.CustomerId = ?
+      AND sr.CreatedAt >= addDays(?, ?)
+      AND sr.CreatedAt <  addDays(?, ?)
+
+    UNION ALL
+
+    SELECT d.UserId
+    FROM fengling20191112.mka_integraldetails d
+    WHERE d.CustomerId = ?
+      AND d.PointType = 0
+      AND d.CreatedTime >= addDays(?, ?)
+      AND d.CreatedTime <  addDays(?, ?)
+) active_members ON m.Id = active_members.UserId
+WHERE m.CustomerId = ?
+  AND m.CreatedTime BETWEEN ? AND ?;","sql"
+"7f1af4c3-5f8d-5181-8eee-a2c6873ff6ad-sql","查询流失会员数","SELECT COUNT(DISTINCT m.Id) AS `流失会员数`
+FROM fengling20191112.mka_memberses m
+LEFT JOIN (
+    SELECT sr.UserId, MAX(sr.CreatedAt) AS last_active
+    FROM fengling20191112.afe_scanqrcode_record sr
+    WHERE sr.CustomerId = ?
+    GROUP BY sr.UserId
+) latest ON m.Id = latest.UserId
+WHERE m.CustomerId = ?
+  AND (
+      latest.last_active IS NULL
+      OR latest.last_active < subtractDays(now(), ?)
+  );
+-- 第三个 ? 传入 churn_threshold_days，默认 90","sql"
+"23ad88ac-3396-5fcf-b6d1-ac6e92b3bf57-sql","查询复购会员数","SELECT COUNT(DISTINCT member_id) AS `复购会员数`
+FROM (
+    SELECT member_id, COUNT(*) AS total_buy
+    FROM (
+        SELECT d.UserId AS member_id, d.CreatedTime AS action_time
+        FROM fengling20191112.mka_integraldetails d
+        WHERE d.CustomerId = ?
+          AND d.PointType = 0
+          AND d.CreatedTime BETWEEN ? AND ?
+
+        UNION ALL
+
+        SELECT r.ParticipantId AS member_id, r.CreatedAt AS action_time
+        FROM fengling20191112.afe_activity_record r
+        INNER JOIN fengling20191112.afe_activity a
+            ON a.ActivityId = r.ActivityId AND a.CustomerId = r.CustomerId
+        WHERE r.CustomerId = ?
+          AND a.SuitableTarget = 'Customer'
+          AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+          AND r.CreatedAt BETWEEN ? AND ?
+          AND r.ParticipantId > 0
+    ) all_actions
+    GROUP BY member_id
+    HAVING COUNT(*) >= 2
+) t
+SETTINGS distributed_product_mode = 'allow';","sql"
+"314090f2-21a0-594a-89eb-1bf891b62e44-sql","查询活动时段活跃度","SELECT
+    formatDateTime(r.CreatedAt, '%Y-%m-%d %H:00') AS `时段`,
+    COUNT(r.RecordId) AS `参与人次`,
+    COUNT(DISTINCT r.ParticipantId) AS `参与人数`
+FROM fengling20191112.afe_activity_record r
+INNER JOIN fengling20191112.afe_activity a
+    ON a.ActivityId = r.ActivityId AND a.CustomerId = r.CustomerId
+WHERE r.CustomerId = ?
+  AND r.ActivityId = ?
+  AND a.SuitableTarget = 'Customer'
+  AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+  AND r.CreatedAt BETWEEN ? AND ?
+GROUP BY formatDateTime(r.CreatedAt, '%Y-%m-%d %H:00')
+ORDER BY `时段`
+SETTINGS distributed_product_mode = 'allow';","sql"
+"b21b413d-4d19-5402-b590-1f619c283aad-sql","同比/环比新增会员数","SELECT
+    COUNT(DISTINCT CASE
+        WHEN m.CreatedTime BETWEEN ? AND ? THEN m.Id END) AS `本期新增`,
+    COUNT(DISTINCT CASE
+        WHEN m.CreatedTime BETWEEN ? AND ? THEN m.Id END) AS `上期新增`
+FROM fengling20191112.mka_memberses m
+WHERE m.CustomerId = ?;
+-- 同比增长率在应用层计算：(本期 - 上期) / 上期 * 100","sql"
+"f8b582e0-0707-53d0-9377-faec50ef9e36-sql","查询召回会员数","SELECT COUNT(DISTINCT curr_actions.member_id) AS `召回会员数`
+FROM (
+    SELECT d.UserId AS member_id, MIN(d.CreatedTime) AS first_curr_action
+    FROM fengling20191112.mka_integraldetails d
+    WHERE d.CustomerId = ? AND d.PointType = 0
+      AND d.CreatedTime BETWEEN ? AND ?
+    GROUP BY d.UserId
+
+    UNION ALL
+
+    SELECT r.ParticipantId AS member_id, MIN(r.CreatedAt) AS first_curr_action
+    FROM fengling20191112.afe_activity_record r
+    INNER JOIN fengling20191112.afe_activity a
+        ON a.ActivityId = r.ActivityId AND a.CustomerId = r.CustomerId
+    WHERE r.CustomerId = ? AND a.SuitableTarget = 'Customer'
+      AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+      AND r.CreatedAt BETWEEN ? AND ?
+      AND r.ParticipantId > 0
+    GROUP BY r.ParticipantId
+) curr_actions
+INNER JOIN (
+    SELECT member_id, MAX(last_action) AS prev_last_active
+    FROM (
+        SELECT UserId AS member_id, MAX(CreatedTime) AS last_action
+        FROM fengling20191112.mka_integraldetails
+        WHERE CustomerId = ? AND PointType = 0
+          AND CreatedTime < ?
+        GROUP BY UserId
+
+        UNION ALL
+
+        SELECT r2.ParticipantId AS member_id, MAX(r2.CreatedAt) AS last_action
+        FROM fengling20191112.afe_activity_record r2
+        INNER JOIN fengling20191112.afe_activity a2
+            ON a2.ActivityId = r2.ActivityId AND a2.CustomerId = r2.CustomerId
+        WHERE r2.CustomerId = ? AND a2.SuitableTarget = 'Customer'
+          AND (r2.IsRebate = 0 OR r2.IsRebate IS NULL)
+          AND r2.CreatedAt < ?
+          AND r2.ParticipantId > 0
+        GROUP BY r2.ParticipantId
+    ) prev_all
+    GROUP BY member_id
+) prev_actions ON curr_actions.member_id = prev_actions.member_id
+WHERE dateDiff('day', prev_actions.prev_last_active, curr_actions.first_curr_action) > ?
+SETTINGS distributed_product_mode = 'allow';
+-- 最后一个 ? 传入 churn_threshold_days，默认 90","sql"
+"e719c322-ee3c-59d9-96a7-6153fc428f15-sql","查询新增会员数","SELECT COUNT(DISTINCT m.Id) AS `新增会员数`
+FROM fengling20191112.mka_memberses m
+WHERE m.CustomerId = ?
+  AND m.CreatedTime BETWEEN ? AND ?;","sql"
+"ea18160e-8739-5d93-ac56-abdc7e7c6799-sql","查询异常查询次数","SELECT
+    SUM(sr.IsFleeing) AS `窜货触发次数`,
+    COUNT(DISTINCT CASE WHEN sr.IsFleeing = 1 THEN sr.Qrcode END) AS `涉及窜货码数`,
+    COUNT(DISTINCT CASE WHEN sr.IsFleeing = 1 THEN sr.UserId END) AS `涉及会员数`
+FROM fengling20191112.afe_scanqrcode_record sr
+WHERE sr.CustomerId = ?
+  AND sr.CreatedAt BETWEEN ? AND ?;","sql"
+"cdee4905-3716-54dd-821d-31c4a0ab61e1-sql","按产品/渠道查询积分参与次数","SELECT
+    d.GoodsName AS `产品`,
+    d.ClientName AS `经销商`,
+    d.StoreName AS `门店`,
+    COUNT(*) AS `积分次数`,
+    COUNT(DISTINCT d.UserId) AS `积分人数`,
+    SUM(d.Points) AS `积分总量`
+FROM fengling20191112.mka_integraldetails d
+WHERE d.CustomerId = ?
+  AND d.PointType = 0
+  AND d.CreatedTime BETWEEN ? AND ?
+GROUP BY d.GoodsName, d.ClientName, d.StoreName
+ORDER BY `积分次数` DESC;","sql"
+"f728da27-fcd3-50ac-987c-fb3add3dc6d3-sql","查询活动渠道商分析","SELECT
+    r.ClientName AS `经销商`,
+    r.DistributorName AS `分销商`,
+    r.StoreName AS `门店`,
+    COUNT(r.RecordId) AS `参与人次`,
+    COUNT(DISTINCT r.ParticipantId) AS `参与人数`,
+    COUNT(DISTINCT CASE WHEN aw.Status = 1 THEN aw.RecordId END) AS `中奖次数`
+FROM fengling20191112.afe_activity_record r
+INNER JOIN fengling20191112.afe_activity a
+    ON a.ActivityId = r.ActivityId AND a.CustomerId = r.CustomerId
+LEFT JOIN fengling20191112.afe_activity_award aw
+    ON aw.RecordId = r.RecordId AND aw.CustomerId = r.CustomerId
+WHERE r.CustomerId = ?
+  AND r.ActivityId = ?
+  AND a.SuitableTarget = 'Customer'
+  AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+GROUP BY r.ClientName, r.DistributorName, r.StoreName
+ORDER BY `参与人次` DESC
+SETTINGS distributed_product_mode = 'allow';","sql"
+"2f8c8b10-631e-5298-a6f0-a2cac0170d46-sql","查询活动地域分析","SELECT
+    r.Province AS `省`,
+    r.City AS `市`,
+    r.Region AS `区`,
+    COUNT(r.RecordId) AS `参与人次`,
+    COUNT(DISTINCT r.ParticipantId) AS `参与人数`,
+    COUNT(DISTINCT CASE WHEN aw.Status = 1 THEN aw.RecordId END) AS `中奖次数`,
+    SUM(aw.Amount) AS `发放金额`
+FROM fengling20191112.afe_activity_record r
+INNER JOIN fengling20191112.afe_activity a
+    ON a.ActivityId = r.ActivityId AND a.CustomerId = r.CustomerId
+LEFT JOIN fengling20191112.afe_activity_award aw
+    ON aw.RecordId = r.RecordId AND aw.CustomerId = r.CustomerId
+WHERE r.CustomerId = ?
+  AND r.ActivityId = ?
+  AND a.SuitableTarget = 'Customer'
+  AND (r.IsRebate = 0 OR r.IsRebate IS NULL)
+GROUP BY r.Province, r.City, r.Region
+ORDER BY `参与人次` DESC
+SETTINGS distributed_product_mode = 'allow';","sql"

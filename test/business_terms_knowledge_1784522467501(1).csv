@@ -1,0 +1,523 @@
+﻿"ID","生效范围","规则内容","训练类型"
+"9f0fa676-0d89-5e2c-8dc9-659f88c979c0-doc","全局共享","### M-003 · 活跃会员数
+
+**别名**: 活跃用户、月活、MAU、周活、WAU、日活、DAU
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 行为型 · 健康度指标
+
+**定义**: 统计周期内产生扫码行为（`afe_scanqrcode_record`）或积分收入（`mka_integraldetails.PointType=0`）的去重会员数。纯登录不计入。
+
+**主数据表**: `afe_scanqrcode_record`、`mka_integraldetails`
+**去重字段**: `UserId`（= `mka_memberses.Id`）
+
+**活跃率**:
+
+**统计维度**: 时间（扫码 `CreatedAt` / 积分 `CreatedTime`），渠道（ClientId/DistributorId/StoreId），地域（ProvinceCode/CityCode/AreaCode），产品（GoodsId/GoodsCode）
+**适用角色**: 品牌运营管理员、销售主管、业务员
+**标签**: `#健康度指标` `#afe_scanqrcode_record.UserId` `#mka_integraldetails.UserId` `#MAU/WAU/DAU` `#活跃率`
+
+---","documentation"
+"687fce76-2289-5eed-a862-d4f6d87d46d7-doc","全局共享","### M-004 · 流失会员数
+
+**别名**: 沉默会员、不活跃会员、流失用户
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 风险型 · 健康度指标
+
+**定义**: 注册会员中，距今最近一次扫码行为超过 N 天（默认 90 天），或从未有过扫码记录的会员数。
+
+**主数据表**: `mka_memberses` LEFT JOIN `afe_scanqrcode_record`
+**去重字段**: `mka_memberses.Id`
+**配置项**: `churn_threshold_days`（默认 90 天）
+
+**统计维度**: 最近行为时间（last_active）、归属渠道（ClientId/StoreId）
+**适用角色**: 品牌运营管理员、销售主管、业务员
+**配置项**: `churn_threshold_days`（快消品建议 30 天，耐用品建议 180 天）
+**标签**: `#风险指标` `#mka_memberses + afe_scanqrcode_record` `#阈值可配置`
+
+---","documentation"
+"3aa03331-dc5b-5971-8f6a-c27f0a033ab8-doc","全局共享","### M-005 · 复购会员数
+
+**别名**: 复购用户、重复购买会员、回头客
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 购买型 · 忠诚度指标
+
+**定义**: 统计周期内产生 ≥2 次有效购买行为的去重会员数。购买行为来源 = 积分收入（`PointType=0`）+ 消费者活动参与（排除返利），两类合并去重后计数。
+
+**主数据表**: `mka_integraldetails` + `afe_activity_record`
+**去重字段**: `UserId` / `ParticipantId`（均映射至 `mka_memberses.Id`）
+
+**按门店+产品拆分（复购 & 新客）**:
+
+> ⚠️ 如果品牌只使用积分活动（无抽奖），可只查 `mka_integraldetails`；如果品牌只使用抽奖活动，可只查 `afe_activity_record`；两类都有时必须 UNION ALL 合并后再判断 ≥2。**禁止使用 `afe_scanqrcode_record` 分析复购**，扫码不等于购买。
+
+**统计维度**: 时间（action_time）、产品（GoodsId，来源于积分流水）、渠道（ClientId/StoreId）
+**适用角色**: 品牌运营管理员、销售主管、业务员
+**标签**: `#忠诚度指标` `#积分+活动双来源` `#UNION ALL合并去重` `#mka_integraldetails+afe_activity_record` `#新客` `#复购` `#门店维度` `#产品维度` `#禁止使用afe_scanqrcode_record`
+
+---","documentation"
+"6abcb8e6-355f-53d1-9e63-549ee02e923c-doc","全局共享","### M-007 · 召回会员数
+
+**别名**: 回流会员、重激活用户、唤醒会员
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 回流型 · 运营指标
+
+**定义**: 曾被判定为流失（距最近有效行为 > N 天）的会员，在统计周期内重新产生购买行为的去重数。购买行为来源与 M-005 一致（积分收入 + 消费者活动参与）。
+
+**主数据表**: `mka_integraldetails` + `afe_activity_record`
+**去重字段**: `mka_memberses.Id`
+**配置项**: `churn_threshold_days`（默认 90 天，与 M-004 一致）
+
+**依赖指标**: M-004（流失阈值 N 与流失定义保持一致）
+**适用角色**: 品牌运营管理员、销售主管、业务员
+**标签**: `#运营指标` `#积分+活动双来源` `#UNION合并判断流失间隔` `#流失阈值一致`
+
+---","documentation"
+"4904669e-992f-5275-8035-c5273e9075ca-doc","全局共享","### M-008 · 会员留存率
+
+**别名**: 用户留存、N日留存、次月留存、粘性留存
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 队列分析型 · 粘性指标
+
+**定义**: 某注册队列中，在后续第 N 天仍有有效行为（扫码 + 积分收入）的会员比例。合并两个维度判断，任一有行为即视为留存。
+
+**主数据表**: `mka_memberses` JOIN `afe_scanqrcode_record` / `mka_integraldetails`
+
+**常用观察节点**: 7日、30日、90日留存
+**统计维度**: 注册时间（CreatedTime，Cohort）、归属渠道
+**适用角色**: 品牌运营管理员
+**标签**: `#粘性指标` `#队列分析` `#mka_memberses + afe_scanqrcode_record` `#扫码+积分双维度`
+
+---","documentation"
+"027432c8-f7f6-5fd0-9e0d-34d7c61114c6-doc","全局共享","### M-009 · 会员标签分布
+
+**别名**: 标签会员分布、会员标签分析、会员分群分布
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 分布型 · 会员分群指标
+
+**定义**: 按会员标签维度统计各标签下的会员数量分布。`TargetType = 1` 表示关联目标为会员（`TargetId` = `mka_memberses.Id`）。
+
+**主数据表**: `fls_member_tag` JOIN `fls_tag`
+**去重字段**: `fls_member_tag.TargetId`（当 `TargetType = 1` 时 = `mka_memberses.Id`）
+
+**多标签交叉分析**:
+
+**统计维度**: 标签名称（TagName）、标签编码（TagCode）、时间（可按标签打标时间过滤）
+**适用角色**: 品牌运营管理员
+**标签**: `#分群指标` `#标签维度` `#会员分布` `#多标签交叉分析`
+
+---
+
+## C. 渠道类指标
+
+> 前缀 `C`，适用系统：微码 · 蜂铃。
+
+---","documentation"
+"6fba6927-2737-5e2e-8a7d-e8eaa7473109-doc","全局共享","### C-001 · 渠道动销率
+
+**别名**: 动销率、产品流转率
+**所属模块**: 微码 / 防窜货 · 蜂铃 / 渠道数字化
+**指标类型**: 比率型 · 渠道效率指标
+
+**定义**: 统计周期内有扫码出库信号的 SKU 数，占该渠道在库 SKU 总数的比例。出库信号来源：`IsChannelAwarded = 0`（消费者积分）。
+
+**主数据表**: `afe_scanqrcode_record`
+
+**统计维度**: 渠道（ClientId/DistributorId/StoreId）、产品（GoodsId）、时间、区域、业务员
+**适用角色**: 品牌运营管理员、销售主管、业务员、经/分销商
+**标签**: `#渠道效率指标` `#IsChannelAwarded=0` `#afe_scanqrcode_record`
+
+---","documentation"
+"7190cf39-e3a1-57be-9e15-68c46d3e15b7-doc","全局共享","### K-001 · 活动参与次数
+
+**别名**: 活动参与次数、扫码参与次数、活动流水量
+**所属模块**: 蜂铃 / 营销活动
+**指标类型**: 计数型（不去重）· 流量规模指标
+
+**定义**: 统计周期内活动参与记录总条数。同一用户多次参与重复计入，反映活动的绝对流量规模。**必须排除返利记录**。
+
+> ⚠️ 参与次数（`COUNT(RecordId)`）≠ 参与人次（`COUNT(ParticipantId)`）≠ 参与人数（`COUNT(DISTINCT ParticipantId)`）。本指标统计**参与次数**。
+
+**主数据表**: `afe_activity_record`
+
+**统计维度**: 时间（CreatedAt）、活动（ActivityId）、区域（Province/City）、产品（GoodsId）
+**适用角色**: 品牌运营管理员、销售主管、业务员、经/分销商、店长、店员
+**标签**: `#流量规模指标` `#afe_activity_record` `#IsRebate=0必加` `#次数非人次非人数`
+
+---","documentation"
+"14a0f792-00ca-58ce-8198-4cbe2077da46-doc","全局共享","### K-002 · 活动参与人数
+
+**别名**: 活动参与人数、活动覆盖用户数、活动 UV
+**所属模块**: 蜂铃 / 营销活动
+**指标类型**: 计数型（去重）· 流量质量指标
+
+**定义**: 统计周期内参与活动的去重会员数。前提：`SuitableTarget = 'Customer'`，排除返利，`ParticipantId` 去重。
+
+**主数据表**: `afe_activity_record` JOIN `afe_activity`
+**去重字段**: `ParticipantId`
+
+**多活动对比**:
+
+**适用角色**: 品牌运营管理员、销售主管、业务员、经/分销商、店长、店员
+**标签**: `#流量质量指标` `#ParticipantId去重` `#SuitableTarget=Customer必须确认` `#IsRebate=0必加`
+
+---","documentation"
+"cd3e92ef-d70b-5141-a739-f20a737d545e-doc","全局共享","### K-003 · 活动拉新会员数
+
+**别名**: 活动新增用户、活动拉新
+**所属模块**: 蜂铃 / 营销活动
+**指标类型**: 计数型（去重）· 拉新效果指标
+
+**定义**: 通过参与本次活动而在活动期间首次注册的会员数。拉新判定依据 `mka_memberses.CreatedTime` 落在活动时间区间内。拉新是""注册行为""，不是首购。
+
+**主数据表**: `afe_activity_record` JOIN `mka_memberses`
+
+**衍生指标**: 活动拉新率 = 活动拉新会员数 / 活动参与人数 × 100%（应用层计算）
+**统计维度**: 时间（活动时间）、活动（ActivityId）、区域（Province/City）、渠道商（ClientId）
+**适用角色**: 品牌运营管理员、销售主管
+**标签**: `#拉新效果指标` `#mka_memberses.CreatedTime` `#非首购` `#IsRebate=0必加`
+
+---","documentation"
+"4c01a2c4-ebff-598b-8b0f-e17dec08fd60-doc","全局共享","### K-004 · 礼品领取率
+
+**别名**: 领取率、礼品发放分析、奖品领取情况
+**所属模块**: 蜂铃 / 营销活动 · 积分商城
+**指标类型**: 比率型 · 营销成本指标
+
+**定义**: 已领取奖品数 / 奖品发放总量。`Status`：0=未领取，1=已领取（已核销）。领取率 ≠ 兑换率。
+
+**主数据表**: `fengling20191112.afe_activity_award`
+
+**统计维度**: 时间（CreatedAt）、礼品类型（PrizeType）、奖品状态（Status）
+**适用角色**: 品牌运营管理员
+**标签**: `#营销成本指标` `#afe_activity_award` `#Status=1已领取Status=0未领取` `#领取率非兑换率`
+
+---","documentation"
+"eb3a079c-b189-5832-bf99-76257bad00fe-doc","全局共享","### K-005 · 积分参与次数
+
+**别名**: 积分次数、积分行为、积分流水量
+**所属模块**: 蜂铃 / 会员扫码积分 · 门店扫码积分
+**指标类型**: 计数型 · 营销参与指标
+
+**定义**: 统计周期内积分收入次数（`PointType = 0`）。`PointType = 0` 为积分收入，`PointType = 1` 为积分支出。
+
+> ⚠️ `afe_scanqrcode_record` 不记录积分流水，不可用于统计积分次数。`IsChannelAwarded` 字段已废弃。
+
+**主数据表**: `fengling20191112.mka_integraldetails`
+
+**积分支出分析**:
+
+**统计维度**: 产品（GoodsId/GoodsName）、经销商（ClientId/ClientName）、门店（StoreId/StoreName）、分销商（DistributorId）、时间（CreatedTime）
+**适用角色**: 品牌运营管理员、销售主管、业务员、经/分销商、店长、店员
+**标签**: `#mka_integraldetails` `#PointType=0积分收入` `#不使用afe_scanqrcode_record`
+
+---","documentation"
+"0427642b-0c27-5d1b-9ccb-84ee5d7946fc-doc","全局共享","### K-006 · 活动时段活跃度
+
+**别名**: 活动高峰时段、扫码时段分布
+**所属模块**: 蜂铃 / 营销活动
+**指标类型**: 分布型 · 行为分析指标
+
+**定义**: 按小时维度分析活动扫码参与的频率分布。
+
+**标签**: `#时段分布` `#formatDateTime小时粒度` `#IsRebate=0必加`
+
+---","documentation"
+"82ca1a33-6c39-561b-8b77-be6a96b00235-doc","全局共享","### K-007 · 活动地域分析
+
+**别名**: 活动区域分布、参与地域热力
+**所属模块**: 蜂铃 / 营销活动
+**指标类型**: 分布型 · 地域分析指标
+
+**定义**: 按省/市/区分析活动参与人次、人数及中奖情况。
+
+**标签**: `#地域分布` `#三表关联` `#IsRebate=0必加`
+
+---","documentation"
+"4f1d8d8b-69d1-59c6-94aa-64d31fefbdcc-doc","全局共享","### C-002 · 渠道库存周转率
+
+**别名**: 库存周转、周转天数
+**所属模块**: 微码 / 防窜货
+**指标类型**: 比率型 · 效率指标
+
+**定义**: 统计周期内渠道总出库量与期间平均库存量之比（依赖仓库出入库表）。
+
+**标签**: `#效率指标` `#积压预警` `#依赖仓库表`
+
+---","documentation"
+"0ad8289a-9ed8-5260-ae60-af9283039153-doc","全局共享","### C-003 · 渠道退货率
+
+**别名**: 退货率、退货比例
+**所属模块**: 微码 / 防窜货
+**指标类型**: 比率型 · 风险指标
+
+**定义**: 统计周期内某渠道退货数量占总出库数量的比例。退货率 > 20%（可配置）连续 2 周期触发预警。
+
+依赖仓库退货流水表（需对接），口径：退货量 / 出库量 × 100%
+
+**配置项**: `return_rate_threshold`（默认 20%）
+
+**标签**: `#风险指标` `#支持阈值预警` `#依赖仓库表`
+
+---","documentation"
+"6f73c6d6-f008-509c-9376-04f8731902a5-doc","全局共享","### C-004 · 渠道覆盖率
+
+**别名**: 渠道覆盖、渠道开拓进度
+**所属模块**: 蜂铃 / 渠道数字化
+**指标类型**: 比率型 · 拓展指标
+
+**定义**: 某区域已开通渠道（有扫码记录的渠道）数量占该区域目标渠道总数的比例。
+
+**标签**: `#渠道拓展指标` `#afe_scanqrcode_record.ClientId`
+
+---","documentation"
+"7d0ffa5d-bb4f-5361-9c0b-d65f7a610008-doc","全局共享","### C-006 · 优质渠道商
+
+**别名**: 优秀经销商、明星渠道商
+**所属模块**: 微码 · 蜂铃 / 渠道数字化
+**指标类型**: 复合型 · 综合评估指标
+
+**定义**: 满足以下全部条件的渠道商（AND 关系）自动评定为优质：
+
+```
+动销率 > 60%
+AND 退货率 < 5%
+AND 统计周期内 IsFleeing = 1 的记录数 = 0
+AND 近 3 个月持续有入库记录
+```
+
+**窜货数量查询**:
+
+**标签**: `#综合评估指标` `#复合型` `#IsFleeing+动销+退货`
+
+---","documentation"
+"c65d49bf-5586-576b-8a3e-1fb082828c09-doc","全局共享","### S-003 · 溯源查询总次数
+
+**别名**: 溯源次数、产品溯源
+**所属模块**: 微码 / 溯源查询
+**指标类型**: 计数型 · 消费者信任指标
+
+**定义**: 统计周期内用户进行产品溯源查询的总次数，通过 `SenceType` 或 `QrcodeType` 与防伪查询区分。
+
+**标签**: `#消费者信任指标` `#SenceType区分防伪与溯源`
+
+---
+
+## P. 物码 PIM 类指标
+
+> 前缀 `P`，适用系统：PIM 码中台 · 微码。
+
+---","documentation"
+"58665991-5065-51a3-80b3-71e6cb6ba74f-doc","全局共享","### P-001 · 生码量
+
+**别名**: 生成码数、生产码量
+**所属模块**: PIM 码中台 / 生码业务
+**指标类型**: 计数型 · 基础生产指标
+
+**定义**: 统计周期内生码任务执行成功且绑定产品成功的码总量。
+
+**主数据表**: `pim_code_task`（PIM 模块，待对接）
+
+**统计维度**: 客户（CustomerId）、物料、供应商、时间（任务创建时间）
+
+**标签**: `#基础生产指标` `#PIM模块` `#物码起点`
+
+---","documentation"
+"b57d170c-4f8b-56e0-b5b0-9a51e489532a-doc","全局共享","### P-002 · 下码量
+
+**别名**: 下载码量、码包下载数
+**所属模块**: PIM 码中台 / 生码业务
+**指标类型**: 计数型 · 流转指标
+
+**定义**: 码包下载成功的码数量合计，统计维度为下载时间。
+
+**主数据表**: `pim_code_download`（PIM 模块，待对接）
+
+**标签**: `#流转指标` `#PIM模块`
+
+---","documentation"
+"abc4c376-81a3-5776-a5b2-6273e3d2aeb7-doc","全局共享","### P-003 · 标签激活率
+
+**别名**: 激活率、码激活率
+**所属模块**: 微码 / 授权发标
+**指标类型**: 比率型 · 使用效率指标
+
+**定义**: 已发放标签中，首次扫码（`afe_scanqrcode_record` 中该码有记录）的比例。
+
+**标签**: `#使用效率指标` `#首次扫码=激活` `#afe_scanqrcode_record`
+
+---
+
+## K. 营销积分类指标
+
+> 前缀 `K`，适用系统：蜂铃。
+> **核心表**：`afe_activity_record`（排除 `IsRebate=1`）、`afe_activity_award`、`afe_scanqrcode_record`、`mka_integraldetails`。
+> **会员活动统计前提**：必须确认 `afe_activity.SuitableTarget = 'Customer'`。
+
+---","documentation"
+"f5f674cb-5f15-5ac7-853a-18710bd80163-doc","全局共享","### K-008 · 活动渠道商分析
+
+**别名**: 渠道活动表现、经销商活动参与度
+**所属模块**: 蜂铃 / 营销活动
+**指标类型**: 分布型 · 渠道分析指标
+
+**定义**: 按经销商/分销商/门店分析活动参与情况。
+
+> ⚠️ `afe_activity_award` 与 `afe_activity_record` 是 1:N 关系，中奖次数用 `COUNT(DISTINCT CASE WHEN Status=1 THEN RecordId END)` 去重。
+
+**标签**: `#渠道分析` `#ClientId/StoreId维度` `#IsRebate=0必加` `#中奖次数按RecordId去重`
+
+---","documentation"
+"c442f8a8-b9a8-5691-a300-7dc02e482af8-doc","全局共享","### M-001 · 注册会员数
+
+**别名**: 会员总数、累计会员、会员规模
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 累计型 · 规模指标
+
+**定义**: 历史累计的、在平台完成注册的有效会员总量。以 `mka_memberses.Id` 全局去重。
+
+**主数据表**: `mka_memberses`
+**去重字段**: `Id`
+
+**时间字段**: `mka_memberses.CreatedTime`（注册时间）
+**统计维度**: 注册时间（CreatedTime）、归属经销商（ClientCode/ClientName）、归属分销商（DistributorId）、归属门店（StoreId/StoreName）、导购（PromoterUserId）
+**适用角色**: 品牌运营管理员（全量）、销售主管（区域内）、业务员（负责渠道内）、经/分销商（本渠道内）、店长/店员（本门店内）
+**标签**: `#规模指标` `#累计型` `#mka_memberses` `#Id去重`
+
+---","documentation"
+"81a1abe2-a973-54e3-a4ab-83e63376d998-doc","全局共享","### M-002 · 新增会员数
+
+**别名**: 新增用户、新注册会员、拉新数量
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 流量型 · 拉新指标
+
+**定义**: 统计周期内首次完成注册的会员数量，以 `CreatedTime` 为注册时间口径。
+
+**主数据表**: `mka_memberses`
+**去重字段**: `Id`
+**时间字段**: `CreatedTime`
+
+**同比/环比**:
+
+**门店维度拆分**:
+
+**首购产品维度**:
+
+> ⚠️ 新增会员口径：按 `CreatedTime`（注册时间），不是首购时间。如需""首购人数""，必须查 `fls_firstbuy_member`，两者含义不同。
+
+**统计维度**: 注册时间（CreatedTime）、归属经销商（ClientName）、归属分销商（DistributorId）、归属门店（StoreId/StoreName）、导购（PromoterUserId）、首购产品（通过关联 `fls_firstbuy_member.GoodsCode/GoodsName` 获取）
+**适用角色**: 品牌运营管理员、销售主管、业务员、经/分销商、门店
+**标签**: `#拉新指标` `#mka_memberses.CreatedTime` `#Id去重` `#支持同比环比` `#门店维度` `#首购产品维度`
+
+---","documentation"
+"c35bfc33-99d1-5b65-b510-a72bc48bc489-doc","全局共享","### M-006 · 首购会员数
+
+**别名**: 首次购买会员、首购用户、新购买用户
+**所属模块**: 蜂铃 / 会员分析
+**指标类型**: 计数型 · 首购指标
+
+**定义**: 统计周期内发生首次购买行为的去重会员数。首购判断唯一来源：`fls_firstbuy_member`，不得从扫码表或活动表推断。须用 `MIN(CreatedAt)` 去重。
+
+**主数据表**: `fls_firstbuy_member`
+**去重字段**: `MemberId`
+
+**带渠道信息**:
+
+**统计维度**: 首购时间（CreatedAt）、首购产品（GoodsCode/GoodsName）、首购经销商（CodeClientId）、首购门店（CodeStoreId）、关联活动（ActivityId）
+**适用角色**: 品牌运营管理员、销售主管、业务员
+**标签**: `#首购指标` `#fls_firstbuy_member` `#MIN(CreatedAt)去重` `#禁止从扫码表推断`
+
+---","documentation"
+"34dbf8f0-131d-5f68-b29a-bf74e37cd3be-doc","全局共享","### C-005 · 窜出次数
+
+**别名**: 窜货次数、跨区销售次数
+**所属模块**: 微码 / 防窜货
+**指标类型**: 计数型 · 防窜货核心指标
+
+**定义**: 统计周期内 `IsFleeing = 1` 的记录总次数，即货品在非授权区域被扫码的记录数。
+
+**主数据表**: `afe_scanqrcode_record`
+**关键字段**: `IsFleeing`（1=窜货）
+
+**预警规则**: 窜出次数 > `diversion_threshold`（默认 10 次/周期）自动触发预警
+**统计维度**: 时间（CreatedAt）、查询区域（Province/City/Region）、出库渠道商（ClientId）、产品（GoodsId）、批次（BatchCode）
+**适用角色**: 品牌运营管理员、销售主管、业务员
+**标签**: `#防窜货核心指标` `#IsFleeing=1` `#afe_scanqrcode_record`
+
+---","documentation"
+"6ff26762-8f18-56cb-b67d-06577a67b3f8-doc","全局共享","### C-007 · 异常渠道商 — R1 无动销检测
+
+**别名**: 问题经销商、风险渠道商
+**所属模块**: 微码 / 防窜货
+**指标类型**: 规则触发型 · 风险预警指标
+
+**定义**: 连续 N 天无扫码记录的渠道商自动标注异常。触发规则 R1。
+
+**主数据表**: `afe_scanqrcode_record`
+**配置项**: `no_sales_days`（默认 90 天）
+
+**标签**: `#风险预警指标` `#规则触发型` `#无动销`
+
+---
+
+## S. 防伪溯源类指标
+
+> 前缀 `S`，适用系统：微码。
+
+---","documentation"
+"b54b9dca-b996-5345-aabb-6635c34228cb-doc","全局共享","### S-001 · 防伪查询总次数
+
+**别名**: 防伪次数、扫码查询、验真次数
+**所属模块**: 微码 / 防伪查询
+**指标类型**: 计数型 · 防伪基础指标
+
+**定义**: 统计周期内防伪码被扫描查询的总次数（含全部状态）。同一码多次查询重复计入。
+
+**主数据表**: `afe_scanqrcode_record`
+
+**统计维度**: 产品（GoodsId/GoodsName）、查询区域（Province/City/Region）、出库渠道商（ClientId）、时间（CreatedAt）
+**适用角色**: 品牌运营管理员
+**标签**: `#防伪基础指标` `#afe_scanqrcode_record` `#人次不去重 人数去重`
+
+---","documentation"
+"4eab11da-8cb5-55e5-b8af-48a0082f5b9c-doc","全局共享","### S-002 · 异常查询次数
+
+**别名**: 异常防伪、风险查询、可疑扫码
+**所属模块**: 微码 / 防伪查询
+**指标类型**: 分类计数型 · 风控核心指标
+
+**定义**: `IsFleeing = 1` 的扫码记录数（窜货触发）的统计分析。
+
+**主数据表**: `afe_scanqrcode_record`
+
+**标签**: `#风控指标` `#IsFleeing=1` `#核心预警数据`
+
+---
+
+## K. 营销积分类指标
+
+> 前缀 `K`，适用系统：蜂铃。
+> **核心表**：`afe_activity_record`（排除 `IsRebate=1`）、`afe_activity_award`、`afe_scanqrcode_record`、`mka_integraldetails`。
+> **会员活动统计前提**：必须确认 `afe_activity.SuitableTarget = 'Customer'`。
+
+---","documentation"
+"224f0a1b-0dac-5974-8bbb-0cc2a5d3e733-doc","全局共享","防伪码查询记录存储在 lgs_fakeqrecs 表，QueryStatus 字段表示查询状态；afe_scanqrcode_record 是扫码行为表（会员扫码领积分），两者业务含义完全不同，不可混用","documentation"
+"528a2ed3-5ac7-5958-801f-a018d52db262-doc","全局共享","扫码行为与活跃会员口径：凡是询问“扫码次数、扫码趋势、扫码会员、活跃会员、活跃率、扫码门店、窜货扫码”等营销扫码行为，优先使用 `afe_scanqrcode_record`。`afe_scanqrcode_record.UserId` 为会员ID，关联 `mka_memberses.Id`；`CreatedAt` 为扫码发生时间；`StoreId/StoreName` 为扫码发生或码关联门店；`IsFleeing=1` 表示窜货。注意：防伪码查询、超次查询、冻结查询、异常查询不要使用本表，应使用 `lgs_fakeqrecs`。","documentation"
+"83169f36-cb26-5e81-aebb-21211b9bb53c-doc","全局共享","防伪码查询口径：凡是询问“防伪码查询次数、防伪码查询趋势、超次查询、冻结状态、异常查询、防伪码涉及产品/经销商”等，必须使用 `lgs_fakeqrecs`。查询时间使用 `FSystime`，防伪码字段使用 `FantiFakeBar`，产品字段使用 `FGoodsCode/FGoodsName`，经销商字段使用 `FClientCode/FClientName`。统计查询次数用 `COUNT(*)`；统计防伪码数量用 `COUNT(DISTINCT FantiFakeBar)`。","documentation"
+"4272962a-90d3-57ec-a395-6707a84245f3-doc","全局共享","防伪码状态口径：`lgs_fakeqrecs.QueryStatus` 表示防伪码查询结果状态：1=首次查询，2=多次/超次查询，3=冻结，4=错误，6=未激活。判断“超次查询”必须使用 `QueryStatus = 2`，不要用同一码查询次数大于1自行推断。判断“冻结状态”必须使用 `QueryStatus = 3`。`FQryStatus` 是窜货状态字段，不要与 `QueryStatus` 混用。","documentation"
+"be41b66f-ceca-519a-9ac1-ac2afd43330e-doc","全局共享","门店口径区分：`bis_store` 是系统/组织架构中的门店主数据表，仅当用户明确询问“系统登记门店、门店档案、门店基础信息”时使用。会员所属门店统计应优先使用 `mka_memberses.StoreId/StoreCode/StoreName`；扫码行为门店统计应优先使用 `afe_scanqrcode_record.StoreId/StoreCode/StoreName`；异店扫码门店统计应优先使用 `mka_member_different_store_record`。不要看到“门店”就默认使用 `bis_store`。","documentation"
+"df7d042d-3b54-5b2c-8851-b7dfadb660a5-doc","全局共享","有/无扫码门店口径：询问“近N天有扫码行为的门店、无扫码行为的门店、至今没有会员注册但有扫码记录的门店”等，扫码事实范围应来自 `afe_scanqrcode_record`；会员注册事实范围应来自 `mka_memberses`。不要用 `bis_store` 直接代表业务中实际发生过扫码或注册的门店。","documentation"
+"8a237c70-87b9-5815-bc44-2438910b5ae4-doc","全局共享","积分流水收入口径：`mka_integraldetails` 是会员积分明细表。区分收入/支出时优先使用 `PointType`：`PointType=0` 表示收入/扫码积分，`PointType=1` 表示支出/积分兑换。`Points` 是积分数值，正负号可辅助理解，但不要仅用 `Points > 0` 或 `Points < 0` 替代 `PointType` 口径。积分流水时间字段使用 `CreatedTime`。","documentation"
+"e6567e20-afab-5550-bc53-a12e02bad31e-doc","全局共享","会员积分余额口径：查询会员当前可用积分余额、积分余额TOP会员时，应使用 `mka_memberses.TotalPoints - mka_memberses.UsePoints`。不要用 `mka_integraldetails` 累加流水来计算当前余额。结果通常应包含会员ID、会员姓名、手机号、归属经销商、归属门店、历史总积分、已用积分、可用积分。","documentation"
+"22a97768-d423-5f6e-b437-49a583226126-doc","全局共享","首购会员口径：首购会员必须使用 `fls_firstbuy_member`。会员ID为 `MemberId`，首购时间为 `CreatedAt`，首购来源可参考 `SourceType/SourceId/ActivityId`。判断首购不要使用扫码表或活动表自行推断。若问题询问“首购后是否二次购买/后续购买”，应以 `fls_firstbuy_member` 确定首购人群和首购时间，再结合 `mka_integraldetails` 和/或 `afe_activity_record` 判断首购之后的购买/参与行为。","documentation"
+"d2a88aed-bc91-5ad5-b068-13c03febe1ac-doc","全局共享","活动礼品金额口径：询问“活动礼品发放金额、各活动礼品金额、活动奖品金额”时，通常需要 `afe_activity_award` 作为奖品/金额明细，并关联 `afe_activity_record` 获取参与记录，再关联 `afe_activity` 获取活动名称和活动对象。仅使用 `afe_activity_award` 会缺少活动维度和参与有效性过滤。","documentation"
+"e6a9997a-9ab0-51db-9ba4-74b8d397d96a-doc","全局共享","会员标签统计口径：`fls_member_tag` 是标签关联表，`fls_tag` 是标签主表。统计“各标签下会员数、标签会员占比”时，必须使用 `fls_member_tag.TargetType = 1` 表示会员标签；`TargetId` 在 `TargetType=1` 时关联 `mka_memberses.Id`；标签名称来自 `fls_tag.TagName`。不要把粉丝标签 `TargetType=2` 混入会员统计。","documentation"
+"1c98346c-d562-50db-a167-ef3991174a09-doc","全局共享","异店扫码口径：询问“异店扫码、会员发生过异店扫码、异店扫码最多门店”等，应优先使用 `mka_member_different_store_record`。会员字段为 `MemberId/MemberName/MemberPhone`；会员所属门店为 `MemberStoreId/MemberStoreName`；码出库门店为 `StoreId/StoreName`；扫码时间为 `ScanCodeTime`。按近N天统计时必须使用 `ScanCodeTime` 过滤。","documentation"
+"dda3650e-60f5-5442-a121-1e3b328dd903-doc","全局共享","会员归属变更口径：询问“会员归属变更、门店归属变更、变更频次”时，应使用 `mka_member_ownership_record`。该表的 `Content` 是变更内容JSON，包含新旧渠道/门店/经销商信息；`CreatedTime` 是变更发生时间；`MemberId` 关联 `mka_memberses.Id`。不要使用订单变更表或其他 change/order 表替代。","documentation"
+"fe1d86ef-b28e-5395-9482-dc0a929f5211-doc","全局共享","导购名下会员口径：询问“导购名下会员数、导购拉新排行”时，优先从 `mka_memberses` 统计会员归属。`PromoterUserId` 是归属导购ID，`PromoterName` 是归属导购名称，`PullNewPromoterId` 是拉新导购ID，`PullNewState` 可用于拉新状态。只有需要补充导购档案信息时才关联 `mka_promoters`，不要默认用活动记录定义导购拉新。","documentation"
+"0ed099bb-18cc-5915-b963-c24e19bd938f-doc","全局共享","物流库存当前库存口径：`lgs_clientstock` 是经销商库存月度汇总表。查询“当前库存、本月库存、月末库存”时，月份字段使用 `YeahMonth`，当前月应写 `YeahMonth = formatDateTime(now(), '%Y%m')`；库存数量优先使用 `MonthEndStock`。`MonthAllocationStoreNum` 不代表当前库存，不要用它与 `MonthEndStock` 做兜底合并。`ChangedStock` 是文本/变更记录字段，不适合作数值库存统计。","documentation"
+"39dfcb0c-9826-5f79-9649-77a5661157de-doc","全局共享","物流入库明细口径：`lgs_client_instoreorderdetails` 是经销商/分销商入库明细表。业务发生时间使用 `BillDate`，数量使用 `FactNum`，产品使用 `GoodsCode/GoodsName`，收货单位使用 `ClientCode/ClientName`，上级经销商使用 `ParentCode/ParentName`，单位类型使用 `ClientType`。按月统计入库数量时优先用 `BillDate`，不要用 `CreatedTime` 替代业务时间。","documentation"
+"9fe86ea6-909c-5d69-a160-bc6e5c6188df-doc","全局共享","物流出库明细口径：`lgs_clientoutstoreorderdetails` 是经销商/分销商/门店出库明细表。业务发生时间使用 `BillDate`，数量使用 `FactNum`，产品使用 `GoodsCode/GoodsName`，收货单位使用 `ClientCode/ClientName`，上级经销商使用 `ParentCode/ParentName`，门店使用 `StoreCode/StoreName`，单位类型使用 `ClientType`。询问经销商出库、分销商出库、门店出库时应根据 `ClientType` 和 Parent 字段区分层级。","documentation"
+"10639b5d-a15a-51a8-972c-543ac1485f07-doc","全局共享","物流退货/退库口径：`lgs_clientexitstoreorderdetails` 是退货/退库明细表，业务上“退库”等同于“退货”。业务发生时间使用 `BillDate`，退货数量使用 `FactNum`，产品使用 `GoodsCode/GoodsName`。`ClientCode/ClientName` 表示退货单位，`ParentCode/ParentName` 表示上级经销商，`ClientType` 和 `ExitUnitType` 用于区分经销商、分销商、门店。询问“退货率/退货数量”时应使用本表或 `lgs_clientstock` 的退货汇总字段，不要用普通出库表代替。","documentation"
+"65ff5743-d821-5b19-9ba9-c4a8293ef8ec-doc","全局共享","经销商调拨 vs 仓库调拨：`lgs_clientallocationdetails` 是经销商之间的调拨明细，`ClientId/ClientCode/ClientName` 为收货经销商，`OutClientId/OutClientCode/OutClientName` 为发货经销商。`lgs_allocationdetails` 是仓库之间的调拨明细，`DepotId/DepotCode/DepotName` 为收货仓库，`OutDepotId/OutDepotCode/OutDepotName` 为发货仓库。询问“经销商调拨”用前者，询问“仓库调拨”用后者。","documentation"
+"d026995a-fe45-51c2-9b16-c81a6cb819c5-doc","全局共享","物流业务时间字段规则：物流明细表中凡是存在 `BillDate`，按月、近N天、趋势、排行等业务统计必须优先使用 `BillDate` 作为业务发生时间。`CreatedTime` 只是系统记录创建时间，只有问题明确问“创建时间”时才使用。","documentation"
+"f7cdc0e4-d248-5b2a-8c51-1ca3888ba000-doc","全局共享","活动参与记录口径：`afe_activity_record` 是活动参与记录表，关联表`afe_activity`中的`ActivityId`。凡是使用 `afe_activity_record` 统计活动参与、活动中奖、活动礼品、活动复购时，必须过滤返利记录：`(IsRebate = 0 OR IsRebate IS NULL)`。若要把 `ParticipantId` 当会员ID，必须先确认关联的 `afe_activity.SuitableTarget = 'Customer'`，否则 `ParticipantId` 不能直接关联 `mka_memberses.Id`。","documentation"
