@@ -36,7 +36,9 @@ class RetrievedContext:
     similar_items: list = field(default_factory=list)
     similar_sql_hint: str = ""
     forced_table_candidates: set[str] = field(default_factory=set)
+    forbidden_table_candidates: set[str] = field(default_factory=set)
     confidence: float = 0.0
+    retrieval_quality: dict[str, float] = field(default_factory=dict)
     missing_slots: list[str] = field(default_factory=list)
 
     def to_trace(self) -> dict:
@@ -45,7 +47,9 @@ class RetrievedContext:
             "rule_count": len(self.rule_docs or []),
             "similar_sql_count": len(self.similar_items or []),
             "forced_tables": sorted(self.forced_table_candidates or []),
+            "forbidden_tables": sorted(self.forbidden_table_candidates or []),
             "confidence": self.confidence,
+            "quality": self.retrieval_quality,
             "missing_slots": self.missing_slots,
         }
 

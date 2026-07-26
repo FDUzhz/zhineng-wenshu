@@ -5,7 +5,7 @@
  * - 登录/认证：JWT 令牌管理、Axios 拦截器、登录表单、角色路由分发
  * - 数据源管理：连接远程数据库（MySQL/PostgreSQL/SQLServer/ClickHouse/SQLite/CSV）、
  *   快速切换已保存数据源、数据资产管家（表结构同步）
- * - 知识库管理：问答对训练数据、业务规则文档（个人/全局）、语义搜索
+ * - 知识库管理：问答对训练数据、业务规则文档（企业/全局）、语义搜索
  * - 会话管理：云端同步的对话记录、新建/删除/重命名/清空/置顶
  * - 看板管理：云端同步的图表看板、图表与源对话的联动同步
  * - 系统中央控制台：用户池管理、AI 引擎池配置、安全熔断设置、RBAC 权限树
@@ -176,13 +176,13 @@ export default function App() {
   const [searchDocResults, setSearchDocResults] = useState(null);
   const [knowledgeValidationResult, setKnowledgeValidationResult] = useState(null);
   const [ruleText, setRuleText] = useState('');
-  const [ruleScope, setRuleScope] = useState('personal');
+  const [ruleScope, setRuleScope] = useState('tenant');
   const [systemUsers, setSystemUsers] = useState([]);
 
   // 根据权限自动选择默认规则作用域
   useEffect(() => {
     if (!canTrainPersonalKB && canTrainGlobalKB) setRuleScope('global');
-    if (canTrainPersonalKB) setRuleScope('personal');
+    if (canTrainPersonalKB) setRuleScope('tenant');
   }, [canTrainPersonalKB, canTrainGlobalKB]);
 
   const [userSearchText, setUserSearchText] = useState('');
@@ -1079,7 +1079,7 @@ export default function App() {
   /**
    * 提交知识库条目的编辑——先删除旧条目再创建新条目（避免 ChromaDB 的原地更新兼容问题）。
    *
-   * 对于文档类型：保留原有的作用域标记（[GLOBAL] / [USER:xxx]），
+   * 对于文档类型：保留原有的作用域标记（[GLOBAL] / [TENANT:xxx] / [USER:xxx]），
    * 清除用户输入中可能混入的前缀后重新添加。
    */
   const handleEditKBSubmit = async () => {
@@ -1089,12 +1089,12 @@ export default function App() {
       await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
       if (editingItem.type === 'doc') {
         const isGlobal = (editingItem.content || '').startsWith('[GLOBAL]');
-        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+)\]\s*/i, '');
+        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+|TENANT:[^\]]+)\]\s*/i, '');
 
         await axios.post(`${API_BASE}/api/train_doc`, {
           content: cleanContent,
           username: currentUser.username,
-          scope: isGlobal ? 'global' : 'personal',
+          scope: isGlobal ? 'global' : 'tenant',
           tenant_id: currentUser.tenant_id
         });
       } else {
@@ -1105,6 +1105,8 @@ export default function App() {
       }
       message.success("修改成功");
       setIsEditKBModalVisible(false);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
       fetchKBData();
     } catch (error) { message.error(`修改失败`); }
     finally { setIsEditingKB(false); }
@@ -1114,7 +1116,12 @@ export default function App() {
    * 从知识库中删除指定条目。
    */
   const handleDeleteKBItem = async (id) => {
-    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
+    try {
+      await axios.delete(`${API_BASE}/api/training/${id}`);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
+      fetchKBData();
+    }
     catch (error) { message.error(`移除失败`); }
   };
 
@@ -1423,9 +1430,10 @@ export default function App() {
    *
    * 权限过滤逻辑：
    * - [GLOBAL] 标记的规则所有人可见
-   * - [USER:currentUser] 标记的规则仅本人可见
+   * - [TENANT:currentTenant] 标记的规则同企业用户可见
+   * - [USER:currentUser] 标记的旧规则仅本人可见
    * - 无前缀标记的旧数据（向后兼容）所有人可见
-   * - 其他用户的个人规则不显示
+   * - 其他企业或其他用户的专属规则不显示
    */
   const docKnowledge = kbData.filter(item => {
     const contentStr = (item.content || '').trim().toUpperCase();
@@ -1433,10 +1441,12 @@ export default function App() {
     const isDoc = item.training_data_type === 'documentation' || (!item.question && item.content);
     if (!isDoc) return false;
 
-    const currentUserName = currentUser?.username.toUpperCase();
+    const currentUserName = currentUser?.username?.toUpperCase();
+    const currentTenantId = currentUser?.tenant_id?.toUpperCase();
     if (contentStr.startsWith('[GLOBAL]')) return true;
+    if (currentTenantId && contentStr.startsWith(`[TENANT:${currentTenantId}]`)) return true;
     if (contentStr.startsWith(`[USER:${currentUserName}]`)) return true;
-    if (!contentStr.startsWith('[USER:')) return true;
+    if (!contentStr.startsWith('[USER:') && !contentStr.startsWith('[TENANT:')) return true;
     return false;
   });
 
@@ -1763,7 +1773,7 @@ export default function App() {
                   <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
                   <div style={{ marginBottom: 12 }}>
                      <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
-                       {canTrainPersonalKB && <Radio value="personal">个人专属 (仅对您自己生效)</Radio>}
+                       {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
                        {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
                      </Radio.Group>
                   </div>
@@ -1804,30 +1814,30 @@ export default function App() {
                     { title: '生效范围',
                       width: '12%',
                       filters: [
-                        { text: '个人专属', value: 'personal' },
+                        { text: '企业专属', value: 'tenant' },
                         { text: '全局共享', value: 'global' },
                         { text: '未标记 (旧数据)', value: 'unmarked' }
                       ],
                       onFilter: (value, record) => {
                         const content = record.content || '';
                         if (value === 'global') return content.startsWith('[GLOBAL]');
-                        if (value === 'personal') return content.startsWith('[USER:');
-                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:');
+                        if (value === 'tenant') return content.startsWith('[TENANT:') || content.startsWith('[USER:');
+                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:') && !content.startsWith('[TENANT:');
                         return false;
                       },
                       render: (_, r) => {
                         if ((r.content || '').startsWith('[GLOBAL]')) return <Tag color="blue">全局共享</Tag>;
-                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人专属</Tag>;
+                        if ((r.content || '').startsWith('[TENANT:')) return <Tag color="orange">企业专属</Tag>;
+                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人旧数据</Tag>;
                         return <Tag color="default">未标记</Tag>;
                     }},
                     { title: '规则内容', dataIndex: 'content', width: '70%', render: text => {
-                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '');
+                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '').replace(/^\[TENANT:[^\]]+\]\s*/, '');
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
-                        if (searchDocResults !== null) {
-                          return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                        }
+                        const hasRealId = r.id && !String(r.id).startsWith('search_');
+                        if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
                         const isGlobal = (r.content || '').startsWith('[GLOBAL]');
                         const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
 
@@ -1867,9 +1877,8 @@ export default function App() {
                     { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> },
                     { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
                     { title: '操作', width: '20%', render: (_, r) => {
-                      if (searchSqlResults !== null) {
-                        return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                      }
+                      const hasRealId = r.id && !String(r.id).startsWith('search_');
+                      if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
 
                       if (!canTrainSqlKB) {
                         return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;
@@ -2223,7 +2232,7 @@ export default function App() {
                   dataSource={[
                     { key: 'manage_db', action: '切换/挂载业务数据库' },
                     { key: 'manage_asset', action: '数据资产管家 (同步表结构)' },
-                    { key: 'train_kb_personal', action: '录入/修改个人专属业务规则' },
+                    { key: 'train_kb_personal', action: '录入/修改企业专属业务规则' },
                     { key: 'train_kb_global', action: '录入/修改全局共享业务规则' },
                     { key: 'train_kb_sql', action: '录入/修改标准 SQL 经验库' },
                     { key: 'config_llm', action: '修改底层大模型节点' },

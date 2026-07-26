@@ -17,12 +17,21 @@ import json
 import re
 import time
 import decimal
+import threading
 import concurrent.futures
 
 from schemas.payloads import SubTaskResult
 from routers.chat import (
-    strip_sql_fence, enforce_sql_limit, review_sql_syntax_with_llm,
-    get_token_count, SQL_EXECUTOR, run_sql_generation_pipeline,
+    run_sql_generation_pipeline,
+    ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
+    add_token_usage, extract_llm_token_usage, new_token_usage,
+)
+from services.rag_retriever import (
+    hybrid_retrieve_ddl,
+    _load_ddl_docs_from_training_data,
+    _load_keyword_docs_from_training_data,
+    _filter_rule_docs_by_scope,
+    hybrid_retrieve_rule_docs,
 )
 from core.logging import get_logger
 
@@ -89,6 +98,9 @@ DECOMPOSER_PROMPT = """\
 - 严禁在子问题中引入原始问题和业务规则中都未出现的新术语或新概念
 - title 字段也应与原始问题的用语保持一致
 
+历史对话上下文（如有，用于消解指代词如"上面"、"那个"等）：
+{context_str}
+
 相关表结构参考：
 {ddl}
 
@@ -146,10 +158,13 @@ class ComplexQueryEngine:
     def __init__(self, tenant_vn, llm_client, llm_model, tenant_settings,
                  dialect, isolation_customer_id, tenant_id, username,
                  active_db_name, selected_llm_id,
-                 sub_task_prompt_base=""):
+                 sub_task_prompt_base="", planner_llm_client=None,
+                 planner_llm_model: str | None = None):
         self.tenant_vn = tenant_vn
         self.client = llm_client
         self.model = llm_model
+        self.planner_client = planner_llm_client or llm_client
+        self.planner_model = planner_llm_model or llm_model
         self.settings = tenant_settings
         self.dialect = dialect
         self.isolation_customer_id = isolation_customer_id
@@ -158,12 +173,18 @@ class ComplexQueryEngine:
         self.active_db_name = active_db_name
         self.selected_llm_id = selected_llm_id
         self.sub_task_prompt_base = sub_task_prompt_base
+        self.token_usage = new_token_usage()
+        # 语料缓存：在 run() 生命周期内惰性加载一次，避免每个子任务重复读取
+        self._ddl_corpus_cache: list[str] | None = None
+        self._keyword_docs_cache: list[str] | None = None
+        self._cache_lock = threading.Lock()
 
     # =========================================================
     #  LLM 调用辅助
     # =========================================================
 
-    def _call_llm(self, prompt: str, temperature: float = 0.0) -> str:
+    def _call_llm(self, prompt: str, temperature: float = 0.0,
+                  client=None, model: str | None = None) -> str:
         """
         调用 LLM 并返回原始响应文本。
 
@@ -178,12 +199,19 @@ class ComplexQueryEngine:
             str: LLM 的原始响应文本（已去除首尾空白）
         """
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model,
+            active_client = client or self.client
+            active_model = model or self.model
+            resp = active_client.chat.completions.create(
+                model=active_model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
             )
-            return resp.choices[0].message.content.strip()
+            content = resp.choices[0].message.content.strip()
+            add_token_usage(
+                self.token_usage,
+                extract_llm_token_usage(resp, prompt, content, active_model),
+            )
+            return content
         except Exception as e:
             raise RuntimeError(f"LLM 调用失败: {str(e)}")
 
@@ -382,7 +410,12 @@ class ComplexQueryEngine:
             context_str=context_str or "无历史上下文",
         )
         try:
-            raw = self._call_llm(prompt, 0.0)
+            raw = self._call_llm(
+                prompt,
+                0.0,
+                client=self.planner_client,
+                model=self.planner_model,
+            )
             raw = raw.replace("```json", "").replace("```", "").strip()
             result = json.loads(raw)
             return {
@@ -485,14 +518,20 @@ class ComplexQueryEngine:
                     if temp_in_degree[t["id"]] == 0:
                         queue.append(t["id"])
 
-        # 按拓扑序分组为批次
+        # 环路检测：若存在循环依赖，sorted_ids 会缺少对应任务，降级为单批次串行执行
+        if len(sorted_ids) != len(sub_tasks):
+            logger.warning("子任务依赖图存在循环，降级为单批次串行执行")
+            return [sub_tasks]
+
+        # 按拓扑序分组为批次（必须用 sorted_ids 而非 ID 升序，否则依赖 ID 较大时批次计算错误）
         batch_of = {t["id"]: 0 for t in sub_tasks}
-        for t in sorted(sub_tasks, key=lambda t: t["id"]):
+        for tid in sorted_ids:
+            t = task_map[tid]
             if not t.get("dependencies"):
-                batch_of[t["id"]] = 0
+                batch_of[tid] = 0
             else:
                 max_dep_batch = max(batch_of.get(dep, 0) for dep in t["dependencies"])
-                batch_of[t["id"]] = max_dep_batch + 1
+                batch_of[tid] = max_dep_batch + 1
 
         batches = []
         for t in sorted(sub_tasks, key=lambda t: t["id"]):
@@ -526,15 +565,40 @@ class ComplexQueryEngine:
         title = sub_task.get("title", "")
         start_time = time.time()
 
-        # 为该子任务独立召回 DDL 和业务规则
-        related_ddl = self.tenant_vn.get_related_ddl(query) or ""
+        # 为该子任务独立召回 DDL（混合检索，与主流程保持一致）
+        if self._ddl_corpus_cache is None:
+            with self._cache_lock:
+                if self._ddl_corpus_cache is None:
+                    self._ddl_corpus_cache = _load_ddl_docs_from_training_data(self.tenant_vn)
+        vector_ddl = self.tenant_vn.get_related_ddl(query) or ""
+        related_ddl = hybrid_retrieve_ddl(
+            query=query,
+            vector_ddl=vector_ddl,
+            ddl_corpus=self._ddl_corpus_cache,
+            max_items=max(1, min(int(self.settings.get("rag_ddl_top_k", 8)), 20)),
+        )
         ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
-        # 为子任务独立召回业务规则（不复用原始问题的规则，确保相关性）
+        # 为子任务独立召回业务规则（混合检索 + 范围过滤，不 monkey-patch 单例）
         matched_rules_prompt = ""
-        top_rules = []  # 保存原始规则列表，供前端展示
+        top_rules = []
+        forced_table_candidates: set[str] = set()
+        forbidden_table_candidates: set[str] = set()
         try:
-            rule_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            if self._keyword_docs_cache is None:
+                with self._cache_lock:
+                    if self._keyword_docs_cache is None:
+                        self._keyword_docs_cache = _load_keyword_docs_from_training_data(
+                            self.tenant_vn, self.username, self.tenant_id
+                        )
+            _raw_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, self.username, self.tenant_id)
+            rule_docs = hybrid_retrieve_rule_docs(
+                query=query,
+                vector_docs=_valid_vector_docs,
+                keyword_corpus_docs=self._keyword_docs_cache,
+                max_items=8,
+            ) or []
             if rule_docs:
                 top_rules = list(rule_docs[:3])
                 rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_rules)])
@@ -542,6 +606,8 @@ class ComplexQueryEngine:
                     "\n【命中业务规则（Top 3，按子任务相关性重排，必须优先遵守）】\n"
                     f"{rules_text}\n"
                 )
+            if ENABLE_RULE_STRICT_TABLE_CHECK:
+                forced_table_candidates, forbidden_table_candidates = extract_rule_table_constraints(top_rules)
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
 
@@ -567,12 +633,15 @@ class ComplexQueryEngine:
             dialect=self.dialect,
             isolation_customer_id=self.isolation_customer_id,
             temperature=0.1,
-            max_rounds=2,  # 子任务最多重试 2 轮（总管线已够稳健）
+            max_rounds=2,
             max_limit=self.settings.get("max_limit", 500),
             timeout_sec=float(self.settings.get("timeout", 30)),
             enable_isolation_injection=True,
             pre_generated_sql=None,
+            forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
+            forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
             ddl=related_ddl,
+            matched_rules=top_rules,
         )
 
         elapsed = time.time() - start_time
@@ -593,6 +662,8 @@ class ComplexQueryEngine:
                 "error": pipeline_result["error"],
                 "elapsed_time": elapsed,
                 "thought_process": thought_process,
+                "token_usage": pipeline_result.get("token_usage") or {},
+                "timings": pipeline_result.get("timings") or [],
                 "sql_generation_prompt": task_prompt,
                 "matched_rules": top_rules,
             }
@@ -610,7 +681,8 @@ class ComplexQueryEngine:
             "error": None,
             "elapsed_time": elapsed,
             "thought_process": thought_process,
-            "token_usage": {"user": 0, "ai": 0},
+            "token_usage": pipeline_result.get("token_usage") or {},
+            "timings": pipeline_result.get("timings") or [],
             "sql_generation_prompt": task_prompt,
             "matched_rules": top_rules,
         }
@@ -890,4 +962,5 @@ class ComplexQueryEngine:
             "sub_results": [SubTaskResult(**r) for r in all_results],
             "total_elapsed_time": round(total_elapsed, 4),
             "plan_reason": plan_result["reason"],
+            "token_usage": self.token_usage,
         }

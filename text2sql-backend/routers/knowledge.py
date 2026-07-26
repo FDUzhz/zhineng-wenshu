@@ -3,7 +3,7 @@
 
 提供 AI 知识库的 CRUD 操作和语义检索功能：
 - 训练数据管理（问答对、DDL、业务规则文档）
-- 个人/全局业务规则的录入与检索
+- 企业/全局业务规则的录入与检索
 - 知识库内容的语义搜索
 """
 
@@ -26,13 +26,49 @@ from core.vanna_custom import normalize_customer_id
 from core.config import get_default_tenant_settings
 
 from routers.database import _connect_with_source_config
-from services.rag_retriever import MYSQL_ONLY_SQL_PATTERNS, _load_ddl_docs_from_training_data, extract_sql_table_names
+from services.rag_retriever import (
+    MYSQL_ONLY_SQL_PATTERNS,
+    _filter_rule_docs_by_scope,
+    _load_ddl_docs_from_training_data,
+    build_sql_search_corpus,
+    extract_sql_table_names,
+    filter_rule_docs_by_relevance,
+    filter_sql_items_by_relevance,
+    merge_sql_search_items,
+)
 
 router = APIRouter()
 
 
 def _clean_doc_prefix(content: str) -> str:
-    return re.sub(r"^\[(?:GLOBAL|USER:[^\]]+)\]\s*", "", content or "", flags=re.IGNORECASE).strip()
+    return re.sub(r"^\[(?:GLOBAL|USER:[^\]]+|TENANT:[^\]]+)\]\s*", "", content or "", flags=re.IGNORECASE).strip()
+
+
+def _normalize_training_text(value) -> str:
+    return str(value or "").strip()
+
+
+def _find_training_row_id(training_rows: list[dict], training_type: str, *, question: str = "", content: str = "") -> str:
+    normalized_question = _normalize_training_text(question)
+    normalized_content = _normalize_training_text(content)
+    normalized_clean_content = _clean_doc_prefix(normalized_content)
+
+    for row in training_rows:
+        if row.get("training_data_type") != training_type:
+            continue
+
+        row_question = _normalize_training_text(row.get("question"))
+        row_content = _normalize_training_text(row.get("content"))
+        row_clean_content = _clean_doc_prefix(row_content)
+
+        if training_type == "sql" and row_question == normalized_question and row_content == normalized_content:
+            return str(row.get("id", ""))
+        if training_type == "documentation" and (
+            row_content == normalized_content or row_clean_content == normalized_clean_content
+        ):
+            return str(row.get("id", ""))
+
+    return ""
 
 
 def _coerce_ddl_list(raw_ddl) -> list[str]:
@@ -500,24 +536,24 @@ async def train_business_rule(req: DocRequest, current_user: dict = Depends(get_
 
     支持两种作用域：
     - global: 全局规则，本租户所有用户可见，以 [GLOBAL] 前缀标记
-    - personal: 个人规则，仅当前用户可见，以 [USER:username] 前缀标记
+    - tenant: 企业规则，本租户所有用户可见，以 [TENANT:tenant_id] 前缀标记
 
     规则内容会被向量化并存入 ChromaDB 的 documentation 集合，
     在 SQL 生成时通过混合检索（向量 + 关键词）召回匹配的规则。
     """
     tenant_id = current_user["tenant_id"]
-    username = current_user["username"]
-
     if not req.content or not req.content.strip():
         raise HTTPException(status_code=400, detail="规则内容不能为空")
     try:
         # 按作用域添加前缀标记，用于后续检索时的权限过滤
-        prefix = f"[USER:{username}]" if req.scope == "personal" else "[GLOBAL]"
+        scope = (req.scope or "global").lower()
+        prefix = f"[TENANT:{tenant_id}]" if scope in ("tenant", "personal") else "[GLOBAL]"
         final_text = f"{prefix} {req.content.strip()}"
 
         real_vn = ensure_vn_instance(tenant_id, db)
         real_vn.train(documentation=final_text)
-        return {"status": "success", "message": f"成功将{'个人' if req.scope == 'personal' else '全局'}业务规则录入 AI 大脑"}
+        scope_label = "企业" if scope in ("tenant", "personal") else "全局"
+        return {"status": "success", "message": f"成功将{scope_label}业务规则录入 AI 大脑"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"录入失败: {str(e)}")
 
@@ -535,13 +571,21 @@ async def search_knowledge_base(q: str, current_user: dict = Depends(get_current
         return {"data": []}
     try:
         real_vn = ensure_vn_instance(tenant_id, db)
+        df = real_vn.get_training_data()
+        training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
         similar_sqls = real_vn.get_similar_question_sql(q)
+        sql_keyword_corpus = build_sql_search_corpus(training_rows)
+        similar_sqls = merge_sql_search_items(similar_sqls, sql_keyword_corpus)
+        similar_sqls = filter_sql_items_by_relevance(q, similar_sqls)
         results = []
         for i, item in enumerate(similar_sqls):
+            question = item.get("question", "")
+            sql = item.get("sql", "")
+            item_id = item.get("id") or _find_training_row_id(training_rows, "sql", question=question, content=sql) or f"search_{i}"
             results.append({
-                "id": f"search_{i}",
-                "question": item.get("question", ""),
-                "content": item.get("sql", ""),
+                "id": item_id,
+                "question": question,
+                "content": sql,
                 "training_data_type": "sql"
             })
         return {"data": results}
@@ -564,14 +608,23 @@ async def search_knowledge_documentation(q: str, current_user: dict = Depends(ge
     try:
         real_vn = ensure_vn_instance(tenant_id, db)
 
-        # 调用 Vanna 的 documentation 专用检索方法
+        # 调用 Vanna 的 documentation 专用检索方法，并按企业作用域过滤结果
         similar_docs = real_vn.get_related_documentation(question=q) or []
+        similar_docs = _filter_rule_docs_by_scope(
+            similar_docs,
+            current_user.get("username", ""),
+            tenant_id,
+        )
+        similar_docs = filter_rule_docs_by_relevance(q, similar_docs)
+        df = real_vn.get_training_data()
+        training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
 
         # 将纯文本字符串列表包装为前端 Table 可渲染的统一格式
         results = []
         for i, doc in enumerate(similar_docs):
+            item_id = _find_training_row_id(training_rows, "documentation", content=doc) or f"search_doc_{i}"
             results.append({
-                "id": f"search_doc_{i}",
+                "id": item_id,
                 "content": doc,
                 "training_data_type": "documentation"
             })

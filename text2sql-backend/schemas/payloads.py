@@ -49,11 +49,11 @@ class DocRequest(BaseModel):
 
     支持两种作用域：
     - global: 全局规则，本租户所有用户可见，以 [GLOBAL] 前缀标记
-    - personal: 个人规则，仅当前用户可见，以 [USER:username] 前缀标记
+    - tenant: 企业规则，本租户所有用户可见，以 [TENANT:tenant_id] 前缀标记
 
     Attributes:
         content: 业务规则或术语定义的文本内容
-        scope: 作用域，取值为 "global" 或 "personal"
+        scope: 作用域，取值为 "global" 或 "tenant"
     """
     content: str
     scope: str = "global"
@@ -154,6 +154,8 @@ class SystemSettingsRequest(BaseModel):
         timeout: LLM 调用超时时间（秒）
         saved_llms: 已保存的多个 LLM 提供商列表
         default_llm_id: 当前使用的默认 LLM ID
+        planner_llm_id: 复杂查询规划器使用的 LLM ID（仅管理员可配置）
+        rag_ddl_top_k: RAG 每次最多召回的 DDL 表数（仅管理员可配置）
     """
     api_key: Optional[str] = None
     base_url: Optional[str] = None
@@ -167,6 +169,8 @@ class SystemSettingsRequest(BaseModel):
     timeout: Optional[int] = None
     saved_llms: Optional[list] = None
     default_llm_id: Optional[str] = None
+    planner_llm_id: Optional[str] = None
+    rag_ddl_top_k: Optional[int] = None
 
 
 # =============================================================================
@@ -232,12 +236,14 @@ class AnswerFeedbackRequest(BaseModel):
         query: 用户原始问题
         answer: AI 返回的回答文本
         sql: 关联的 SQL 语句（可选）
-        feedback_type: 反馈类型（如 "like" / "dislike" / "correction"）
+        feedback_type: 反馈类型（如 "like" / "dislike" / "cancel_dislike" / "correction"）
+        feedback_reason: 用户补充的反馈原因（可选）
     """
     query: str
     answer: str
     sql: Optional[str] = None
     feedback_type: str
+    feedback_reason: Optional[str] = None
 
 
 # =============================================================================
@@ -371,6 +377,7 @@ class SubTaskResult(BaseModel):
         error: 子任务执行错误信息（如 SQL 生成失败或执行失败）
         elapsed_time: 子任务执行耗时（秒）
         token_usage: LLM 调用的 token 消耗详情
+        timings: 子任务内部管线的分段耗时明细
         thought_process: AI 的思考过程文本（用于调试和可解释性）
         sql_generation_prompt: 生成 SQL 时发送给 LLM 的完整 prompt（用于调试）
         matched_rules: 匹配到的业务规则文档列表
@@ -388,6 +395,7 @@ class SubTaskResult(BaseModel):
     error: Optional[str] = None
     elapsed_time: Optional[float] = None
     token_usage: Optional[dict] = None
+    timings: Optional[list] = None
     thought_process: Optional[str] = None
     sql_generation_prompt: Optional[str] = None
     matched_rules: Optional[list] = None
@@ -402,11 +410,11 @@ class ExtractRuleRequest(BaseModel):
     Attributes:
         history: 完整的对话历史记录数组
         llm_id: 指定使用的 LLM 配置 ID
-        scope: 提取后的规则作用域（"personal" 仅本人可见 / "global" 全租户可见）
+        scope: 提取后的规则作用域（"tenant" 企业内可见 / "global" 全租户可见）
     """
     history: list
     llm_id: Optional[str] = None
-    scope: str = "personal"
+    scope: str = "tenant"
 
 
 class RefreshSuggestionsRequest(BaseModel):

@@ -240,6 +240,24 @@ export default function MainWorkspace({
   myLlmId,
   currentUser
 }) {
+  const getMessageTime = (msg) => {
+    const rawTime = msg?.createdAt || msg?.timestamp || msg?.time || msg?.id;
+    const parsed = typeof rawTime === 'string' || typeof rawTime === 'number' ? new Date(rawTime).getTime() : NaN;
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const formatQuestionTime = (msg) => {
+    const time = getMessageTime(msg);
+    if (!time) return '';
+    return new Date(time).toLocaleString('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  };
+
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [loadingTextMap, setLoadingTextMap] = useState({});
@@ -291,6 +309,10 @@ export default function MainWorkspace({
   const [msgToPush, setMsgToPush] = useState(null);
   const [selectedDashboards, setSelectedDashboards] = useState([]);
   const [newDbName, setNewDbName] = useState('');
+  const [isDislikeModalVisible, setIsDislikeModalVisible] = useState(false);
+  const [dislikeMsgId, setDislikeMsgId] = useState(null);
+  const [dislikeReason, setDislikeReason] = useState('');
+  const [submittingDislike, setSubmittingDislike] = useState(false);
   const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
 
   /**
@@ -434,7 +456,8 @@ export default function MainWorkspace({
     if (!query.trim()) return;
 
     const currentHistory = historyOverride !== null ? historyOverride : messages;
-    const newMessages = [...currentHistory, { id: Date.now(), role: 'user', content: query }];
+    const now = Date.now();
+    const newMessages = [...currentHistory, { id: now, role: 'user', content: query, createdAt: now }];
 
     setMessages(newMessages);
     setInputValue('');
@@ -721,7 +744,7 @@ export default function MainWorkspace({
     if (systemMsg.mode === 'complex' && systemMsg.sub_results?.length > 0) {
       const analysisQuery = "请结合业务背景，对上方的多维度数据结果进行深度总结与分析。";
       const userMsgId = Date.now();
-      const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
+      const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery, createdAt: userMsgId }];
       setMessages(newMessages);
       setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
       try {
@@ -758,7 +781,7 @@ export default function MainWorkspace({
 
     const analysisQuery = "请结合业务背景，对上方的数据结果进行深度总结与分析。";
     const userMsgId = Date.now();
-    const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery }];
+    const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery, createdAt: userMsgId }];
     setMessages(newMessages);
     setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
 
@@ -808,7 +831,7 @@ export default function MainWorkspace({
         history: historyToAnalyze,
         llm_id: myLlmId,
         username: currentUser?.username || 'default_user',
-        scope: 'personal',
+        scope: 'tenant',
         tenant_id: currentUser?.tenant_id || 'default_tenant'
       });
       hide();
@@ -889,12 +912,13 @@ export default function MainWorkspace({
   };
 
   /**
-   * 处理用户对 AI 回答的反馈（点赞/点踩）。
+   * 处理用户对 AI 回答的反馈（点赞/点踩/取消点踩）。
    *
    * 点赞：系统固化该正确逻辑用于后续优化
    * 点踩：系统即时抹除对应的错误记忆
+   * 取消点踩：清除当前回答的负反馈状态，并记录撤销审计
    */
-  const handleAnswerFeedback = async (systemMsgId, feedbackType) => {
+  const handleAnswerFeedback = async (systemMsgId, feedbackType, feedbackReason = '') => {
     const msgIndex = messages.findIndex(m => m.id === systemMsgId);
     if (msgIndex <= 0) return;
 
@@ -902,9 +926,15 @@ export default function MainWorkspace({
     const userMsg = messages[msgIndex - 1];
     if (!systemMsg || !userMsg || userMsg.role !== 'user') return;
 
-    const updatedMessages = messages.map(msg =>
-      msg.id === systemMsgId ? { ...msg, feedback: feedbackType } : msg
-    );
+    const isCancelDislike = feedbackType === 'cancel_dislike';
+    const updatedMessages = messages.map(msg => {
+      if (msg.id !== systemMsgId) return msg;
+      return {
+        ...msg,
+        feedback: isCancelDislike ? null : feedbackType,
+        feedback_reason: isCancelDislike ? null : feedbackReason.trim() || msg.feedback_reason
+      };
+    });
     setMessages(updatedMessages);
 
     try {
@@ -913,15 +943,54 @@ export default function MainWorkspace({
         query: userMsg.content || userMsg.message || '',
         answer: systemMsg.message || systemMsg.content || '',
         sql: systemMsg.sql || null,
-        feedback_type: feedbackType
+        feedback_type: feedbackType,
+        feedback_reason: feedbackReason.trim() || null
       });
       if (feedbackType === 'like') {
         message.success('已点赞！系统将固化该正确逻辑。');
+      } else if (isCancelDislike) {
+        message.success('已取消点踩。');
       } else {
-        message.warning('已反馈！错误的记忆已被系统即时抹除。');
+        message.warning('已记录点踩原因，错误的记忆已被系统即时抹除。');
       }
+      return true;
     } catch (error) {
       message.error(error.response?.data?.detail || '反馈提交失败，请稍后重试');
+      return false;
+    }
+  };
+
+  /**
+   * 打开点踩原因弹窗。
+   */
+  const handleOpenDislikeModal = (systemMsgId) => {
+    const targetMsg = messages.find(msg => msg.id === systemMsgId);
+    if (targetMsg?.feedback === 'dislike') {
+      handleAnswerFeedback(systemMsgId, 'cancel_dislike');
+      return;
+    }
+
+    setDislikeMsgId(systemMsgId);
+    setDislikeReason(targetMsg?.feedback_reason || '');
+    setIsDislikeModalVisible(true);
+  };
+
+  /**
+   * 提交点踩反馈与原因。
+   */
+  const handleSubmitDislike = async () => {
+    if (!dislikeMsgId) return;
+
+    setSubmittingDislike(true);
+    try {
+      const success = await handleAnswerFeedback(dislikeMsgId, 'dislike', dislikeReason);
+      if (success) {
+        setIsDislikeModalVisible(false);
+        setDislikeMsgId(null);
+        setDislikeReason('');
+      }
+    } finally {
+      setSubmittingDislike(false);
     }
   };
 
@@ -1139,6 +1208,7 @@ export default function MainWorkspace({
         ) : (
           messages.map((item, index) => {
             const isTextOnly = item.chart_suggestion === 'text_only' || item.chart_suggestion === 'table';
+            const questionTime = item.role === 'user' ? formatQuestionTime(item) : '';
             return (
               <div key={item.id || index} id={`msg-${item.id}`} className={`message-wrapper ${item.role}`} style={{ display: 'flex', marginBottom: '24px', flexDirection: item.role === 'user' ? 'row-reverse' : 'row' }}>
                 <div className="avatar" style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: item.role === 'user' ? '#1677ff' : '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0' }}>
@@ -1208,6 +1278,12 @@ export default function MainWorkspace({
                       </div>
                     )}
                   </div>
+
+                  {item.role === 'user' && questionTime && (
+                    <div style={{ marginTop: '6px', color: '#999', fontSize: '12px', lineHeight: 1.4 }}>
+                      {questionTime}
+                    </div>
+                  )}
 
                   {item.role === 'user' && editingMsgId !== item.id && (
                     <div style={{ width: '100%', display: 'flex', justifyContent: 'flex-end', marginTop: '8px', gap: '8px' }}>
@@ -1441,15 +1517,15 @@ export default function MainWorkspace({
                             </Button>
                           </Tooltip>
 
-                          <Tooltip title="点踩这条回答，帮助 AI 避免类似问题">
+                          <Tooltip title={item.feedback === 'dislike' ? '取消这次点踩' : '点踩这条回答，帮助 AI 避免类似问题'}>
                             <Button
                               type="text"
                               size="small"
                               icon={item.feedback === 'dislike' ? <DislikeFilled /> : <DislikeOutlined />}
-                              onClick={() => handleAnswerFeedback(item.id, 'dislike')}
+                              onClick={() => handleOpenDislikeModal(item.id)}
                               style={{ color: item.feedback === 'dislike' ? '#ff4d4f' : '#888', fontSize: '13px' }}
                             >
-                              点踩
+                              {item.feedback === 'dislike' ? '取消点踩' : '点踩'}
                             </Button>
                           </Tooltip>
 
@@ -1631,6 +1707,32 @@ export default function MainWorkspace({
 
         </div>
       </div>
+
+      <Modal
+        title="请补充点踩原因"
+        open={isDislikeModalVisible}
+        onOk={handleSubmitDislike}
+        onCancel={() => {
+          setIsDislikeModalVisible(false);
+          setDislikeMsgId(null);
+          setDislikeReason('');
+        }}
+        okText="提交反馈"
+        cancelText="取消"
+        confirmLoading={submittingDislike}
+        destroyOnClose
+      >
+        <div style={{ padding: '8px 0' }}>
+          <Input.TextArea
+            value={dislikeReason}
+            onChange={(e) => setDislikeReason(e.target.value)}
+            placeholder="例如：SQL 条件不对、指标口径错误、结果解释不准确、图表不合适..."
+            autoSize={{ minRows: 4, maxRows: 8 }}
+            maxLength={500}
+            showCount
+          />
+        </div>
+      </Modal>
 
       <Modal
         title="将图表推送到数据看板"

@@ -71,3 +71,10 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+test/e2e_sample.log
+.gitignore
+test/evaluation_quick_sample.log
+test/evaluation_report_quick.xlsx
+.gitignore
+test/evaluation_quick_run.log
+test/evaluation_report_quick.csv

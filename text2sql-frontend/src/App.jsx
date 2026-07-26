@@ -8,7 +8,7 @@ import {
   MoreOutlined, EditOutlined, DeleteOutlined, PushpinOutlined, BulbOutlined, 
   ClearOutlined, LockOutlined, SafetyCertificateOutlined, ApiOutlined,
   PlayCircleOutlined, TeamOutlined, UserAddOutlined, AppstoreAddOutlined,
-  DownloadOutlined, EyeOutlined
+  DownloadOutlined, UploadOutlined, EyeOutlined, SearchOutlined
 } from '@ant-design/icons';
 import axios from 'axios';
 import MainWorkspace from './components/MainWorkspace';
@@ -127,6 +127,7 @@ export default function App() {
   const [assetSchemaModal, setAssetSchemaModal] = useState({ open: false, name: '', ddl: '' });
   const [assetSearchText, setAssetSearchText] = useState(''); 
   const assetRequestRef = useRef(null);
+  const kbImportInputRef = useRef(null);
   const [savedDataSources, setSavedDataSources] = useState([]);
   const [defaultDataSourceId, setDefaultDataSourceId] = useState('');
 
@@ -134,16 +135,23 @@ export default function App() {
   const [searchSqlResults, setSearchSqlResults] = useState(null);
   const [searchDocResults, setSearchDocResults] = useState(null);
   const [knowledgeValidationResult, setKnowledgeValidationResult] = useState(null);
+  const [kbActiveTab, setKbActiveTab] = useState((canTrainPersonalKB || canTrainGlobalKB) ? 'docs' : 'sqls');
   const [ruleText, setRuleText] = useState('');
-  const [ruleScope, setRuleScope] = useState('personal');
+  const [ruleScope, setRuleScope] = useState('tenant');
   const [systemUsers, setSystemUsers] = useState([]);
 
   useEffect(() => {
     if (!canTrainPersonalKB && canTrainGlobalKB) setRuleScope('global');
-    if (canTrainPersonalKB) setRuleScope('personal');
+    if (canTrainPersonalKB) setRuleScope('tenant');
   }, [canTrainPersonalKB, canTrainGlobalKB]);
 
+  useEffect(() => {
+    if (kbActiveTab === 'docs' && !canTrainPersonalKB && !canTrainGlobalKB) setKbActiveTab('sqls');
+    if (kbActiveTab === 'sqls' && !canTrainSqlKB && (canTrainPersonalKB || canTrainGlobalKB)) setKbActiveTab('docs');
+  }, [kbActiveTab, canTrainPersonalKB, canTrainGlobalKB, canTrainSqlKB]);
+
   const [userSearchText, setUserSearchText] = useState('');
+  const [sessionSearchText, setSessionSearchText] = useState('');
   const [editingItem, setEditingItem] = useState(null);
 
   const [isWelcomeModalVisible, setIsWelcomeModalVisible] = useState(false);
@@ -154,6 +162,7 @@ export default function App() {
   const [isKBModalVisible, setIsKBModalVisible] = useState(false);
   const [isAddKBModalVisible, setIsAddKBModalVisible] = useState(false);
   const [isEditKBModalVisible, setIsEditKBModalVisible] = useState(false);
+  const [isSessionSearchVisible, setIsSessionSearchVisible] = useState(false);
 
   const [isConnectingDB, setIsConnectingDB] = useState(false);
   const [isAssetLoading, setIsAssetLoading] = useState(false);
@@ -161,6 +170,7 @@ export default function App() {
   const [isAssetSchemaLoading, setIsAssetSchemaLoading] = useState(false);
   const [isExportingAssets, setIsExportingAssets] = useState(false);
   const [isLoadingKB, setIsLoadingKB] = useState(false);
+  const [isImportingKB, setIsImportingKB] = useState(false);
   const [isAddingKB, setIsAddingKB] = useState(false);
   const [isEditingKB, setIsEditingKB] = useState(false);
   const [isTrainingRule, setIsTrainingRule] = useState(false);
@@ -191,14 +201,19 @@ export default function App() {
       setSavedLlms(llms);
       setDefaultLlmId(defId);
 
-      llmForm.setFieldsValue({
+      const llmSettings = {
         base_url: res.data.base_url,
         model: res.data.model,
         temperature: res.data.temperature,
         temperature_analyze: res.data.temperature_analyze || 0.2,
         temperature_suggest: res.data.temperature_suggest || 0.8,
         context_len: res.data.context_len
-      });
+      };
+      if ((currentUser?.role || localUser?.role) === 'admin') {
+        llmSettings.planner_llm_id = res.data.planner_llm_id || undefined;
+        llmSettings.rag_ddl_top_k = res.data.rag_ddl_top_k || 8;
+      }
+      llmForm.setFieldsValue(llmSettings);
       securityForm.setFieldsValue({ 
         max_limit: res.data.max_limit,
         timeout: res.data.timeout
@@ -917,12 +932,12 @@ export default function App() {
       await axios.delete(`${API_BASE}/api/training/${editingItem.id}`);
       if (editingItem.type === 'doc') {
         const isGlobal = (editingItem.content || '').startsWith('[GLOBAL]');
-        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+)\]\s*/i, '');
+        const cleanContent = values.content.replace(/^\[(?:GLOBAL|USER:[^\]]+|TENANT:[^\]]+)\]\s*/i, '');
         
         await axios.post(`${API_BASE}/api/train_doc`, { 
           content: cleanContent,
           username: currentUser.username,
-          scope: isGlobal ? 'global' : 'personal',
+          scope: isGlobal ? 'global' : 'tenant',
           tenant_id: currentUser.tenant_id
         });
       } else {
@@ -933,13 +948,20 @@ export default function App() {
       }
       message.success("修改成功");
       setIsEditKBModalVisible(false);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
       fetchKBData();
     } catch (error) { message.error(`修改失败`); }
     finally { setIsEditingKB(false); }
   };
 
   const handleDeleteKBItem = async (id) => {
-    try { await axios.delete(`${API_BASE}/api/training/${id}`); fetchKBData(); }
+    try {
+      await axios.delete(`${API_BASE}/api/training/${id}`);
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
+      fetchKBData();
+    }
     catch (error) { message.error(`移除失败`); }
   };
 
@@ -1028,6 +1050,228 @@ export default function App() {
     message.success('校验结果已导出');
   };
 
+  const getKnowledgeScopeLabel = (content) => {
+    const text = String(content || '');
+    if (text.startsWith('[GLOBAL]')) return '全局共享';
+    if (text.startsWith('[TENANT:')) return '企业专属';
+    if (text.startsWith('[USER:')) return '个人旧数据';
+    return '未标记';
+  };
+
+  const cleanKnowledgeDocContent = (content) => String(content || '')
+    .replace(/^\[GLOBAL\]\s*/i, '')
+    .replace(/^\[USER:[^\]]+\]\s*/i, '')
+    .replace(/^\[TENANT:[^\]]+\]\s*/i, '');
+
+  const downloadKnowledgeCsv = (rows, filenamePrefix) => {
+    const csvEscape = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const csv = `\ufeff${rows.map(row => row.map(csvEscape).join(',')).join('\n')}`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${filenamePrefix}_${Date.now()}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const parseKnowledgeCsv = (text) => {
+    const rows = [];
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+    const normalized = String(text || '').replace(/^\ufeff/, '');
+
+    for (let i = 0; i < normalized.length; i += 1) {
+      const char = normalized[i];
+      const next = normalized[i + 1];
+
+      if (char === '"') {
+        if (inQuotes && next === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (char === ',' && !inQuotes) {
+        row.push(field);
+        field = '';
+      } else if ((char === '\n' || char === '\r') && !inQuotes) {
+        if (char === '\r' && next === '\n') i += 1;
+        row.push(field);
+        if (row.some(value => String(value || '').trim())) rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += char;
+      }
+    }
+
+    row.push(field);
+    if (row.some(value => String(value || '').trim())) rows.push(row);
+    if (rows.length < 2) return [];
+
+    const headers = rows[0].map(header => String(header || '').trim());
+    return rows.slice(1).map(values => headers.reduce((acc, header, index) => {
+      acc[header] = values[index] ?? '';
+      return acc;
+    }, {}));
+  };
+
+  const handleExportDocKnowledgeCsv = () => {
+    const source = searchDocResults !== null ? searchDocResults : docKnowledge;
+    if (!source.length) return message.warning('没有可导出的业务规则与术语');
+    const rows = [
+      ['ID', '生效范围', '规则内容', '训练类型'],
+      ...source.map(item => [
+        item.id || '',
+        getKnowledgeScopeLabel(item.content),
+        cleanKnowledgeDocContent(item.content),
+        item.training_data_type || 'documentation',
+      ]),
+    ];
+    downloadKnowledgeCsv(rows, 'business_terms_knowledge');
+    message.success(`已导出 ${source.length} 条业务规则与术语`);
+  };
+
+  const handleExportSqlKnowledgeCsv = () => {
+    const source = searchSqlResults !== null ? searchSqlResults : sqlKnowledge;
+    if (!source.length) return message.warning('没有可导出的 SQL 经验');
+    const rows = [
+      ['ID', '典型提问', '标准 SQL', '训练类型'],
+      ...source.map(item => [
+        item.id || '',
+        item.question || '',
+        item.content || item.sql || '',
+        item.training_data_type || 'sql',
+      ]),
+    ];
+    downloadKnowledgeCsv(rows, 'sql_knowledge');
+    message.success(`已导出 ${source.length} 条 SQL 经验`);
+  };
+
+  const handleExportActiveKnowledgeCsv = () => {
+    if (kbActiveTab === 'docs') {
+      handleExportDocKnowledgeCsv();
+      return;
+    }
+    handleExportSqlKnowledgeCsv();
+  };
+
+  const resolveDocImportScope = (scopeLabel) => {
+    const label = String(scopeLabel || '').trim();
+    if (label === '全局共享') return 'global';
+    return 'tenant';
+  };
+
+  const findExistingDocImportItem = (row) => {
+    const rowId = String(row.ID || row.id || '').trim();
+    if (rowId && !rowId.startsWith('search_')) {
+      const byId = kbData.find(item => String(item.id || '') === rowId);
+      if (byId) return byId;
+    }
+
+    const content = String(row['规则内容'] || row.content || '').trim();
+    if (!content) return null;
+    return docKnowledge.find(item => cleanKnowledgeDocContent(item.content).trim() === content) || null;
+  };
+
+  const findExistingSqlImportItem = (row) => {
+    const rowId = String(row.ID || row.id || '').trim();
+    if (rowId && !rowId.startsWith('search_')) {
+      const byId = kbData.find(item => String(item.id || '') === rowId);
+      if (byId) return byId;
+    }
+
+    const question = String(row['典型提问'] || row.question || '').trim();
+    if (!question) return null;
+    return sqlKnowledge.find(item => String(item.question || '').trim() === question) || null;
+  };
+
+  const importDocKnowledgeRows = async (rows) => {
+    let created = 0;
+    let overwritten = 0;
+
+    for (const row of rows) {
+      const content = String(row['规则内容'] || row.content || '').trim();
+      if (!content) continue;
+
+      const scope = resolveDocImportScope(row['生效范围'] || row.scope);
+      if (scope === 'global' && !canTrainGlobalKB) {
+        throw new Error('当前账号没有导入全局共享业务规则的权限');
+      }
+
+      const existing = findExistingDocImportItem(row);
+      if (existing?.id && !String(existing.id).startsWith('search_')) {
+        await axios.delete(`${API_BASE}/api/training/${existing.id}`);
+        overwritten += 1;
+      } else {
+        created += 1;
+      }
+
+      await axios.post(`${API_BASE}/api/train_doc`, {
+        content,
+        username: currentUser.username,
+        scope,
+        tenant_id: currentUser.tenant_id
+      });
+    }
+
+    return { created, overwritten };
+  };
+
+  const importSqlKnowledgeRows = async (rows) => {
+    let created = 0;
+    let overwritten = 0;
+
+    for (const row of rows) {
+      const question = String(row['典型提问'] || row.question || '').trim();
+      const sql = String(row['标准 SQL'] || row.sql || row.content || '').trim();
+      if (!question || !sql) continue;
+
+      const existing = findExistingSqlImportItem(row);
+      if (existing?.id && !String(existing.id).startsWith('search_')) {
+        await axios.delete(`${API_BASE}/api/training/${existing.id}`);
+        overwritten += 1;
+      } else {
+        created += 1;
+      }
+
+      await axios.post(`${API_BASE}/api/training`, {
+        question,
+        sql,
+        tenant_id: currentUser.tenant_id
+      });
+    }
+
+    return { created, overwritten };
+  };
+
+  const handleImportActiveKnowledgeCsv = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setIsImportingKB(true);
+    try {
+      const rows = parseKnowledgeCsv(await file.text());
+      if (!rows.length) return message.warning('未读取到可导入的数据');
+
+      const result = kbActiveTab === 'docs'
+        ? await importDocKnowledgeRows(rows)
+        : await importSqlKnowledgeRows(rows);
+
+      setSearchDocResults(null);
+      setSearchSqlResults(null);
+      await fetchKBData();
+      message.success(`导入完成：新增 ${result.created} 条，覆盖 ${result.overwritten} 条`);
+    } catch (error) {
+      message.error(error.message || '导入失败');
+    } finally {
+      setIsImportingKB(false);
+    }
+  };
+
 
   // 会话管理 - 云端联动版
   const handleNewChat = () => { 
@@ -1052,7 +1296,7 @@ export default function App() {
         if ((s.title === '新对话' || s.title === '新探索') && newMessages.length >= 2) { 
           const firstSys = newMessages.find(m => m.role === 'system' && m.title); 
           if (firstSys) newTitle = firstSys.title; 
-        } 
+        }
         const updatedSession = { ...s, messages: newMessages, title: newTitle, timestamp: Date.now() };
         syncSessionToCloud(updatedSession); // 同步到云端
         return updatedSession; 
@@ -1065,6 +1309,65 @@ export default function App() {
     setCurrentView('chat'); 
     setActiveSessionId(sessionId); 
     setTargetMsgId(msgId); 
+  };
+
+  const getMessageTimestamp = (msg) => {
+    const rawTime = msg?.createdAt || msg?.timestamp || msg?.time || msg?.id;
+    const parsed = typeof rawTime === 'string' || typeof rawTime === 'number' ? new Date(rawTime).getTime() : NaN;
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const formatMessageTimestamp = (time) => {
+    if (!time) return '';
+    return new Date(time).toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  };
+
+  const sessionSearchResults = React.useMemo(() => {
+    const keyword = sessionSearchText.trim().toLowerCase();
+    if (!keyword) return [];
+
+    return sessions.flatMap(session =>
+      (session.messages || [])
+        .map((msg, index) => {
+          const text = String(msg.content || msg.message || msg.title || '').trim();
+          if (!text) return null;
+          const titleMatched = (session.title || '').toLowerCase().includes(keyword);
+          const textMatched = text.toLowerCase().includes(keyword);
+          if (!titleMatched && !textMatched) return null;
+
+          return {
+            key: `${session.id}_${msg.id || index}`,
+            sessionId: session.id,
+            msgId: msg.id,
+            sessionTitle: session.title || '新探索',
+            role: msg.role,
+            text,
+            time: getMessageTimestamp(msg) || session.timestamp || 0
+          };
+        })
+        .filter(Boolean)
+    ).sort((a, b) => b.time - a.time);
+  }, [sessions, sessionSearchText]);
+
+  const handleOpenSessionSearch = () => {
+    setIsSessionSearchVisible(true);
+    setSessionSearchText('');
+  };
+
+  const handleSelectSessionSearchResult = (result) => {
+    setIsSessionSearchVisible(false);
+    if (result.msgId) {
+      handleJumpToChat(result.sessionId, result.msgId);
+    } else {
+      setCurrentView('chat');
+      setActiveSessionId(result.sessionId);
+      setTargetMsgId(null);
+    }
   };
 
   const handleClearAllSessions = () => { 
@@ -1144,7 +1447,7 @@ export default function App() {
       title: `[恢复] ${widget.title}`,
       timestamp: Date.now(),
       messages: [
-        { id: Date.now(), role: 'user', content: questionText },
+        { id: Date.now(), role: 'user', content: questionText, createdAt: Date.now() },
         {
           id: newMsgId, role: 'system', title: "数据复活成功",
           message: "已恢复该图表的数据和底层 SQL。您可以继续追问。",
@@ -1214,10 +1517,12 @@ export default function App() {
     const isDoc = item.training_data_type === 'documentation' || (!item.question && item.content);
     if (!isDoc) return false;
     
-    const currentUserName = currentUser?.username.toUpperCase();
+    const currentUserName = currentUser?.username?.toUpperCase();
+    const currentTenantId = currentUser?.tenant_id?.toUpperCase();
     if (contentStr.startsWith('[GLOBAL]')) return true;
+    if (currentTenantId && contentStr.startsWith(`[TENANT:${currentTenantId}]`)) return true;
     if (contentStr.startsWith(`[USER:${currentUserName}]`)) return true;
-    if (!contentStr.startsWith('[USER:')) return true; 
+    if (!contentStr.startsWith('[USER:') && !contentStr.startsWith('[TENANT:')) return true; 
     return false;
   });
 
@@ -1362,8 +1667,11 @@ export default function App() {
           <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
             
             {/* 头部按钮 */}
-            <div style={{ padding: '16px' }}>
+            <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <Button type="dashed" block icon={<PlusOutlined />} onClick={handleNewChat} style={{ height: '40px', borderColor: '#1677ff', color: '#1677ff' }}>新建探索</Button>
+              <Button block icon={<SearchOutlined />} onClick={handleOpenSessionSearch} style={{ height: '38px' }}>
+                搜索历史
+              </Button>
             </div>
             
             {/* 中间历史列表 (此层负责滚动) */}
@@ -1406,6 +1714,51 @@ export default function App() {
           )}
         </Content>
       </Layout>
+
+      <Modal
+        title={<div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><SearchOutlined style={{ color: '#1677ff' }} /> 搜索历史对话</div>}
+        open={isSessionSearchVisible}
+        onCancel={() => setIsSessionSearchVisible(false)}
+        footer={null}
+        width={720}
+      >
+        <Input.Search
+          autoFocus
+          allowClear
+          placeholder="搜索问题、回答或会话标题..."
+          value={sessionSearchText}
+          onChange={(e) => setSessionSearchText(e.target.value)}
+          style={{ marginBottom: 16 }}
+        />
+        <div style={{ maxHeight: 460, overflowY: 'auto' }}>
+          {sessionSearchText.trim() && sessionSearchResults.length === 0 ? (
+            <div style={{ padding: '40px 0', textAlign: 'center', color: '#999' }}>没有找到匹配的对话记录</div>
+          ) : !sessionSearchText.trim() ? (
+            <div style={{ padding: '40px 0', textAlign: 'center', color: '#999' }}>输入关键词后搜索历史对话</div>
+          ) : (
+            sessionSearchResults.map(result => (
+              <div
+                key={result.key}
+                onClick={() => handleSelectSessionSearchResult(result)}
+                style={{ padding: '12px 14px', border: '1px solid #f0f0f0', borderRadius: 8, marginBottom: 10, cursor: 'pointer', background: '#fff' }}
+                onMouseEnter={e => { e.currentTarget.style.borderColor = '#1677ff'; e.currentTarget.style.background = '#f5faff'; }}
+                onMouseLeave={e => { e.currentTarget.style.borderColor = '#f0f0f0'; e.currentTarget.style.background = '#fff'; }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 12 }}>
+                  <span style={{ fontWeight: 600, color: '#1f2937', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{result.sessionTitle}</span>
+                  <span style={{ color: '#999', fontSize: 12, flexShrink: 0 }}>{formatMessageTimestamp(result.time)}</span>
+                </div>
+                <div style={{ color: result.role === 'user' ? '#1677ff' : '#52c41a', fontSize: 12, marginBottom: 4 }}>
+                  {result.role === 'user' ? '用户提问' : 'AI 回答'}
+                </div>
+                <div style={{ color: '#555', fontSize: 13, lineHeight: 1.6, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                  {result.text}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
 
       <Modal
         title="👋 欢迎使用 小蜂助手" open={isWelcomeModalVisible}
@@ -1528,10 +1881,36 @@ export default function App() {
       </Modal>
 
       <Modal 
-        title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典</div>} 
+        title={
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', paddingRight: 36 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典
+            </div>
+            <Space size={8}>
+              <input
+                ref={kbImportInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                style={{ display: 'none' }}
+                onChange={handleImportActiveKnowledgeCsv}
+              />
+              <Button
+                size="small"
+                icon={<UploadOutlined />}
+                loading={isImportingKB}
+                onClick={() => kbImportInputRef.current?.click()}
+              >
+                导入 CSV
+              </Button>
+              <Button size="small" icon={<DownloadOutlined />} onClick={handleExportActiveKnowledgeCsv}>
+                导出当前数据
+              </Button>
+            </Space>
+          </div>
+        }
         open={isKBModalVisible} onCancel={() => setIsKBModalVisible(false)} footer={null} width={900} bodyStyle={{ padding: 0 }}
       >
-        <Tabs defaultActiveKey={(canTrainPersonalKB || canTrainGlobalKB) ? "docs" : "sqls"} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
+        <Tabs activeKey={kbActiveTab} onChange={setKbActiveTab} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
           
           {(canTrainPersonalKB || canTrainGlobalKB) && (
             <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
@@ -1540,7 +1919,7 @@ export default function App() {
                   <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
                   <div style={{ marginBottom: 12 }}>
                      <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
-                       {canTrainPersonalKB && <Radio value="personal">个人专属 (仅对您自己生效)</Radio>}
+                       {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
                        {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
                      </Radio.Group>
                   </div>
@@ -1581,30 +1960,30 @@ export default function App() {
                     { title: '生效范围', 
                       width: '12%', 
                       filters: [
-                        { text: '个人专属', value: 'personal' },
+                        { text: '企业专属', value: 'tenant' },
                         { text: '全局共享', value: 'global' },
                         { text: '未标记 (旧数据)', value: 'unmarked' }
                       ],
                       onFilter: (value, record) => {
                         const content = record.content || '';
                         if (value === 'global') return content.startsWith('[GLOBAL]');
-                        if (value === 'personal') return content.startsWith('[USER:');
-                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:');
+                        if (value === 'tenant') return content.startsWith('[TENANT:') || content.startsWith('[USER:');
+                        if (value === 'unmarked') return !content.startsWith('[GLOBAL]') && !content.startsWith('[USER:') && !content.startsWith('[TENANT:');
                         return false;
                       },
                       render: (_, r) => {
                         if ((r.content || '').startsWith('[GLOBAL]')) return <Tag color="blue">全局共享</Tag>;
-                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人专属</Tag>;
+                        if ((r.content || '').startsWith('[TENANT:')) return <Tag color="orange">企业专属</Tag>;
+                        if ((r.content || '').startsWith('[USER:')) return <Tag color="orange">个人旧数据</Tag>;
                         return <Tag color="default">未标记</Tag>;
                     }},
                     { title: '规则内容', dataIndex: 'content', width: '70%', render: text => {
-                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '');
+                        const cleanText = (text || '').replace(/^\[GLOBAL\]\s*/, '').replace(/^\[USER:[^\]]+\]\s*/, '').replace(/^\[TENANT:[^\]]+\]\s*/, '');
                         return <ExpandableContent text={cleanText} />;
                     }},
                     { title: '操作', width: '15%', render: (_, r) => {
-                        if (searchDocResults !== null) {
-                          return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                        }  
+                        const hasRealId = r.id && !String(r.id).startsWith('search_');
+                        if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
                         const isGlobal = (r.content || '').startsWith('[GLOBAL]');
                         const canEditThis = isGlobal ? canTrainGlobalKB : canTrainPersonalKB;
                         
@@ -1634,7 +2013,15 @@ export default function App() {
                         校验 SQL 经验
                       </Button>
                     )}
-                    <Input.Search placeholder="语义检索 (如: 统计业绩最好)" allowClear onSearch={handleSearchKB} style={{ width: 280 }} />
+                    <Input.Search
+                      placeholder="语义检索 (如: 统计业绩最好)"
+                      allowClear
+                      onSearch={handleSearchKB}
+                      onChange={(e) => {
+                        if (!e.target.value.trim()) setSearchSqlResults(null);
+                      }}
+                      style={{ width: 280 }}
+                    />
                     <Button type="primary" icon={<PlusOutlined />} onClick={() => setIsAddKBModalVisible(true)}>手动添加</Button>
                   </Space>
                 </div>
@@ -1644,9 +2031,8 @@ export default function App() {
                     { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> }, 
                     { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
                     { title: '操作', width: '20%', render: (_, r) => {
-                      if (searchSqlResults !== null) {
-                        return <Tooltip title="向量检索模式下只读，请清空搜索框后操作"><Button disabled type="text" icon={<EditOutlined />} size="small">编辑</Button></Tooltip>;
-                      }
+                      const hasRealId = r.id && !String(r.id).startsWith('search_');
+                      if (!hasRealId) return <span style={{ color: '#ccc', fontSize: '12px' }}>未匹配原始条目</span>;
                       
                       if (!canTrainSqlKB) {
                         return <span style={{ color: '#ccc', fontSize: '12px' }}>无修改权限</span>;
@@ -1849,7 +2235,7 @@ export default function App() {
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><SettingOutlined style={{ color: '#d4380d' }} /> 系统中央控制台 (System Settings)</div>}
         open={isLlmModalVisible} onCancel={() => setIsLlmModalVisible(false)} footer={null} width={800} bodyStyle={{ padding: 0 }}
       >
-        <Tabs defaultActiveKey="users" tabPosition="left" tabBarStyle={{ textAlign: 'left', width: 140 }} style={{ height: 440 }}>
+        <Tabs defaultActiveKey="users" tabPosition="left" tabBarStyle={{ textAlign: 'left', width: 140 }} style={{ height: 500 }}>
 
           <Tabs.TabPane tab={<span><TeamOutlined /> 系统用户池</span>} key="users">
             <div style={{ padding: '16px 24px', height: '100%', overflowY: 'auto' }}>
@@ -1931,7 +2317,15 @@ export default function App() {
 
               <Divider orientation="left" plain style={{ color: '#888', fontSize: '12px', margin: '16px 0 12px 0' }}>核心运转参数 (全局生效)</Divider>
 
-              <Form form={llmForm} layout="vertical" onFinish={handleSaveSettings}>
+              <Form
+                form={llmForm}
+                layout="vertical"
+                onFinish={(values) => handleSaveSettings(
+                  currentUser?.role === 'admin'
+                    ? { ...values, planner_llm_id: values.planner_llm_id || '' }
+                    : values
+                )}
+              >
                 <Row gutter={16}>
                   <Col span={8}>
                     <Form.Item label="基础检索发散度" name="temperature" tooltip="控制 SQL 生成与总结。建议 0.1" style={{ marginBottom: 12 }}>
@@ -1950,13 +2344,47 @@ export default function App() {
                   </Col>
                 </Row>
 
-                <Row gutter={16} align="bottom">
+                <Row gutter={16} >
                   <Col span={8}>
                     <Form.Item label="会话上下文轮数" name="context_len" tooltip="携带历史记录数量" style={{ marginBottom: 0 }}>
                       <Input type="number" max="20" min="1" addonAfter="轮对话" />
                     </Form.Item>
                   </Col>
-                  <Col span={16} style={{ textAlign: 'right' }}>
+                  {currentUser?.role === 'admin' && (
+                    <Col span={8}>
+                      <Form.Item
+                        label="复杂查询规划模型"
+                        name="planner_llm_id"
+                        tooltip="仅用于判断问题是否需要拆解；留空时复用当前问答模型"
+                        style={{ marginBottom: 10 }}
+                      >
+                        <Select allowClear placeholder="跟随当前问答模型">
+                          {savedLlms.map(llm => (
+                            <Select.Option key={llm.id} value={llm.id}>
+                              {llm.name || llm.model}
+                            </Select.Option>
+                          ))}
+                        </Select>
+                      </Form.Item>
+                    </Col>
+                  )}
+                  {currentUser?.role === 'admin' && (
+                    <Col span={8}>
+                      <Form.Item
+                        label="召回表数"
+                        name="rag_ddl_top_k"
+                        tooltip="每次生成 SQL 最多携带的候选表数；表越多覆盖面越大，提示词也越长"
+                        rules={[{ required: true, message: '请输入 1-10' }]}
+                       
+                      >
+                        <Input type="number" min="1" max="10" addonAfter="张" />
+                      </Form.Item>
+                    </Col>
+                  )}
+                  </Row>
+                  <Row gutter={16} align="bottom">
+
+                  <Col span={currentUser?.role === 'admin' ? 4 : 16} style={{ textAlign: 'left' }}>
                     <Button type="primary" htmlType="submit">保存全局参数</Button>
                   </Col>
                 </Row>
@@ -2000,7 +2428,7 @@ export default function App() {
                   dataSource={[
                     { key: 'manage_db', action: '切换/挂载业务数据库' },
                     { key: 'manage_asset', action: '数据资产管家 (同步表结构)' },
-                    { key: 'train_kb_personal', action: '录入/修改个人专属业务规则' },
+                    { key: 'train_kb_personal', action: '录入/修改企业专属业务规则' },
                     { key: 'train_kb_global', action: '录入/修改全局共享业务规则' },
                     { key: 'train_kb_sql', action: '录入/修改标准 SQL 经验库' },
                     { key: 'config_llm', action: '修改底层大模型节点' },
