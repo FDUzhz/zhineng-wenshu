@@ -11,6 +11,7 @@
 import os
 import urllib.request
 import shutil
+import sqlite3
 import time
 import asyncio
 import pandas as pd
@@ -29,6 +30,7 @@ from core.security import get_current_user
 from core.db import get_db
 from core.models import Tenant
 from core.config import get_default_tenant_settings, DATA_DIR
+from services.sql_execution import install_cancellable_runner
 
 router = APIRouter()
 
@@ -37,6 +39,93 @@ if not hasattr(app_state, 'active_db_names'):
     app_state.active_db_names = {}
 if not hasattr(app_state, 'active_db_types'):
     app_state.active_db_types = {}
+
+
+def _configure_sqlite_runner(tenant_vn, sqlite_path: str):
+    """Use one SQLite connection per query so timeout cancellation is safe."""
+
+    def execute(sql, _query_id, register_cancel):
+        conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+        register_cancel(conn.interrupt)
+        try:
+            return pd.read_sql_query(sql, conn)
+        finally:
+            conn.close()
+
+    tenant_vn.dialect = "SQLite"
+    install_cancellable_runner(tenant_vn, execute)
+
+
+def _configure_mysql_runner(tenant_vn, source: dict):
+    import pymysql
+    import pymysql.cursors
+
+    def execute(sql, _query_id, register_cancel):
+        conn = pymysql.connect(
+            host=source.get("host"),
+            user=source.get("username"),
+            password=source.get("password"),
+            database=source.get("database"),
+            port=int(source.get("port") or 3306),
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+
+        def cancel():
+            # Use a separate control connection: sharing the busy query socket
+            # across threads is unsafe. MySQL users may kill their own session.
+            control = None
+            try:
+                control = pymysql.connect(
+                    host=source.get("host"),
+                    user=source.get("username"),
+                    password=source.get("password"),
+                    database=source.get("database"),
+                    port=int(source.get("port") or 3306),
+                )
+                control.kill(conn.thread_id())
+            except Exception:
+                conn.close()
+            finally:
+                if control is not None:
+                    control.close()
+
+        register_cancel(cancel)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(sql)
+                rows = cursor.fetchall()
+                columns = [desc[0] for desc in cursor.description] if cursor.description else []
+                return pd.DataFrame(rows, columns=columns)
+        finally:
+            conn.close()
+
+    tenant_vn.dialect = "MySQL"
+    install_cancellable_runner(tenant_vn, execute)
+
+
+def _configure_postgres_runner(tenant_vn, source: dict):
+    import psycopg2
+
+    def execute(sql, _query_id, register_cancel):
+        conn = psycopg2.connect(
+            host=source.get("host"),
+            dbname=source.get("database"),
+            user=source.get("username"),
+            password=source.get("password"),
+            port=int(source.get("port") or 5432),
+        )
+        register_cancel(conn.cancel)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(sql)
+                rows = cursor.fetchall()
+                columns = [desc[0] for desc in cursor.description] if cursor.description else []
+                return pd.DataFrame(rows, columns=columns)
+        finally:
+            conn.close()
+
+    tenant_vn.dialect = "PostgreSQL"
+    install_cancellable_runner(tenant_vn, execute)
 
 
 def _train_ddl_with_upsert(tenant_vn, ddl: str) -> str:
@@ -271,7 +360,7 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         sqlite_path = os.path.join(DATA_DIR, "Chinook.sqlite")
         if not os.path.exists(sqlite_path):
             urllib.request.urlretrieve("https://vanna.ai/Chinook.sqlite", sqlite_path)
-        tenant_vn.connect_to_sqlite(sqlite_path)
+        _configure_sqlite_runner(tenant_vn, sqlite_path)
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = "示例音乐库 (Chinook)"
         app_state.active_db_types[tenant_id] = "sqlite"
@@ -286,7 +375,7 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_sqlite_{safe_db_name}")
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlite', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-        tenant_vn.connect_to_sqlite(sqlite_path)
+        _configure_sqlite_runner(tenant_vn, sqlite_path)
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"sqlite: {os.path.basename(sqlite_path)}"
         app_state.active_db_types[tenant_id] = "sqlite"
@@ -297,7 +386,6 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         csv_path = source.get("csv_path")
         if not csv_path or not os.path.exists(csv_path):
             raise HTTPException(status_code=400, detail=f"CSV 文件不存在: {csv_path}")
-        import sqlite3
         table_name = re.sub(r'[^a-zA-Z0-9_]+', '_', (source.get("csv_table_name") or os.path.basename(csv_path).split('.')[0] or "csv_data"))
         cache_sqlite = os.path.join(DATA_DIR, f"csv_cache_{_normalize_source_id('csv', csv_path, 0, table_name)}.sqlite")
         conn = sqlite3.connect(cache_sqlite)
@@ -311,7 +399,7 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_csv_{table_name}")
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlite', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-        tenant_vn.connect_to_sqlite(cache_sqlite)
+        _configure_sqlite_runner(tenant_vn, cache_sqlite)
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"csv: {os.path.basename(csv_path)}"
         app_state.active_db_types[tenant_id] = "csv"
@@ -329,11 +417,21 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         engine = create_engine(f"mssql+pymssql://{username}:{password}@{host}:{port}/{database}", pool_pre_ping=True)
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'sqlserver', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-        # 自定义 SQL 执行函数，通过 SQLAlchemy 引擎执行
-        def sqlserver_run_sql(sql: str):
+        # 每条查询持有独立连接；超时时优先调用 DBAPI cancel。
+        def sqlserver_execute(sql: str, _query_id: str, register_cancel):
             with engine.connect() as conn:
+                driver_conn = getattr(conn.connection, "driver_connection", conn.connection)
+
+                def cancel():
+                    cancel_method = getattr(driver_conn, "cancel", None)
+                    if callable(cancel_method):
+                        cancel_method()
+                    else:
+                        conn.invalidate()
+
+                register_cancel(cancel)
                 return pd.read_sql_query(sql, conn)
-        tenant_vn.run_sql = sqlserver_run_sql
+        install_cancellable_runner(tenant_vn, sqlserver_execute)
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"sqlserver: {database}"
         app_state.active_db_types[tenant_id] = "sqlserver"
@@ -351,10 +449,23 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         client = clickhouse_connect.get_client(host=host, port=port, username=username, password=password, database=database)
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'clickhouse', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-        # 自定义 SQL 执行函数，通过 ClickHouse 原生客户端执行
-        def clickhouse_run_sql(sql: str):
-            return client.query_df(sql)
-        tenant_vn.run_sql = clickhouse_run_sql
+        # ClickHouse 使用显式 query_id，超时后可精准 KILL，不影响同租户并发查询。
+        cancel_client = clickhouse_connect.get_client(
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            database=database,
+        )
+
+        def clickhouse_execute(sql: str, query_id: str, register_cancel):
+            def cancel():
+                cancel_client.command(f"KILL QUERY WHERE query_id = '{query_id}' SYNC")
+
+            register_cancel(cancel)
+            return client.query_df(sql, transport_settings={"query_id": query_id})
+
+        install_cancellable_runner(tenant_vn, clickhouse_execute)
         app_state.vn_instances[tenant_id] = tenant_vn
         app_state.active_db_names[tenant_id] = f"clickhouse: {database}"
         app_state.active_db_types[tenant_id] = "clickhouse"
@@ -368,9 +479,9 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': db_type, 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
         if db_type == "mysql":
-            tenant_vn.connect_to_mysql(host=source.get("host"), dbname=source.get("database"), user=source.get("username"), password=source.get("password"), port=source.get("port"))
+            _configure_mysql_runner(tenant_vn, source)
         elif db_type == "postgresql":
-            tenant_vn.connect_to_postgres(host=source.get("host"), dbname=source.get("database"), user=source.get("username"), password=source.get("password"), port=source.get("port"))
+            _configure_postgres_runner(tenant_vn, source)
         else:
             raise HTTPException(status_code=400, detail="不支持的数据库")
         app_state.vn_instances[tenant_id] = tenant_vn

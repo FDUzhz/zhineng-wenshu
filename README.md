@@ -12,9 +12,10 @@
 ```json
 LLM='[
   {
-      "别名": "DeepSeek V3",
-      "model_name": "deepseek-chat",
-      "url": "https://api.deepseek.com/v1",
+      "id": "deepseek_v3",
+      "name": "DeepSeek V3",
+      "model": "deepseek-chat",
+      "base_url": "https://api.deepseek.com/v1",
       "api_key": "sk-..."
   }
 ]'
@@ -68,10 +69,10 @@ npm run dev
 
 - **对话式分析 (Text-to-SQL)**：用户无需编写 SQL，通过自然语言提问，AI 自动理解意图、检索相关表结构和业务规则，生成高精度 SQL 并在目标数据库中执行。
 - **简单 + 复杂双模式管线**：
-  - 简单模式：单轮 SQL 生成 → 语法审查 → 安全校验 → 隔离注入 → 执行 → 图表推荐，全程 SSE 流式推送进度。
-  - 复杂模式：六阶段多智能体管线（规划 → 拆解 → 调度 → 执行 → 验证 → 汇总），自动将多指标、多维度问题拆解为拓扑排序后的子任务并行执行，最终由 LLM 汇总为业务分析报告。
+  - 简单模式：SQL 生成与有限轮纠错 → 语法审查 → 安全校验 → 隔离注入 → 执行 → 图表推荐，全程 SSE 流式推送进度。
+  - 复杂模式：六阶段任务管线（规划 → 拆解 → 调度 → 执行 → 验证 → 汇总），自动将多指标、多维度问题拆解为拓扑排序后的子任务并行执行；当前汇总阶段聚合子任务结果与思考过程，详细业务报告需由用户继续触发“AI 深度分析”。
 - **派生计算**：复杂管线支持无 SQL 的纯计算子任务（如占比 ratio、增长率 growth_rate、差值 difference），直接基于上游子任务数值结果运算。
-- **深度思考 (Chain-of-Thought)**：每个 SQL 生成均包含 `<think>` 标签，按"业务意图 → 取数步骤 → 技术映射"三段式记录思考过程，可在前端展开查看。
+- **思考过程展示**：Prompt 要求模型用 `<think>` 标签返回“业务意图 → 取数步骤 → 技术映射”三段式说明；模型未按格式返回或命中 SQL 缓存时，系统使用可用内容或缓存提示作为降级展示。
 - **智能图表与物理探针**：根据数据结构自动渲染柱状图、折线图、饼图或明细表，内置数值物理探针识别纯文本数据（如邮箱、姓名），强制阻断无意义的图表渲染。
 - **动态推荐问题**：新对话基于底层数据库特征，从 LLM 生成的缓存题库中随机抽取 4 个高质量探索问题，支持"换一批"即时重生成。
 - **自适应 Token 消耗预估**：在输入框上方实时显示预估 Token 开销，基于真实 API 响应的 `prompt_tokens` 反向测算 RAG 隐藏载量。
@@ -90,17 +91,17 @@ npm run dev
 
 ### 4. 专家级业务知识库 (RAG Knowledge Base)
 
-- **混合检索 (Hybrid Retrieval)**：向量检索 (ChromaDB) + 关键词打分检索 + doc/ 目录 grep 兜底搜索，三层安全网防止术语遗漏。
+- **混合检索 (Hybrid Retrieval)**：合并 ChromaDB 向量召回与已训练 DDL/业务规则的关键词打分、重排序结果。`doc/` 目录中的资料需先导入知识库，主查询不会直接扫描该目录。
 - **跨轮次规则提炼**：LLM 从多轮对话中自动提炼业务术语定义，拆分为独立规则实体写入向量库。
 - **伪 SQL 劫持反问**：遇到未定义业务词汇时，LLM 生成 `CLARIFY:` 伪 SQL，后端捕获后转为 UI 反问，阻断预训练幻觉。
-- **歧义前置检测**：SQL 生成前用 LLM 检查 DDL + 规则 + 问题三方是否存在术语歧义或列缺失，high risk 时向前端推送警告。
+- **知识库校验**：管理员可手动触发 LLM 校验业务规则或标准 SQL 与当前 DDL、数据库方言之间的歧义、缺表缺字段和语法冲突；该校验是独立治理功能，不是每次问数请求的自动前置步骤。
 
 ### 5. 系统安全与多租户管控
 
-- **八大权限矩阵 (RBAC)**：细粒度管控 `config_llm`、`manage_db`、`view_sql`、`manage_dashboard` 等 8 项操作，实现 platform_admin / admin / workspace_admin / user 四级隔离。
-- **AST 级租户隔离**：基于 sqlglot 语法树的 `CustomerId` 条件自动注入，遍历所有 SELECT 子查询块，按表级精准注入而非无差别追加。支持 EQ 和 IN 两种条件模式的重复检测。
+- **角色与功能权限**：platform_admin 使用独立平台管理接口；租户工作区在前端按 admin / workspace_admin / user 的权限配置控制数据源、知识库、LLM、SQL 查看与编辑等入口。当前部分租户管理 API 仍只校验登录态，生产部署前需补充后端权限依赖，不能只依赖前端隐藏按钮。
+- **AST 级租户隔离**：SQL 生成管线基于 sqlglot 遍历 SELECT 查询块，并依据已召回 DDL 中带 `CustomerId` 的表追加租户条件。直接 SQL 接口也包含 AST 兜底，但当前已有条件识别和 JOIN 注入语义仍需继续加固。
 - **全局查询熔断**：智能拦截无 LIMIT 的大查询，强制追加全局上限（默认 LIMIT 500），ClickHouse 自动识别 SETTINGS/FORMAT 子句位置正确插入。
-- **线程级硬熔断**：SQL 执行放入 ThreadPoolExecutor 隔离运行，超时触发 TimeoutError 并反馈优化建议。
+- **查询超时与取消**：SQL 在 ThreadPoolExecutor 中执行；超时后取消尚未开始的 Future，并通过查询 ID/连接句柄请求数据库驱动终止正在执行的查询。SQLite 使用 `interrupt()`，PostgreSQL 使用 `cancel()`，ClickHouse 使用 `KILL QUERY`，MySQL/SQL Server 关闭或取消当前查询连接。
 - **多数据源隔离沙箱**：不同用户、不同数据源的对话记录和看板布局完全隔离。
 - **安全关键字拦截**：阻止 UPDATE / DELETE / DROP / ALTER 等写操作 SQL 执行。
 
@@ -168,13 +169,14 @@ text2sql-backend/
 │   └── settings.py            # 动态配置管理
 ├── routers/
 │   ├── chat.py                # 核心对话端点（/api/ask、简单+复杂管线、SQL 生成管线）
-│   ├── complex_engine.py      # 复杂问题多智能体管线引擎（6 阶段）
+│   ├── complex_engine.py      # 复杂问题任务拆解与并行执行管线（6 阶段）
 │   ├── database.py            # 数据源管理、表结构训练、系统设置
-│   ├── auth.py                # 用户认证、租户管理、RBAC
+│   ├── auth.py                # 用户认证、租户与用户角色管理
 │   ├── knowledge.py           # 知识库管理（规则/问答对/表结构训练）
 │   └── sessions.py            # 会话与仪表板云同步
 ├── services/
-│   ├── rag_retriever.py       # RAG 混合检索（向量+关键词+grep）、歧义检测、相似 SQL 过滤
+│   ├── rag_retriever.py       # RAG 混合检索（向量+训练语料关键词）、相似 SQL 过滤
+│   ├── sql_execution.py       # SQL 超时等待、查询级取消与连接取消注册
 │   ├── context_gate.py        # 对话上下文依赖判断（规则+LLM 分类）
 │   └── query_context.py       # 检索上下文与 Trace 数据模型
 ├── schemas/
@@ -188,15 +190,14 @@ text2sql-backend/
 
 ```
 用户提问 → Context Gate(历史依赖判断)
-  → RAG 混合检索(DDL + 业务规则)
-    → grep doc/ 兜底补充
-      → 歧义检测(LLM 校验)
-        → [简单] SQL 生成管线 / [复杂] 多智能体管线
-          → AST 租户隔离注入
-            → 安全关键字拦截
-              → SQL 执行(线程池+超时熔断)
-                → 图表渲染建议
-                  → 审计日志记录
+  → RAG 混合检索(向量召回 + 已训练语料关键词重排)
+    → DDL 质量闸门
+      → [简单] SQL 生成管线 / [复杂] 任务拆解与并行执行管线
+        → AST 租户隔离注入
+          → 安全关键字拦截
+            → SQL 执行(线程池 + 超时取消)
+              → 图表渲染建议
+                → 审计日志记录
 ```
 
 ### SQL 生成管线
@@ -211,7 +212,7 @@ LLM 调用 → <think> 思考提取 → SQL 代码块提取
             → AST 租户隔离注入
               → ClickHouse SQL 预修正(IFNULL→ifNull、SETTINGS 追加)
                 → LIMIT 强制追加
-                  → 执行(超时熔断)
+                  → 执行(超时取消)
 ```
 
 ### 复杂查询管线
@@ -221,8 +222,8 @@ LLM 调用 → <think> 思考提取 → SQL 代码块提取
   → 批次执行(Execute)
     → SQL 子任务: 复用 SQL 生成管线
     → 派生子任务: 基于上游结果数值计算(ratio/growth/difference)
-      → 验证(Verify)
-        → 汇总(Summarize): 深度思考聚合 + 业务报告生成
+      → 验证(Verify): 记录子任务失败信息
+        → 汇总(Summarize): 聚合子任务结果与思考过程
 ```
 
 ---
@@ -235,10 +236,12 @@ LLM 调用 → <think> 思考提取 → SQL 代码块提取
 
 处理流程：
 1. 从 Prompt/DDL 中识别包含 `CustomerId` 的物理表（`extract_tables_with_column_from_ddl`）
-2. 遍历 AST 找到每个 SELECT 的 FROM 主表引用
+2. 遍历 AST 找到每个 SELECT 直接引用的 FROM/JOIN 物理表
 3. 仅对含隔离列的表追加 `alias.CustomerId = 'value'`
-4. 检测已有隔离条件（EQ + IN 两种模式），避免重复注入
-5. 解析失败时触发物理拦截，返回错误而非执行不安全的 SQL
+4. 将隔离条件追加到命中表所在的 SELECT 查询块
+5. 解析失败时触发物理拦截，返回错误而非执行未修复的 SQL
+
+当前限制：已有条件的重复识别只覆盖部分 EQ 场景，IN 条件和外连接右表的注入位置仍需继续加固；直接 SQL 接口也不应被视为完整的数据库代理安全边界。
 
 ### 2. ClickHouse 方言兼容
 
@@ -248,15 +251,14 @@ LLM 默认偏向 MySQL 语法。系统通过三层机制保障 ClickHouse 兼容
 - **预执行修正**：`fix_clickhouse_sql()` 在 SQL 执行前自动替换 `IFNULL`→`ifNull`，并为含 JOIN 的查询自动追加 `SETTINGS distributed_product_mode = 'allow'`。
 - **错误诊断增强**：执行失败时根据错误消息关键词附加 ClickHouse 专项修复提示，帮助 LLM 在重试轮中自我纠正。
 
-### 3. RAG 混合检索与歧义检测
+### 3. RAG 混合检索与知识库校验
 
-三层检索安全网：
+查询阶段使用两路检索：
 
 1. **向量检索**：ChromaDB 语义相似度召回 DDL 和业务规则
-2. **关键词检索**：基于中文分词+英文 token 的关键词命中重排序，过滤不相关文档
-3. **grep 兜底**：从 `doc/` 目录的 Markdown 数据字典中按关键词搜索，补充向量检索可能遗漏的术语定义
+2. **关键词检索**：对向量库中已训练的完整 DDL、业务规则和 SQL 经验语料进行中英文关键词打分、补充召回与重排序
 
-检索完成后，在 SQL 生成前执行歧义检测：将 DDL + 规则 + 问题 + 方言打包发给 LLM，从术语歧义、列缺失、表缺失、方言兼容、规则冲突 5 个维度审查，high risk 时通过 SSE 向前端推送警告。
+`doc/` 下的 Markdown 不会被查询链路直接扫描，需要通过训练接口导入后才能参与召回。知识库页面另提供管理员手动校验能力，对规则或标准 SQL 做歧义、缺表缺字段和方言冲突检查，并保存校验记录。
 
 ### 4. 对话上下文依赖判断 (Context Gate)
 
@@ -271,10 +273,11 @@ LLM 默认偏向 MySQL 语法。系统通过三层机制保障 ClickHouse 兼容
 - 前端渲染为友好的反问 UI，而非尝试执行无效 SQL
 - 避免 LLM 使用预训练知识"脑补"未定义的业务口径
 
-### 6. 防 OOM 物理拦截与线程级熔断
+### 6. 防 OOM 行数限制与查询超时取消
 
 - **SQL 语法级**：识别纯聚合查询（COUNT/SUM 无 GROUP BY）直接放行，其余 SELECT 强制追加 LIMIT
-- **线程池硬熔断**：`run_sql` 放入 ThreadPoolExecutor 隔离运行，超时触发 TimeoutError
+- **线程池隔离**：`run_sql` 放入 ThreadPoolExecutor，避免阻塞 FastAPI 事件循环
+- **查询级取消**：为每次执行分配独立查询 ID；超时后先取消排队 Future，再调用当前数据库驱动对应的取消动作，避免超时查询继续长期占用工作线程和数据库资源
 - ClickHouse 场景特殊处理：LIMIT 插入在 SETTINGS/FORMAT 子句之前，符合 ClickHouse 语法顺序
 
 ### 7. Token 探针与自适应负载估算

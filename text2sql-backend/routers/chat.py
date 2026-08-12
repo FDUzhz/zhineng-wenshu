@@ -29,6 +29,7 @@ from core.security import get_current_user
 from core.vanna_custom import normalize_customer_id
 from services.context_gate import compact_history_for_context_gate, should_use_conversation_context
 from services.query_context import QueryContext, QueryTrace, RetrievedContext
+from services.sql_execution import execute_sql_with_timeout
 from services.rag_retriever import (
     _filter_rule_docs_by_scope,
     _load_ddl_docs_from_training_data,
@@ -1017,6 +1018,60 @@ def review_sql_syntax_with_llm(
         return {"passed": False, "sql": sql, "reason": f"语义审查异常: {str(e)}", "checks": {}}
 
 
+def build_business_logic_plan(question: str, sql: str | None, dialect: str = "") -> dict:
+    """Create a safe, business-facing explanation from a validated SQL AST.
+
+    This deliberately exposes query *operations*, never physical table names,
+    field names, SQL text, or LLM reasoning.  It is therefore suitable for the
+    standard user SSE payload.
+    """
+    steps = [{"id": "scope", "label": "分析目标", "detail": (question or "当前问题").strip()[:240]}]
+    if not sql:
+        return {"version": 1, "summary": "根据问题获取业务数据", "steps": steps}
+
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect or None)
+        has_where = tree.find(exp.Where) is not None
+        has_group = tree.find(exp.Group) is not None
+        joins = list(tree.find_all(exp.Join))
+        aggregates = []
+        for kind, label in ((exp.Count, "计数"), (exp.Sum, "求和"), (exp.Avg, "平均值"), (exp.Min, "最小值"), (exp.Max, "最大值")):
+            if list(tree.find_all(kind)):
+                aggregates.append(label)
+        if has_where:
+            steps.append({"id": "filter", "label": "筛选范围", "detail": "已应用查询条件和权限范围"})
+        if joins:
+            steps.append({"id": "join", "label": "业务关联", "detail": f"已按业务关系关联 {len(joins)} 组数据"})
+        if aggregates:
+            steps.append({"id": "aggregate", "label": "指标计算", "detail": "、".join(aggregates) + "等汇总计算"})
+        if has_group:
+            steps.append({"id": "group", "label": "维度汇总", "detail": "按请求的业务维度进行分组"})
+        if tree.find(exp.Order) is not None:
+            steps.append({"id": "sort", "label": "结果排序", "detail": "已按查询要求排序"})
+        if tree.find(exp.Limit) is not None:
+            steps.append({"id": "limit", "label": "展示保护", "detail": "结果按安全上限展示"})
+    except Exception:
+        # SQL was already handled by the execution pipeline; explanation must
+        # never become a new failure reason.
+        steps.append({"id": "query", "label": "数据处理", "detail": "已按已校验的业务查询逻辑处理"})
+    return {"version": 1, "summary": "已将问题转换为经过校验的业务取数步骤", "steps": steps}
+
+
+def build_result_verification(data: list | None, sql: str | None, max_limit: int | None = None) -> dict:
+    """Return only checks that have actually happened; do not imply source reconciliation."""
+    row_count = len(data or [])
+    truncated = bool(max_limit and row_count >= int(max_limit))
+    checks = [
+        {"id": "technical", "label": "技术校验", "status": "passed", "detail": "查询已通过安全和数据库方言校验"},
+        {"id": "execution", "label": "执行状态", "status": "passed", "detail": f"已成功返回 {row_count} 条结果"},
+    ]
+    if truncated:
+        checks.append({"id": "truncation", "label": "展示完整性", "status": "warning", "detail": f"结果达到单次展示上限 {max_limit} 条，页面可能不是全量数据"})
+    else:
+        checks.append({"id": "truncation", "label": "展示完整性", "status": "passed", "detail": "结果未触发单次展示上限"})
+    return {"version": 1, "row_count": row_count, "is_truncated": truncated, "checks": checks}
+
+
 def repair_sql_with_validation_error(
     client: OpenAI,
     model: str,
@@ -1129,8 +1184,12 @@ def validate_final_sql_before_execution(tenant_vn, sql: str, dialect: str, timeo
 
     try:
         explain_sql = f"EXPLAIN SYNTAX {sql}"
-        future = SQL_EXECUTOR.submit(tenant_vn.run_sql, explain_sql)
-        future.result(timeout=min(float(timeout_sec or 10), 10.0))
+        execute_sql_with_timeout(
+            tenant_vn,
+            explain_sql,
+            min(float(timeout_sec or 10), 10.0),
+            SQL_EXECUTOR,
+        )
         return True, ""
     except concurrent.futures.TimeoutError:
         return False, "ClickHouse EXPLAIN SYNTAX 校验超时"
@@ -1787,8 +1846,12 @@ def run_sql_generation_pipeline(
 
             _p("generating_sql", "最终 SQL 审查通过，正在执行查询…")
             execute_start = time.time()
-            future = SQL_EXECUTOR.submit(tenant_vn.run_sql, safe_sql)
-            df = future.result(timeout=timeout_sec)
+            df = execute_sql_with_timeout(
+                tenant_vn,
+                safe_sql,
+                timeout_sec,
+                SQL_EXECUTOR,
+            )
             record_timing(
                 "pipeline.execute_sql",
                 execute_start,
@@ -1894,6 +1957,33 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
     """
     queue = asyncio.Queue()
     loop = asyncio.get_event_loop()
+    can_view_sql_payload = False
+
+    def public_result_payload(payload: dict) -> dict:
+        """Keep operational internals out of normal-user SSE/history payloads."""
+        if can_view_sql_payload:
+            return payload
+        safe = dict(payload)
+        safe.pop("sql", None)
+        safe.pop("thought_process", None)
+        safe.pop("sql_generation_prompt", None)
+        safe.pop("matched_rules", None)
+        safe.pop("matched_experiences", None)
+        safe.pop("query_trace", None)
+        if safe.get("error"):
+            safe["error"] = "查询未完成，请调整问题后重试。"
+            if safe.get("title") == "SQL任务执行失败":
+                safe["message"] = "本次查询未能完成，系统已停止执行以保护数据安全。请调整问题后重试。"
+        if isinstance(safe.get("sub_results"), list):
+            safe["sub_results"] = [
+                {
+                    k: v for k, v in item.items()
+                    if k not in {"sql", "thought_process", "sql_generation_prompt", "matched_rules", "timings", "error"}
+                }
+                | ({"error": "该分析步骤未完成。"} if item.get("error") else {})
+                for item in safe["sub_results"]
+            ]
+        return safe
 
     def emit_threadsafe(stage, msg):
         """
@@ -1929,8 +2019,16 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
     async def emit_done(data):
         """推送最终结果事件。"""
-        queue.put_nowait({"type": "done", "data": data})
+        queue.put_nowait({"type": "done", "data": public_result_payload(data)})
         await asyncio.sleep(0)
+
+    async def emit_analysis_event(event_type: str, data: dict):
+        """Push non-terminal user-facing analysis events."""
+        queue.put_nowait({"type": event_type, "data": data})
+        await asyncio.sleep(0)
+
+    def emit_analysis_event_threadsafe(event_type: str, data: dict):
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": event_type, "data": data})
 
     async def emit_error(msg):
         """推送错误事件。"""
@@ -1938,6 +2036,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         await asyncio.sleep(0)
 
     async def _run_impl():
+        nonlocal can_view_sql_payload
         request_start_time = time.time()
         matched_rule_docs = []
         similar_items = []
@@ -1959,6 +2058,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         # ---- 获取租户配置 ----
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
         tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+        can_view_sql_payload = "view_sql" in (tenant_settings.get("rbac_policies", {}).get(current_user.get("role", ""), []))
         rag_ddl_top_k = max(1, min(int(tenant_settings.get("rag_ddl_top_k", 8)), 20))
 
         saved_llms = tenant_settings.get("saved_llms", [])
@@ -2570,6 +2670,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         engine.run, actual_search_query, context_str, related_ddl or "",
                         matched_rules_text=matched_rules_prompt,
                         on_progress=emit_threadsafe,
+                        on_event=emit_analysis_event_threadsafe,
                     )
                     query_trace.add("complex_planner_finished", {
                         "mode": complex_result.get("mode"),
@@ -2835,6 +2936,24 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             thought_process = pipeline_result["thought_process"]
             chart_suggestion = pipeline_result["chart_suggestion"]
 
+            # Data is real and has completed the full SQL safety/review/execute
+            # pipeline at this point.  Send it before the optional presentation
+            # LLM call so users can verify the data without waiting for wording.
+            await emit_analysis_event("analysis_plan", {
+                "mode": "simple",
+                "logic_plan": build_business_logic_plan(actual_search_query, safe_sql, active_db_type),
+            })
+            await emit_analysis_event("data_ready", {
+                "mode": "simple",
+                "title": "查询结果",
+                "data": json_data,
+                "chart_suggestion": chart_suggestion,
+                "logic_plan": build_business_logic_plan(actual_search_query, safe_sql, active_db_type),
+                "verification": build_result_verification(
+                    json_data, safe_sql, tenant_settings.get("max_limit", 500)
+                ),
+            })
+
             # 缓存命中的思考文案兜底
             if cached_sql and not thought_process:
                 thought_process = "系统已完美理解您的意图，并直接从极速缓存中提取了经过验证的标准逻辑，无需重新推理。"
@@ -2982,6 +3101,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "actual_model": actual_model,
             "real_usage": final_token_usage.get("prompt", 0),
             "thought_process": thought_process,
+            "logic_plan": build_business_logic_plan(actual_search_query, safe_sql, active_db_type),
+            "verification": build_result_verification(
+                json_data, safe_sql, tenant_settings.get("max_limit", 500)
+            ),
             "token_usage": final_token_usage
         }))
         return
@@ -3099,8 +3222,12 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
             raise HTTPException(status_code=400, detail=validation_reason)
 
         # 执行 SQL（经过安全审查的 clean_sql）
-        future = SQL_EXECUTOR.submit(tenant_vn.run_sql, clean_sql)
-        df = future.result(timeout=30)
+        df = execute_sql_with_timeout(
+            tenant_vn,
+            clean_sql,
+            30,
+            SQL_EXECUTOR,
+        )
         json_data = dataframe_to_json_records(df)
         return {"data": json_data, "sql": clean_sql}
     except concurrent.futures.TimeoutError:

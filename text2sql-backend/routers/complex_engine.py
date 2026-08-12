@@ -25,6 +25,7 @@ from routers.chat import (
     run_sql_generation_pipeline,
     ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
     add_token_usage, extract_llm_token_usage, new_token_usage,
+    build_business_logic_plan, build_result_verification,
 )
 from services.rag_retriever import (
     hybrid_retrieve_ddl,
@@ -842,7 +843,7 @@ class ComplexQueryEngine:
     # =========================================================
 
     def run(self, question: str, context_str: str = "", ddl: str = "",
-            matched_rules_text: str = "", on_progress=None) -> dict:
+            matched_rules_text: str = "", on_progress=None, on_event=None) -> dict:
         """
         执行完整的多智能体管线。
 
@@ -860,6 +861,7 @@ class ComplexQueryEngine:
             ddl: 相关表的 DDL 信息
             matched_rules_text: 预召回的业务规则文本
             on_progress: 回调函数 (stage, message)，用于 SSE 进度推送
+            on_event: 回调函数 (event_type, payload)，用于推送真实中间结果
 
         Returns:
             dict: {
@@ -872,6 +874,7 @@ class ComplexQueryEngine:
         """
         pipeline_start = time.time()
         _p = on_progress or (lambda s, m: None)
+        _event = on_event or (lambda event_type, payload: None)
 
         # ① 规划
         logger.info("[Complex] ① 规划阶段: 分析问题复杂度")
@@ -893,6 +896,17 @@ class ComplexQueryEngine:
         sub_tasks = self._normalize_sub_tasks(sub_tasks)
         logger.info(f"拆解为 {len(sub_tasks)} 个子任务")
         _p("decomposed", f"已拆解为 {len(sub_tasks)} 个子任务：{', '.join(t['title'] for t in sub_tasks)}")
+        _event("analysis_plan", {
+            "mode": "complex",
+            "summary": "已将问题拆分为可独立核验的业务步骤",
+            "steps": [{
+                "id": task["id"],
+                "title": task.get("title") or f"步骤 {task['id']}",
+                "detail": task.get("query") or "执行业务数据查询",
+                "dependencies": task.get("dependencies") or [],
+                "execution": task.get("execution") or "sql",
+            } for task in sub_tasks],
+        })
 
         # ③ 调度
         logger.info("[Complex] ③ 调度阶段: 拓扑排序")
@@ -926,6 +940,7 @@ class ComplexQueryEngine:
                             _p("subtask_done", f"子任务「{sub_title}」执行失败：{result['error']}")
                         else:
                             _p("subtask_done", f"子任务「{sub_title}」执行完成")
+                        _event("subtask_result", self._build_public_subtask_event(result))
 
             for t in derived_tasks:
                 result = self._compute_derived_sub_task(t, completed)
@@ -935,6 +950,7 @@ class ComplexQueryEngine:
                     _p("subtask_done", f"子任务「{sub_title}」派生失败：{result['error']}")
                 else:
                     _p("subtask_done", f"子任务「{sub_title}」派生完成")
+                _event("subtask_result", self._build_public_subtask_event(result))
 
         all_results = [completed[t["id"]] for t in sub_tasks if t["id"] in completed]
 
@@ -963,4 +979,25 @@ class ComplexQueryEngine:
             "total_elapsed_time": round(total_elapsed, 4),
             "plan_reason": plan_result["reason"],
             "token_usage": self.token_usage,
+        }
+
+    def _build_public_subtask_event(self, result: dict) -> dict:
+        """A bounded, SQL-free payload for the in-flight analysis card."""
+        data = result.get("data") or []
+        max_limit = self.settings.get("max_limit", 500)
+        return {
+            "id": result.get("id"),
+            "title": result.get("title") or f"步骤 {result.get('id', '')}",
+            "query": result.get("query") or "",
+            "dependencies": result.get("dependencies") or [],
+            "execution": result.get("execution") or "sql",
+            "status": "error" if result.get("error") else "done",
+            # Database exceptions can contain physical identifiers.  Keep the
+            # stream useful without exposing those implementation details.
+            "error": "该分析步骤未完成。" if result.get("error") else None,
+            "data_preview": data[:20],
+            "row_count": len(data),
+            "elapsed_time": result.get("elapsed_time"),
+            "logic_plan": build_business_logic_plan(result.get("query") or "", result.get("sql"), self.dialect),
+            "verification": build_result_verification(data, result.get("sql"), max_limit),
         }

@@ -207,6 +207,82 @@ const QueryTaskList = ({ tasks = [], compact = false }) => {
   );
 };
 
+const VerificationCard = ({ verification }) => {
+  if (!verification?.checks?.length) return null;
+  return (
+    <details style={{ marginTop: 10 }}>
+      <summary style={{ cursor: 'pointer', fontSize: 13, color: '#4b5563', fontWeight: 500 }}>查看核验状态</summary>
+      <div style={{ marginTop: 8, display: 'grid', gap: 6 }}>
+        {verification.checks.map(check => (
+          <div key={check.id} style={{ fontSize: 12, color: check.status === 'warning' ? '#ad6800' : '#3f6600', background: check.status === 'warning' ? '#fffbe6' : '#f6ffed', padding: '6px 8px', borderRadius: 6 }}>
+            {check.status === 'warning' ? '⚠' : '✓'} {check.label}：{check.detail}
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+};
+
+const LogicPlanCard = ({ logicPlan }) => {
+  if (!logicPlan?.steps?.length) return null;
+  return (
+    <details style={{ marginTop: 10 }}>
+      <summary style={{ cursor: 'pointer', fontSize: 13, color: '#4b5563', fontWeight: 500 }}>查看取数逻辑</summary>
+      <div style={{ marginTop: 8, borderLeft: '2px solid #91caff', paddingLeft: 10 }}>
+        {logicPlan.steps.map((step, index) => (
+          <div key={`${step.id}-${index}`} style={{ fontSize: 12, lineHeight: 1.65, color: '#4b5563', marginBottom: 4 }}>
+            <b>{index + 1}. {step.label || step.title || '处理步骤'}</b>：{step.detail}
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+};
+
+const DataPreview = ({ rows = [] }) => {
+  if (!rows.length) return <div style={{ fontSize: 12, color: '#999', marginTop: 8 }}>本步骤未返回数据。</div>;
+  const columns = Object.keys(rows[0]).slice(0, 8);
+  return (
+    <div style={{ overflowX: 'auto', marginTop: 8 }}>
+      <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 12 }}>
+        <thead><tr>{columns.map(col => <th key={col} style={{ textAlign: 'left', padding: 6, background: '#fafafa', borderBottom: '1px solid #eee' }}>{col}</th>)}</tr></thead>
+        <tbody>{rows.slice(0, 20).map((row, index) => <tr key={index}>{columns.map(col => <td key={col} style={{ padding: 6, borderBottom: '1px solid #f3f4f6', whiteSpace: 'nowrap' }}>{String(row[col] ?? '-')}</td>)}</tr>)}</tbody>
+      </table>
+    </div>
+  );
+};
+
+const InFlightAnalysis = ({ stream }) => {
+  if (!stream) return null;
+  const steps = stream.analysisPlan?.steps || [];
+  const results = Object.values(stream.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
+  return (
+    <div style={{ width: 'min(760px, 100%)', border: '1px solid #bae0ff', background: '#f0f7ff', borderRadius: 10, padding: '12px 14px' }}>
+      {steps.length > 0 && <div>
+        <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>分析计划</div>
+        <div style={{ display: 'grid', gap: 5, marginTop: 7 }}>
+          {steps.map((step, index) => <div key={step.id ?? index} style={{ fontSize: 12, color: '#4b5563' }}>{index + 1}. <b>{step.title || step.label}</b>{step.detail ? `：${step.detail}` : ''}</div>)}
+        </div>
+      </div>}
+      {stream.dataReady && <div style={{ marginTop: steps.length ? 12 : 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>数据已就绪（{stream.dataReady.verification?.row_count ?? stream.dataReady.data?.length ?? 0} 条）</div>
+        <DataPreview rows={stream.dataReady.data || []} />
+        <LogicPlanCard logicPlan={stream.dataReady.logic_plan} />
+        <VerificationCard verification={stream.dataReady.verification} />
+      </div>}
+      {results.length > 0 && <div style={{ marginTop: steps.length ? 12 : 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>中间结果</div>
+        {results.map(result => <div key={result.id} style={{ background: '#fff', marginTop: 8, padding: '9px 10px', borderRadius: 8, border: '1px solid #d9f0ff' }}>
+          <div style={{ fontSize: 13, fontWeight: 500 }}>{result.status === 'error' ? '⚠' : '✓'} {result.title} <span style={{ fontWeight: 400, color: '#888' }}>· {result.row_count || 0} 条</span></div>
+          {result.error ? <div style={{ marginTop: 6, fontSize: 12, color: '#cf1322' }}>该步骤执行失败，系统将如实保留失败状态。</div> : <DataPreview rows={result.data_preview || []} />}
+          <LogicPlanCard logicPlan={result.logic_plan} />
+          <VerificationCard verification={result.verification} />
+        </div>)}
+      </div>}
+    </div>
+  );
+};
+
 /**
  * MainWorkspace 主组件。
  *
@@ -298,6 +374,7 @@ export default function MainWorkspace({
   const [ragOffset, setRagOffset] = useState(0);
   const [loadingMap, setLoadingMap] = useState({});
   const [queryTaskMap, setQueryTaskMap] = useState({});
+  const [streamAnalysisMap, setStreamAnalysisMap] = useState({});
   const currentLoading = loadingMap[activeSessionId] || false;
   const messagesEndRef = useRef(null);
   const abortControllerRef = useRef(null);
@@ -468,7 +545,9 @@ export default function MainWorkspace({
     // SSE 动态进度文本
     setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在连接 AI 引擎…" }));
     let currentQueryTasks = createInitialQueryTasks();
+    let currentAnalysis = { analysisPlan: null, subtasks: {}, dataReady: null };
     setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
+    setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: { analysisPlan: null, subtasks: {}, dataReady: null } }));
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -542,6 +621,31 @@ export default function MainWorkspace({
               if (event.msg) {
                 setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
               }
+            } else if (event.type === 'analysis_plan') {
+              const payload = event.data || {};
+              const steps = payload.steps || payload.logic_plan?.steps || [];
+              currentAnalysis = { ...currentAnalysis, analysisPlan: { ...payload, steps } };
+              setStreamAnalysisMap(prev => ({
+                ...prev,
+                [reqSessionId]: { ...(prev[reqSessionId] || {}), analysisPlan: { ...payload, steps } }
+              }));
+            } else if (event.type === 'subtask_result') {
+              const payload = event.data || {};
+              currentAnalysis = { ...currentAnalysis, subtasks: { ...currentAnalysis.subtasks, [payload.id]: payload } };
+              setStreamAnalysisMap(prev => ({
+                ...prev,
+                [reqSessionId]: {
+                  ...(prev[reqSessionId] || {}),
+                  subtasks: { ...((prev[reqSessionId] || {}).subtasks || {}), [payload.id]: payload }
+                }
+              }));
+            } else if (event.type === 'data_ready') {
+              const payload = event.data || {};
+              currentAnalysis = { ...currentAnalysis, dataReady: payload };
+              setStreamAnalysisMap(prev => ({
+                ...prev,
+                [reqSessionId]: { ...(prev[reqSessionId] || {}), dataReady: payload }
+              }));
             } else if (event.type === 'done') {
               doneReceived = true;
               currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, false);
@@ -562,7 +666,9 @@ export default function MainWorkspace({
                 thought_process,
                 token_usage,
                 sub_results,
-                mode
+                mode,
+                logic_plan,
+                verification
               } = data;
 
               // 自动校准 Token 估算系数：真实用量减去文本估算值 = RAG 隐藏开销
@@ -591,8 +697,15 @@ export default function MainWorkspace({
                 sql_generation_prompt: sql_generation_prompt || '',
                 thought_process: thought_process,
                 tokens: token_usage?.ai,
-                sub_results: sub_results || [],
+                sub_results: (sub_results || []).map(sub => ({
+                  ...sub,
+                  logic_plan: currentAnalysis.subtasks[sub.id]?.logic_plan,
+                  verification: currentAnalysis.subtasks[sub.id]?.verification
+                })),
                 mode: mode || 'simple',
+                logic_plan: logic_plan,
+                verification: verification,
+                analysis_plan: currentAnalysis.analysisPlan,
                 query_tasks: currentQueryTasks
               }]);
             } else if (event.type === 'error') {
@@ -632,6 +745,11 @@ export default function MainWorkspace({
     } finally {
       setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
       setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: '' }));
+      setStreamAnalysisMap(prev => {
+        const next = { ...prev };
+        delete next[reqSessionId];
+        return next;
+      });
       setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: [] }));
       abortControllerRef.current = null;
     }
@@ -1250,10 +1368,12 @@ export default function MainWorkspace({
                       )
                     ) : (
                       <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
-                        {item.thought_process && <DeepThink thoughtText={item.thought_process} />}
                         <ReactMarkdown>
                           {item.message || item.content}
                         </ReactMarkdown>
+                        {item.mode === 'complex' && <LogicPlanCard logicPlan={item.analysis_plan} />}
+                        <LogicPlanCard logicPlan={item.logic_plan} />
+                        <VerificationCard verification={item.verification} />
                         {item.query_tasks?.length > 0 && (
                           <div style={{ marginTop: 12 }}>
                             <QueryTaskList tasks={item.query_tasks} compact />
@@ -1311,7 +1431,7 @@ export default function MainWorkspace({
                     </div>
                   )}
 
-                  {item.sql && (
+                  {(item.sql || Array.isArray(item.data)) && (
                     <div style={{ marginTop: '12px', width: '100%', minWidth: '600px' }}>
                       <ResultPanel
                         sql={item.sql}
@@ -1363,7 +1483,7 @@ export default function MainWorkspace({
                                       </div>
                                     ),
                                   },
-                                  {
+                                  canViewSql && {
                                     key: 'sql',
                                     label: <span style={{ fontWeight: 500 }}>SQL 源码</span>,
                                     children: (
@@ -1375,31 +1495,7 @@ export default function MainWorkspace({
                                       </div>
                                     ),
                                   },
-                                  {
-                                    key: 'rules',
-                                    label: <span style={{ fontWeight: 500 }}>匹配规则</span>,
-                                    children: (
-                                      <div style={{ padding: '16px 0' }}>
-                                        <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap' }}>
-                                          {Array.isArray(sub.matched_rules) && sub.matched_rules.length > 0
-                                            ? sub.matched_rules.join('\n\n')
-                                            : '该子任务未命中业务规则'}
-                                        </div>
-                                      </div>
-                                    ),
-                                  },
-                                  {
-                                    key: 'prompt',
-                                    label: <span style={{ fontWeight: 500 }}>Prompt</span>,
-                                    children: (
-                                      <div style={{ padding: '16px 0' }}>
-                                        <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 8, fontSize: 12, lineHeight: 1.5, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, border: '1px solid #e8e8e8', maxHeight: '300px', overflowY: 'auto' }}>
-                                          {sub.sql_generation_prompt || '（无 Prompt）'}
-                                        </pre>
-                                      </div>
-                                    ),
-                                  },
-                                ]}
+                                ].filter(Boolean)}
                               />
                             </div>
                           ) : (
@@ -1431,25 +1527,8 @@ export default function MainWorkspace({
                               })}
                               msgId={`${item.id}-sub-${sub.id}`}
                             />
-                            <details style={{ marginTop: 12 }}>
-                              <summary style={{ cursor: 'pointer', fontSize: 13, color: '#666', fontWeight: 500 }}>
-                                匹配规则 & Prompt
-                              </summary>
-                              <div style={{ marginTop: 8, border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
-                                <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
-                                <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '120px', overflowY: 'auto' }}>
-                                  {Array.isArray(sub.matched_rules) && sub.matched_rules.length > 0
-                                    ? sub.matched_rules.join('\n\n')
-                                    : '该子任务未命中业务规则'}
-                                </div>
-                              </div>
-                              <div style={{ marginTop: 8, border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
-                                <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给模型的 Prompt</div>
-                                <pre style={{ fontSize: '12px', color: '#333', lineHeight: '1.5', whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, maxHeight: '200px', overflowY: 'auto' }}>
-                                  {sub.sql_generation_prompt || '（无 Prompt）'}
-                                </pre>
-                              </div>
-                            </details>
+                            <LogicPlanCard logicPlan={sub.logic_plan} />
+                            <VerificationCard verification={sub.verification} />
                             </div>
                           ),
                         }))}
@@ -1458,7 +1537,7 @@ export default function MainWorkspace({
                     </div>
                   )}
 
-                  {item.role === 'system' && (
+                  {item.role === 'system' && canViewSql && (
                     <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
                       {item.mode === 'complex' ? (
                         <>
@@ -1612,6 +1691,7 @@ export default function MainWorkspace({
                  <Spin size="small" style={{ marginRight: 8 }} />
                  <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
                </div>
+               <InFlightAnalysis stream={streamAnalysisMap[activeSessionId]} />
                <QueryTaskList tasks={queryTaskMap[activeSessionId] || []} />
              </div>
           </div>
