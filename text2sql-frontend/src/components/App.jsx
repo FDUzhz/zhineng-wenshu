@@ -29,7 +29,7 @@ import {
   DownloadOutlined, EyeOutlined
 } from '@ant-design/icons';
 import axios from 'axios';
-import MainWorkspace from './components/MainWorkspace';
+import MainWorkspace, { WorkspaceErrorBoundary } from './components/MainWorkspace';
 import Dashboard from './components/Dashboard';
 import PlatformAdmin from './components/PlatformAdmin';
 
@@ -406,14 +406,12 @@ export default function App() {
     setDashboards(prevDashboards => {
       let hasChanges = false;
       const nextDashboards = prevDashboards.map(db => {
-        let dbChanged = false;
         const updatedItems = db.items.map(item => {
           if (!item.source) return item;
           const session = sessions.find(s => s.id === item.source.sessionId);
 
           if (!session) {
             if (!item.isOrphaned) {
-              dbChanged = true;
               return { ...item, isSynced: false, isOrphaned: true };
             }
             return item;
@@ -422,11 +420,9 @@ export default function App() {
 
           const msg = session.messages.find(m => m.id === item.source.msgId);
           if (msg && (item.chartType !== msg.chart_suggestion || item.sql !== msg.sql || JSON.stringify(item.data) !== JSON.stringify(msg.data))) {
-            dbChanged = true;
             return { ...item, chartType: msg.chart_suggestion, sql: msg.sql, data: msg.data, isOrphaned: false };
           }
           if (item.isOrphaned) {
-             dbChanged = true;
              return { ...item, isOrphaned: false };
           }
           return item;
@@ -513,7 +509,7 @@ export default function App() {
       const tenantId = currentUser?.tenant_id || 'default_tenant';
       const res = await axios.get(`${API_BASE}/api/users?tenant_id=${tenantId}`);
       setSystemUsers(res.data);
-    } catch (error) { message.error("拉取系统用户失败"); }
+    } catch { message.error("拉取系统用户失败"); }
     finally { setIsLoadingUsers(false); }
   };
 
@@ -606,7 +602,7 @@ export default function App() {
       });
       setDefaultLlmId(targetId);
       message.success("已更新全局默认模型");
-    } catch(e) { message.error("设置失败"); }
+    } catch { message.error("设置失败"); }
   };
 
   /**
@@ -632,7 +628,7 @@ export default function App() {
       message.success(`模型入库成功`);
       setIsAddLlmModalVisible(false);
       addLlmForm.resetFields();
-    } catch (e) { message.error(`添加失败`); }
+    } catch { message.error(`添加失败`); }
   };
 
   /**
@@ -648,7 +644,7 @@ export default function App() {
       });
       setSavedLlms(updatedLlms);
       message.success("模型已安全移除");
-    } catch (e) { message.error("删除失败"); }
+    } catch { message.error("删除失败"); }
   };
 
   /**
@@ -670,7 +666,7 @@ export default function App() {
       } else {
         roleKeys = roleKeys.filter(k => k !== featureKey);
         if (featureKey === 'view_sql' && roleKeys.includes('edit_sql')) {
-          roleKeys = roleKeys.filter(k => k !== edit_sql);
+          roleKeys = roleKeys.filter(k => k !== 'edit_sql');
           message.warning(`已自动为 ${role} 关闭关联权限：允许修改 SQL`);
         }
       }
@@ -770,7 +766,7 @@ export default function App() {
                 }
               });
             }
-          } catch (e) {}
+          } catch { /* 资产引导失败不影响数据源切换 */ }
         }
       }, 800);
 
@@ -857,7 +853,7 @@ export default function App() {
               setSelectedTables([]);
               message.info({ content: "这是一个全新数据库！请勾选核心表同步，以便 AI 精准分析并生成推荐问题！", duration: 6 });
             }
-          } catch (e) {}
+          } catch { /* 资产引导失败不影响数据源连接 */ }
         }
       }, 800);
     } catch (error) {
@@ -909,7 +905,7 @@ export default function App() {
 
       setAvailableTables(res.data.tables);
       if (res.data.trained_tables) setSelectedTables(res.data.trained_tables);
-    } catch (error) {
+    } catch {
       if (assetRequestRef.current === currentRequestId) message.error("拉取数据库表结构失败");
     } finally {
       if (assetRequestRef.current === currentRequestId) setIsAssetLoading(false);
@@ -932,10 +928,10 @@ export default function App() {
       try {
         await axios.post(`${API_BASE}/api/refresh_suggestions`, {});
         message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 });
-      } catch (e) {
+      } catch {
         message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 });
       }
-    } catch (error) {
+    } catch {
       setIsTrainingAssets(false);
       message.error(`同步失败`);
     }
@@ -992,7 +988,7 @@ export default function App() {
     try {
       const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}`);
       setKbData(response.data);
-    } catch (error) { message.error(`获取失败`); }
+    } catch { message.error(`获取失败`); }
     finally { setIsLoadingKB(false); }
   };
 
@@ -1012,7 +1008,7 @@ export default function App() {
       message.success("录入成功");
       setRuleText('');
       fetchKBData();
-    } catch (error) { message.error(`录入失败`); }
+    } catch { message.error(`录入失败`); }
     finally { setIsTrainingRule(false); }
   };
 
@@ -1026,7 +1022,7 @@ export default function App() {
       const res = await axios.get(`${API_BASE}/api/search_kb?q=${encodeURIComponent(value)}`);
       setSearchSqlResults(res.data.data);
       if (res.data.data.length === 0) message.info("暂无相似经验");
-    } catch (e) { message.error("检索失败"); }
+    } catch { message.error("检索失败"); }
     finally { setIsLoadingKB(false); }
   };
 
@@ -1040,7 +1036,7 @@ export default function App() {
       const res = await axios.get(`${API_BASE}/api/search_doc?q=${encodeURIComponent(value)}`);
       setSearchDocResults(res.data.data);
       if (res.data.data.length === 0) message.info("暂无相似业务规则");
-    } catch (e) {
+    } catch {
       message.error("检索失败");
     } finally {
       setIsLoadingKB(false);
@@ -1060,7 +1056,7 @@ export default function App() {
         tenant_id: currentUser.tenant_id });
       message.success("添加成功");
       setIsAddKBModalVisible(false); addKBForm.resetFields(); fetchKBData();
-    } catch (error) { message.error(`添加失败`); }
+    } catch { message.error(`添加失败`); }
     finally { setIsAddingKB(false); }
   };
 
@@ -1108,7 +1104,7 @@ export default function App() {
       setSearchDocResults(null);
       setSearchSqlResults(null);
       fetchKBData();
-    } catch (error) { message.error(`修改失败`); }
+    } catch { message.error(`修改失败`); }
     finally { setIsEditingKB(false); }
   };
 
@@ -1122,7 +1118,7 @@ export default function App() {
       setSearchSqlResults(null);
       fetchKBData();
     }
-    catch (error) { message.error(`移除失败`); }
+    catch { message.error(`移除失败`); }
   };
 
   const handleValidateKnowledge = async (kind) => {
@@ -1235,9 +1231,14 @@ export default function App() {
   /**
    * 更新当前活跃会话的消息列表——同时自动生成标题（取第一条系统消息的 title）并同步云端。
    */
-  const updateActiveSession = (newMessages) => {
+  const updateActiveSession = (messagesOrUpdater) => {
     setSessions(prev => prev.map(s => {
       if (s.id === activeSessionId) {
+        const previousMessages = Array.isArray(s.messages) ? s.messages : [];
+        const resolvedMessages = typeof messagesOrUpdater === 'function'
+          ? messagesOrUpdater(previousMessages)
+          : messagesOrUpdater;
+        const newMessages = Array.isArray(resolvedMessages) ? resolvedMessages : previousMessages;
         let newTitle = s.title;
         if ((s.title === '新对话' || s.title === '新探索') && newMessages.length >= 2) {
           const firstSys = newMessages.find(m => m.role === 'system' && m.title);
@@ -1288,7 +1289,7 @@ export default function App() {
     Modal.confirm({
       title: '确认删除？',
       onOk: async () => {
-        try { await axios.delete(`${API_BASE}/api/sessions/${sessionId}`); } catch(e){}
+        try { await axios.delete(`${API_BASE}/api/sessions/${sessionId}`); } catch { /* 本地会话仍需移除 */ }
         const newSessions = sessions.filter(s => s.id !== sessionId);
         if (newSessions.length === 0) {
           const newS = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() };
@@ -1616,10 +1617,10 @@ export default function App() {
 
         <Content style={{ padding: '24px', display: 'flex', flexDirection: 'column', background: '#f5f7fa', position: 'relative' }}>
           {currentView === 'chat' ? (
-            <MainWorkspace
+            <WorkspaceErrorBoundary resetKey={activeSessionId}><MainWorkspace
               currentDb={currentDb || "未连接数据库"}
               activeSessionId={activeSessionId}
-              messages={activeSession.messages} setMessages={updateActiveSession}
+              messages={Array.isArray(activeSession?.messages) ? activeSession.messages : []} setMessages={updateActiveSession}
               dashboards={dashboards} setDashboards={setDashboards}
               targetMsgId={targetMsgId} setTargetMsgId={setTargetMsgId}
               contextLen={contextLen}
@@ -1627,7 +1628,7 @@ export default function App() {
               canEditSql={checkPermission('edit_sql')}
               myLlmId={effectiveLlmId}
               currentUser={currentUser}
-            />
+            /></WorkspaceErrorBoundary>
           ) : (
             <Dashboard
               dashboards={dashboards}
@@ -2243,7 +2244,7 @@ export default function App() {
                   ]}
                   columns={[
                     { title: '系统操作', dataIndex: 'action', width: '40%' },
-                    { title: '系统管理员', dataIndex: 'admin', render: (_, r) => <Checkbox checked={true} disabled /> },
+                    { title: '系统管理员', dataIndex: 'admin', render: () => <Checkbox checked={true} disabled /> },
                     { title: '空间管理员', dataIndex: 'workspace', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.workspace_admin) && rbacData.workspace_admin.includes(r.key)} onChange={(e) => handleRbacChange('workspace_admin', r.key, e.target.checked)} />},
                     { title: '普通业务员', dataIndex: 'user', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.user) && rbacData.user.includes(r.key)} onChange={(e) => handleRbacChange('user', r.key, e.target.checked)} />}
                   ]}

@@ -40,6 +40,7 @@ requests>=2.32.5            # 测试：API 自动化测试请求
 pydantic-settings>=2.0.0    # 统一配置管理
 structlog>=24.0.0           # 结构化日志
 cachetools>=5.0.0           # TTL/LRU 缓存
+cryptography>=46.0.0        # 分析来源物理名称字段级加密
 
 # --- 测试框架 ---
 pytest>=8.0.0

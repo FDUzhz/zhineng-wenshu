@@ -29,7 +29,7 @@ from core.security import get_current_user
 
 from core.db import get_db
 from core.models import Tenant
-from core.config import get_default_tenant_settings, DATA_DIR
+from core.config import get_default_tenant_settings, get_effective_tenant_settings, DATA_DIR
 from services.sql_execution import install_cancellable_runner
 
 router = APIRouter()
@@ -506,7 +506,7 @@ def get_system_status(current_user: dict = Depends(get_current_user), db: Sessio
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
 
-    settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
     saved_llms = settings.get("saved_llms", [])
 
     llm_configured = len(saved_llms) > 0
@@ -1007,6 +1007,23 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             if not 1 <= rag_ddl_top_k <= 20:
                 raise HTTPException(status_code=400, detail="DDL 召回数量必须在 1 到 20 之间")
             settings["rag_ddl_top_k"] = rag_ddl_top_k
+
+        analysis_flag_fields = (
+            "analysis_run_enabled",
+            "analysis_auto_reasoning",
+            "analysis_adaptive_followup_enabled",
+            "analysis_auto_report_enabled",
+            "analysis_templates_enabled",
+        )
+        provided_analysis_flags = {
+            field: getattr(req, field)
+            for field in analysis_flag_fields
+            if getattr(req, field) is not None
+        }
+        if provided_analysis_flags:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可调整可追溯分析开关")
+            settings.update(provided_analysis_flags)
 
         tenant.settings = settings
         db.commit()

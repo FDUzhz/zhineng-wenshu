@@ -9,10 +9,13 @@ FastAPI 应用入口模块。
 启动：python main.py → uvicorn 监听 0.0.0.0:8080
 """
 
+import asyncio
+import contextlib
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from routers import auth, chat, database, knowledge
+from routers import analysis, auth, chat, database, knowledge
 from routers import sessions as session_routes
 from core import metrics
 import core.state
@@ -24,6 +27,9 @@ from core.settings import get_settings
 from core.logging import setup_logging, get_logger
 from core.error_handler import register_exception_handlers
 from core.rate_limit import rate_limit_middleware
+from services.analysis.lease import mark_expired_runs_recoverable
+from services.analysis.retention import cleanup_expired_analysis_data
+from services.analysis.schema_maintenance import ensure_analysis_runtime_schema
 
 # 初始化结构化日志（必须在任何 logger 使用前调用）
 setup_logging()
@@ -41,8 +47,37 @@ Base.metadata.create_all(bind=engine)
 _settings = get_settings()
 
 
+def _run_analysis_maintenance():
+    db = SessionLocal()
+    try:
+        recovered_run_ids = mark_expired_runs_recoverable(db)
+        retention_result = cleanup_expired_analysis_data(
+            db,
+            event_retention_days=int(get_default_tenant_settings().get("analysis_event_retention_days", 30)),
+        )
+        return recovered_run_ids, retention_result
+    finally:
+        db.close()
+
+
+async def _analysis_maintenance_loop():
+    interval = max(300, int(get_default_tenant_settings().get("analysis_cleanup_interval_seconds", 3600)))
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            recovered_run_ids, retention_result = await asyncio.to_thread(_run_analysis_maintenance)
+            if recovered_run_ids:
+                logger.warning("检测到执行器中断的分析任务，已标记为可恢复", run_count=len(recovered_run_ids))
+            if retention_result["deleted_artifacts"] or retention_result["deleted_events"]:
+                logger.info("分析数据保留清理完成", **retention_result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("分析维护任务失败，将在下一周期重试", error=str(exc))
+
+
 @app.on_event("startup")
-def startup_event():
+async def startup_event():
     """
     FastAPI 启动生命周期事件。
 
@@ -51,8 +86,16 @@ def startup_event():
     2. 若 default_tenant 体验租户不存在则创建，并初始化 admin / workspace_admin / user
        三个示例账号，使用默认租户设置（含演示 LLM 配置和 RBAC 策略）
     """
-    db = SessionLocal()
+    upgraded_columns = ensure_analysis_runtime_schema(engine)
+    if upgraded_columns:
+        logger.info("已自动补齐分析运行所需数据库字段", columns=upgraded_columns)
+    recovered_run_ids, retention_result = _run_analysis_maintenance()
+    if recovered_run_ids:
+        logger.warning("检测到执行器中断的分析任务，已标记为可恢复", run_count=len(recovered_run_ids))
+    if retention_result["deleted_artifacts"] or retention_result["deleted_events"]:
+        logger.info("分析数据保留清理完成", **retention_result)
 
+    db = SessionLocal()
     # 检查是否已经有上帝账号，没有则自动创建
     sys_tenant = db.query(Tenant).filter(Tenant.id == "SYSTEM").first()
     if not sys_tenant:
@@ -70,6 +113,16 @@ def startup_event():
 
     db.commit()
     db.close()
+    app.state.analysis_maintenance_task = asyncio.create_task(_analysis_maintenance_loop())
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    task = getattr(app.state, "analysis_maintenance_task", None)
+    if task:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 # 从 settings 解析 CORS 允许的源站列表（支持逗号分隔的多个域名）
@@ -93,6 +146,7 @@ app.include_router(chat.router)
 app.include_router(database.router)
 app.include_router(knowledge.router)
 app.include_router(session_routes.router)
+app.include_router(analysis.router)
 app.include_router(metrics.router)
 
 if __name__ == "__main__":

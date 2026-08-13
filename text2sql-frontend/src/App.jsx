@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Layout, Menu, Button, Typography, Space, Popover, Radio, 
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
-  Select, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd'; 
+  Select, Spin, Switch, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd';
 import { 
   MessageOutlined, DashboardOutlined, PlusOutlined, 
   SettingOutlined, UserOutlined, DatabaseOutlined, BookOutlined,
@@ -11,9 +11,10 @@ import {
   DownloadOutlined, UploadOutlined, EyeOutlined, SearchOutlined
 } from '@ant-design/icons';
 import axios from 'axios';
-import MainWorkspace from './components/MainWorkspace';
-import Dashboard from './components/Dashboard';
-import PlatformAdmin from './components/PlatformAdmin'; 
+import MainWorkspace, { WorkspaceErrorBoundary } from './components/MainWorkspace';
+
+const Dashboard = React.lazy(() => import('./components/Dashboard'));
+const PlatformAdmin = React.lazy(() => import('./components/PlatformAdmin'));
 
 const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
@@ -216,7 +217,12 @@ export default function App() {
       llmForm.setFieldsValue(llmSettings);
       securityForm.setFieldsValue({ 
         max_limit: res.data.max_limit,
-        timeout: res.data.timeout
+        timeout: res.data.timeout,
+        analysis_run_enabled: res.data.analysis_run_enabled,
+        analysis_auto_reasoning: res.data.analysis_auto_reasoning,
+        analysis_adaptive_followup_enabled: res.data.analysis_adaptive_followup_enabled,
+        analysis_auto_report_enabled: res.data.analysis_auto_report_enabled,
+        analysis_templates_enabled: res.data.analysis_templates_enabled
       });
 
       if (res.data.rbac_policies) setRbacData(res.data.rbac_policies);
@@ -356,14 +362,12 @@ export default function App() {
     setDashboards(prevDashboards => {
       let hasChanges = false;
       const nextDashboards = prevDashboards.map(db => {
-        let dbChanged = false;
         const updatedItems = db.items.map(item => {
           if (!item.source) return item;
           const session = sessions.find(s => s.id === item.source.sessionId);
 
           if (!session) {
             if (!item.isOrphaned) {
-              dbChanged = true;
               return { ...item, isSynced: false, isOrphaned: true };
             }
             return item;
@@ -372,11 +376,9 @@ export default function App() {
 
           const msg = session.messages.find(m => m.id === item.source.msgId);
           if (msg && (item.chartType !== msg.chart_suggestion || item.sql !== msg.sql || JSON.stringify(item.data) !== JSON.stringify(msg.data))) {
-            dbChanged = true;
             return { ...item, chartType: msg.chart_suggestion, sql: msg.sql, data: msg.data, isOrphaned: false };
           }
           if (item.isOrphaned) {
-             dbChanged = true;
              return { ...item, isOrphaned: false };
           }
           return item;
@@ -453,7 +455,7 @@ export default function App() {
       const tenantId = currentUser?.tenant_id || 'default_tenant';
       const res = await axios.get(`${API_BASE}/api/users?tenant_id=${tenantId}`);
       setSystemUsers(res.data);
-    } catch (error) { message.error("拉取系统用户失败"); }
+    } catch { message.error("拉取系统用户失败"); }
     finally { setIsLoadingUsers(false); }
   };
 
@@ -526,7 +528,7 @@ export default function App() {
       });
       setDefaultLlmId(targetId);
       message.success("已更新全局默认模型");
-    } catch(e) { message.error("设置失败"); }
+    } catch { message.error("设置失败"); }
   };
 
   const handleAddLlm = async (values) => {
@@ -547,7 +549,7 @@ export default function App() {
       message.success(`模型入库成功`);
       setIsAddLlmModalVisible(false);
       addLlmForm.resetFields();
-    } catch (e) { message.error(`添加失败`); }
+    } catch { message.error(`添加失败`); }
   };
 
   const handleDeleteLlm = async (targetId) => {
@@ -560,7 +562,7 @@ export default function App() {
       });
       setSavedLlms(updatedLlms);
       message.success("模型已安全移除");
-    } catch (e) { message.error("删除失败"); }
+    } catch { message.error("删除失败"); }
   };
 
   const handleRbacChange = (role, featureKey, isChecked) => {
@@ -660,7 +662,7 @@ export default function App() {
             // else {
             //   axios.post(`${API_BASE}/api/refresh_suggestions`, { llm_id: effectiveLlmId });
             // }
-          } catch (e) {}
+          } catch { /* 资产引导失败不影响数据源切换 */ }
         }
       }, 800);
 
@@ -739,7 +741,7 @@ export default function App() {
             // else {
             //   axios.post(`${API_BASE}/api/refresh_suggestions`, { llm_id: effectiveLlmId });
             // }
-          } catch (e) {}
+          } catch { /* 资产引导失败不影响数据源连接 */ }
         }
       }, 800);
     } catch (error) {
@@ -783,7 +785,7 @@ export default function App() {
 
       setAvailableTables(res.data.tables);
       if (res.data.trained_tables) setSelectedTables(res.data.trained_tables);
-    } catch (error) {
+    } catch {
       if (assetRequestRef.current === currentRequestId) message.error("拉取数据库表结构失败");
     } finally {
       if (assetRequestRef.current === currentRequestId) setIsAssetLoading(false);
@@ -801,7 +803,7 @@ export default function App() {
       axios.post(`${API_BASE}/api/refresh_suggestions`, {})
         .then(() => message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 }))
         .catch(() => message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 }));
-    } catch (error) {
+    } catch {
       setIsTrainingAssets(false);
       message.error(`同步失败`);
     }
@@ -855,7 +857,7 @@ export default function App() {
     try {
       const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}`);
       setKbData(response.data);
-    } catch (error) { message.error(`获取失败`); }
+    } catch { message.error(`获取失败`); }
     finally { setIsLoadingKB(false); }
   };
 
@@ -872,7 +874,7 @@ export default function App() {
       message.success("录入成功");
       setRuleText(''); 
       fetchKBData();
-    } catch (error) { message.error(`录入失败`); }
+    } catch { message.error(`录入失败`); }
     finally { setIsTrainingRule(false); }
   };
 
@@ -883,7 +885,7 @@ export default function App() {
       const res = await axios.get(`${API_BASE}/api/search_kb?q=${encodeURIComponent(value)}`);
       setSearchSqlResults(res.data.data);
       if (res.data.data.length === 0) message.info("暂无相似经验");
-    } catch (e) { message.error("检索失败"); }
+    } catch { message.error("检索失败"); }
     finally { setIsLoadingKB(false); }
   };
 
@@ -895,7 +897,7 @@ export default function App() {
       const res = await axios.get(`${API_BASE}/api/search_doc?q=${encodeURIComponent(value)}`);
       setSearchDocResults(res.data.data);
       if (res.data.data.length === 0) message.info("暂无相似业务规则");
-    } catch (e) { 
+    } catch {
       message.error("检索失败"); 
     } finally { 
       setIsLoadingKB(false); 
@@ -912,7 +914,7 @@ export default function App() {
         tenant_id: currentUser.tenant_id });
       message.success("添加成功");
       setIsAddKBModalVisible(false); addKBForm.resetFields(); fetchKBData(); 
-    } catch (error) { message.error(`添加失败`); }
+    } catch { message.error(`添加失败`); }
     finally { setIsAddingKB(false); }
   };
 
@@ -951,7 +953,7 @@ export default function App() {
       setSearchDocResults(null);
       setSearchSqlResults(null);
       fetchKBData();
-    } catch (error) { message.error(`修改失败`); }
+    } catch { message.error(`修改失败`); }
     finally { setIsEditingKB(false); }
   };
 
@@ -962,7 +964,7 @@ export default function App() {
       setSearchSqlResults(null);
       fetchKBData();
     }
-    catch (error) { message.error(`移除失败`); }
+    catch { message.error(`移除失败`); }
   };
 
   const handleValidateKnowledge = async (kind) => {
@@ -1289,9 +1291,14 @@ export default function App() {
     syncSessionToCloud(newSession); // 同步到云端
   };
 
-  const updateActiveSession = (newMessages) => { 
+  const updateActiveSession = (messagesOrUpdater) => {
     setSessions(prev => prev.map(s => { 
       if (s.id === activeSessionId) { 
+        const previousMessages = Array.isArray(s.messages) ? s.messages : [];
+        const resolvedMessages = typeof messagesOrUpdater === 'function'
+          ? messagesOrUpdater(previousMessages)
+          : messagesOrUpdater;
+        const newMessages = Array.isArray(resolvedMessages) ? resolvedMessages : previousMessages;
         let newTitle = s.title; 
         if ((s.title === '新对话' || s.title === '新探索') && newMessages.length >= 2) { 
           const firstSys = newMessages.find(m => m.role === 'system' && m.title); 
@@ -1393,7 +1400,7 @@ export default function App() {
     Modal.confirm({ 
       title: '确认删除？', 
       onOk: async () => { 
-        try { await axios.delete(`${API_BASE}/api/sessions/${sessionId}`); } catch(e){}
+        try { await axios.delete(`${API_BASE}/api/sessions/${sessionId}`); } catch { /* 本地会话仍需移除 */ }
         const newSessions = sessions.filter(s => s.id !== sessionId); 
         if (newSessions.length === 0) {
           const newS = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() };
@@ -1607,7 +1614,9 @@ export default function App() {
 
   // 只有平台管理员，直接被物理劫持渲染专属后台
   if (currentUser && currentUser.role === 'platform_admin') {
-    return <PlatformAdmin currentUser={currentUser} onLogout={handleLogout} />;
+    return <React.Suspense fallback={<div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}><Spin tip="正在加载平台管理台…" /></div>}>
+      <PlatformAdmin currentUser={currentUser} onLogout={handleLogout} />
+    </React.Suspense>;
   }
 
   const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0];
@@ -1691,10 +1700,10 @@ export default function App() {
 
         <Content style={{ padding: '24px', display: 'flex', flexDirection: 'column', background: '#f5f7fa', position: 'relative' }}>
           {currentView === 'chat' ? (
-            <MainWorkspace 
+            <WorkspaceErrorBoundary resetKey={activeSessionId}><MainWorkspace
               currentDb={currentDb || "未连接数据库"} 
               activeSessionId={activeSessionId}
-              messages={activeSession.messages} setMessages={updateActiveSession} 
+              messages={Array.isArray(activeSession?.messages) ? activeSession.messages : []} setMessages={updateActiveSession}
               dashboards={dashboards} setDashboards={setDashboards}
               targetMsgId={targetMsgId} setTargetMsgId={setTargetMsgId}
               contextLen={contextLen}
@@ -1702,15 +1711,17 @@ export default function App() {
               canEditSql={checkPermission('edit_sql')}
               myLlmId={effectiveLlmId}
               currentUser={currentUser}
-            />
+            /></WorkspaceErrorBoundary>
           ) : (
-            <Dashboard
-              dashboards={dashboards}
-              setDashboards={setDashboards}
-              sessions={sessions}
-              onJumpToChat={handleJumpToChat}
-              onResurrectWidget={handleResurrectWidget}
-            />
+            <React.Suspense fallback={<div style={{ flex: 1, display: 'grid', placeItems: 'center' }}><Spin tip="正在加载全局看板…" /></div>}>
+              <Dashboard
+                dashboards={dashboards}
+                setDashboards={setDashboards}
+                sessions={sessions}
+                onJumpToChat={handleJumpToChat}
+                onResurrectWidget={handleResurrectWidget}
+              />
+            </React.Suspense>
           )}
         </Content>
       </Layout>
@@ -2414,6 +2425,19 @@ export default function App() {
                <Form form={securityForm} layout="vertical" onFinish={handleSaveSettings} initialValues={{ max_limit: 500, timeout: 30 }}>
                  <Form.Item label="单次查询最大返回行数" name="max_limit" tooltip="系统将在大模型 SELECT 结尾追加此 LIMIT"><Input type="number" suffix="行" /></Form.Item>
                  <Form.Item label="全局查询超时时间" name="timeout"><Input type="number" suffix="秒" /></Form.Item>
+                 <Divider orientation="left">可追溯分析与快速回退</Divider>
+                 <div style={{ marginBottom: 12, color: '#666', fontSize: 13 }}>
+                   关闭主开关后，新问答立即回退到兼容链路；已生成的中间结果和报告不会被删除。
+                 </div>
+                 <Form.Item label="可追溯中间结果" name="analysis_run_enabled" valuePropName="checked">
+                   <Switch checkedChildren="已开启" unCheckedChildren="已回退" />
+                 </Form.Item>
+                 <Row gutter={16}>
+                   <Col span={12}><Form.Item label="自动补充分析" name="analysis_adaptive_followup_enabled" valuePropName="checked"><Switch /></Form.Item></Col>
+                   <Col span={12}><Form.Item label="自动生成综合报告" name="analysis_auto_report_enabled" valuePropName="checked"><Switch /></Form.Item></Col>
+                   <Col span={12}><Form.Item label="Agent 综合推理" name="analysis_auto_reasoning" valuePropName="checked"><Switch /></Form.Item></Col>
+                   <Col span={12}><Form.Item label="分析模板库" name="analysis_templates_enabled" valuePropName="checked"><Switch /></Form.Item></Col>
+                 </Row>
                  <Button type="primary" htmlType="submit">应用安全规则</Button>
                </Form>
             </div>
@@ -2439,7 +2463,7 @@ export default function App() {
                   ]}
                   columns={[
                     { title: '系统操作', dataIndex: 'action', width: '40%' },
-                    { title: '系统管理员', dataIndex: 'admin', render: (_, r) => <Checkbox checked={true} disabled /> },
+                    { title: '系统管理员', dataIndex: 'admin', render: () => <Checkbox checked={true} disabled /> },
                     { title: '空间管理员', dataIndex: 'workspace', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.workspace_admin) && rbacData.workspace_admin.includes(r.key)} onChange={(e) => handleRbacChange('workspace_admin', r.key, e.target.checked)} />},
                     { title: '普通业务员', dataIndex: 'user', render: (_, r) => <Checkbox checked={Array.isArray(rbacData?.user) && rbacData.user.includes(r.key)} onChange={(e) => handleRbacChange('user', r.key, e.target.checked)} />}
                   ]}

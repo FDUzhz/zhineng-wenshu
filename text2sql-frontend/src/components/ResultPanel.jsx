@@ -11,7 +11,7 @@
  * 实现对话区和看板区同一数据源的图表缩放位置实时联动。
  */
 import React, { useState, useRef, useEffect } from 'react';
-import { Tabs, Table, Button, Space, Select, Input, message, Modal } from 'antd';
+import { Tabs, Table, Button, Space, Select, Input, message, Modal, Pagination } from 'antd';
 import {
   CodeOutlined, TableOutlined, BarChartOutlined,
   DownloadOutlined, PlayCircleOutlined, FileExcelOutlined,
@@ -22,6 +22,9 @@ import axios from 'axios';
 import API_BASE from '../config';
 
 export default function ResultPanel({
+  artifactId,
+  artifactRowCount,
+  hydrateFromArtifact = false,
   sql: initialSql,
   data: initialData,
   chartType: initialChartType,
@@ -36,6 +39,13 @@ export default function ResultPanel({
   const [localData, setLocalData] = useState(initialData);
   const [localChartType, setLocalChartType] = useState(initialChartType || 'bar');
   const [isRunning, setIsRunning] = useState(false);
+  const [focusedEvidence, setFocusedEvidence] = useState(null);
+  const [tablePage, setTablePage] = useState(1);
+  const [tablePageSize, setTablePageSize] = useState(5);
+  const [hydratingRows, setHydratingRows] = useState(false);
+  const [remoteTotal, setRemoteTotal] = useState(artifactRowCount || initialData?.length || 0);
+  const [remoteOffset, setRemoteOffset] = useState(0);
+  const [allRowsLoaded, setAllRowsLoaded] = useState(!hydrateFromArtifact);
 
   const isTableOnly = localChartType === 'table' || localChartType === 'text_only';
   const [activeTab, setActiveTab] = useState(isTableOnly ? 'data' : 'chart');
@@ -55,11 +65,166 @@ export default function ResultPanel({
     setLocalData(initialData);
     setLocalChartType(initialChartType || 'bar');
     setActiveTab((initialChartType === 'table' || initialChartType === 'text_only') ? 'data' : 'chart');
-  }, [initialSql, initialData, initialChartType]);
+    setTablePage(1);
+    setFocusedEvidence(null);
+    setRemoteTotal(artifactRowCount || initialData?.length || 0);
+    setRemoteOffset(0);
+    setAllRowsLoaded(!hydrateFromArtifact);
+  }, [initialSql, initialData, initialChartType, artifactRowCount, hydrateFromArtifact]);
+
+  useEffect(() => {
+    if (!artifactId || !hydrateFromArtifact || activeTab === 'chart' || allRowsLoaded) return;
+    let cancelled = false;
+    const hydrateFirstPage = async () => {
+      setHydratingRows(true);
+      try {
+        const response = await axios.get(`${API_BASE}/api/artifacts/${artifactId}/rows`, {
+          params: { offset: 0, limit: 50 }
+        });
+        if (!cancelled) {
+          setLocalData(response.data.rows || []);
+          setRemoteTotal(response.data.total || 0);
+          setRemoteOffset(0);
+        }
+      } catch (error) {
+        if (!cancelled) message.error(error.response?.data?.detail || '完整数据加载失败，已保留预览结果');
+      } finally {
+        if (!cancelled) setHydratingRows(false);
+      }
+    };
+    void hydrateFirstPage();
+    return () => { cancelled = true; };
+  }, [artifactId, hydrateFromArtifact, activeTab, allRowsLoaded]);
+
+  const loadArtifactPage = async (page, pageSize) => {
+    if (!artifactId || !hydrateFromArtifact || allRowsLoaded) return;
+    const offset = (page - 1) * pageSize;
+    setHydratingRows(true);
+    try {
+      const response = await axios.get(`${API_BASE}/api/artifacts/${artifactId}/rows`, {
+        params: { offset, limit: pageSize }
+      });
+      setLocalData(response.data.rows || []);
+      setRemoteTotal(response.data.total || 0);
+      setRemoteOffset(offset);
+    } catch (error) {
+      message.error(error.response?.data?.detail || '该页数据加载失败');
+    } finally {
+      setHydratingRows(false);
+    }
+  };
+
+  const loadAllArtifactRows = async () => {
+    if (!artifactId || !hydrateFromArtifact || allRowsLoaded) return localData || [];
+    setHydratingRows(true);
+    try {
+      const rows = [];
+      let offset = 0;
+      let nextOffset = 0;
+      do {
+        const response = await axios.get(`${API_BASE}/api/artifacts/${artifactId}/rows`, {
+          params: { offset, limit: 200 }
+        });
+        rows.push(...(response.data.rows || []));
+        nextOffset = response.data.next_offset;
+        offset = nextOffset;
+        setRemoteTotal(response.data.total || rows.length);
+      } while (nextOffset !== null && nextOffset !== undefined);
+      setLocalData(rows);
+      setRemoteOffset(0);
+      setAllRowsLoaded(true);
+      return rows;
+    } catch (error) {
+      message.error(error.response?.data?.detail || '完整数据加载失败');
+      return localData || [];
+    } finally {
+      setHydratingRows(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'chart' && hydrateFromArtifact && !allRowsLoaded) void loadAllArtifactRows();
+    // Loading all rows is intentionally tied to the user's chart view.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, artifactId, hydrateFromArtifact, allRowsLoaded]);
+
+  useEffect(() => {
+    const focus = event => {
+      const detail = event.detail || {};
+      if (!artifactId || detail.artifactId !== artifactId) return;
+      const rowIndex = Number.isInteger(detail.rowIndex) ? detail.rowIndex : null;
+      setFocusedEvidence({ rowIndex, fieldId: detail.fieldId || null });
+      setActiveTab('data');
+      if (rowIndex !== null) {
+        const evidencePage = Math.floor(rowIndex / tablePageSize) + 1;
+        setTablePage(evidencePage);
+        if (hydrateFromArtifact && !allRowsLoaded) {
+          const offset = (evidencePage - 1) * tablePageSize;
+          setHydratingRows(true);
+          axios.get(`${API_BASE}/api/artifacts/${artifactId}/rows`, {
+            params: { offset, limit: tablePageSize }
+          }).then(response => {
+            setLocalData(response.data.rows || []);
+            setRemoteTotal(response.data.total || 0);
+            setRemoteOffset(offset);
+            window.setTimeout(() => {
+              document.getElementById(`evidence-${artifactId}-${rowIndex}-${detail.fieldId || 'all'}`)
+                ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+            }, 80);
+          }).catch(error => {
+            message.error(error.response?.data?.detail || '证据所在数据页加载失败');
+          }).finally(() => setHydratingRows(false));
+        }
+      }
+      window.setTimeout(() => {
+        document.getElementById(`evidence-${artifactId}-${rowIndex ?? 'all'}-${detail.fieldId || 'all'}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      }, 180);
+    };
+    window.addEventListener('analysis-focus-evidence', focus);
+    let pendingTimer;
+    let pendingDetail;
+    try {
+      pendingDetail = JSON.parse(window.sessionStorage.getItem('analysis-evidence-focus') || 'null');
+    } catch {
+      pendingDetail = null;
+    }
+    if (pendingDetail?.artifactId === artifactId) {
+      pendingTimer = window.setTimeout(() => focus({ detail: pendingDetail }), 0);
+    }
+    return () => {
+      window.removeEventListener('analysis-focus-evidence', focus);
+      if (pendingTimer) window.clearTimeout(pendingTimer);
+    };
+  }, [artifactId, tablePageSize, hydrateFromArtifact, allRowsLoaded]);
 
   const columns = localData && localData.length > 0
-    ? Object.keys(localData[0]).map(key => ({ title: key, dataIndex: key, key: key }))
+    ? Object.keys(localData[0]).map(key => ({
+        title: key,
+        dataIndex: key,
+        key,
+        onCell: record => {
+          const rowMatches = focusedEvidence?.rowIndex === null || focusedEvidence?.rowIndex === record.__analysisRowIndex;
+          const fieldMatches = !focusedEvidence?.fieldId || focusedEvidence.fieldId === key;
+          const highlighted = focusedEvidence && rowMatches && fieldMatches;
+          return {
+            id: highlighted ? `evidence-${artifactId}-${focusedEvidence.rowIndex ?? 'all'}-${focusedEvidence.fieldId || 'all'}` : undefined,
+            style: highlighted ? {
+              background: '#fff1b8',
+              boxShadow: 'inset 0 0 0 2px #faad14',
+              transition: 'background 0.25s ease',
+            } : undefined,
+          };
+        },
+      }))
     : [];
+  const visibleRows = allRowsLoaded || !hydrateFromArtifact
+    ? (localData || []).slice((tablePage - 1) * tablePageSize, tablePage * tablePageSize)
+    : (localData || []);
+  const baseRowIndex = allRowsLoaded || !hydrateFromArtifact
+    ? (tablePage - 1) * tablePageSize
+    : remoteOffset;
+  const indexedData = visibleRows.map((row, index) => ({ ...row, __analysisRowIndex: baseRowIndex + index }));
 
   /**
    * ECharts dataZoom 事件处理——广播滚动位置到所有监听同一 msgId 的图表实例。
@@ -249,12 +414,13 @@ export default function ResultPanel({
   /**
    * 将当前数据导出为 CSV 文件（UTF-8 BOM 头，兼容 Excel 直接打开）。
    */
-  const exportCSV = () => {
-    if (!localData || localData.length === 0) return message.warning("没有可导出的数据");
-    const keys = Object.keys(localData[0]);
+  const exportCSV = async () => {
+    const exportRows = hydrateFromArtifact && !allRowsLoaded ? await loadAllArtifactRows() : localData;
+    if (!exportRows || exportRows.length === 0) return message.warning("没有可导出的数据");
+    const keys = Object.keys(exportRows[0]);
     const csvContent = [
       keys.join(','),
-      ...localData.map(row => keys.map(k => `"${row[k] !== null && row[k] !== undefined ? row[k] : ''}"`).join(','))
+      ...exportRows.map(row => keys.map(k => `"${row[k] !== null && row[k] !== undefined ? row[k] : ''}"`).join(','))
     ].join('\n');
     const blob = new Blob(['﻿' + csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = `data_export_${Date.now()}.csv`; link.click();
@@ -325,15 +491,27 @@ export default function ResultPanel({
           <Button icon={<FileExcelOutlined />} size="small" onClick={exportCSV}>导出 CSV</Button>
          </div>
          <Table
-           dataSource={localData}
+           loading={hydratingRows}
+           dataSource={indexedData}
            columns={columns}
            size="small"
-           pagination={{
-             defaultPageSize: 5,
-             showSizeChanger: true,
-             pageSizeOptions: ['5', '10', '20', '50']
-           }}
-           rowKey={(record, index) => index} />
+           rowClassName={record => focusedEvidence?.rowIndex === record.__analysisRowIndex ? 'analysis-evidence-row' : ''}
+           pagination={false}
+           rowKey={record => record.__analysisRowIndex} />
+         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
+           <Pagination
+             current={tablePage}
+             pageSize={tablePageSize}
+             total={hydrateFromArtifact ? remoteTotal : (localData?.length || 0)}
+             showSizeChanger
+             pageSizeOptions={['5', '10', '20', '50']}
+             onChange={(page, pageSize) => {
+               setTablePage(page);
+               setTablePageSize(pageSize);
+               void loadArtifactPage(page, pageSize);
+             }}
+           />
+         </div>
       </div>
     ),
   });

@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 from services.analysis.source_selection import (
     enrich_source_candidates,
     select_relevant_sources,
+    select_relevant_sources_fast,
     sources_for_sql,
     tables_used_by_sql,
 )
@@ -57,3 +58,22 @@ def test_candidate_enrichment_supplies_columns_to_selector_only():
 
     assert enriched[0]["selection_columns"] == ["id", "amount"]
     assert enriched[1]["selection_columns"] == ["id", "region"]
+
+
+def test_fast_selection_uses_rag_order_and_promotes_required_tables():
+    candidates = [
+        {"source_key": "orders", "display_name": "订单"},
+        {"source_key": "members", "display_name": "会员"},
+        {"source_key": "coupons", "display_name": "优惠券"},
+    ]
+
+    selected = select_relevant_sources_fast(
+        candidates=candidates,
+        forced_tables={"members"},
+        forbidden_tables={"coupons"},
+        max_sources=2,
+    )
+
+    assert [item["source_key"] for item in selected] == ["members", "orders"]
+    assert selected[0]["usage"]["selection"] == "business_rule"
+    assert selected[1]["usage"]["selection"] == "rag_fast_path"

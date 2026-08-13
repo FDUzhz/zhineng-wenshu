@@ -56,20 +56,46 @@ def get_default_tenant_settings():
         "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
+        "analysis_run_enabled": True,            # 当前产品默认开启，管理员可按租户快速回退
+        "analysis_auto_reasoning": True,
+        "analysis_adaptive_replan": False,
+        "analysis_adaptive_followup_enabled": True,
+        "analysis_auto_report_enabled": True,
+        "analysis_templates_enabled": True,
+        "analysis_event_persistence": True,
+        "analysis_source_preview_for_analysts": True,
+        "analysis_artifact_retention_days": 30,
+        "analysis_filter_max_date_range_days": 3660,
+        "analysis_event_retention_days": 30,
+        "analysis_cleanup_interval_seconds": 3600,
         "rbac_policies": {
             # admin：企业管理员，拥有所有权限
             "admin": [
                 'manage_db', 'manage_asset', 'train_kb_personal', 'train_kb_global',
-                'train_kb_sql', 'config_llm', 'switch_llm', 'ai_analysis', 'view_sql', 'edit_sql'
+                'train_kb_sql', 'config_llm', 'switch_llm', 'ai_analysis', 'view_sql', 'edit_sql',
+                'view_source_preview'
             ],
             # workspace_admin：工作区管理员，可管理数据源和知识库
             "workspace_admin": [
                 "manage_db", "manage_asset", 'train_kb_personal',
-                "train_kb", "ai_analysis", "switch_llm", "view_sql"
+                "train_kb", "ai_analysis", "switch_llm", "view_sql", "view_source_preview"
             ],
             # user：普通用户，仅可使用 AI 分析和企业专属知识库训练
             "user": [
-                "ai_analysis", 'train_kb_personal'
+                "ai_analysis", 'train_kb_personal', 'view_source_preview'
             ]
         }
     }
+
+
+def get_effective_tenant_settings(settings: dict | None = None) -> dict:
+    """Merge persisted tenant overrides onto current defaults.
+
+    JSON settings created by an older release do not contain newly introduced
+    feature flags.  Treating that partial document as complete silently keeps
+    new UX capabilities disabled forever.  Explicit tenant values still win,
+    while missing keys inherit the release default.
+    """
+    effective = get_default_tenant_settings()
+    effective.update(settings or {})
+    return effective

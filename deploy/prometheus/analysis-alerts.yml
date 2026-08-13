@@ -1,0 +1,38 @@
+groups:
+  - name: traceable-analysis-ux
+    rules:
+      - alert: AnalysisFirstResultTooSlow
+        expr: analysis_time_to_first_artifact_seconds{quantile="0.95"} > 30
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "可追溯分析首结果 P95 超过 30 秒"
+          description: "用户会持续看到状态，但首个数据结果已超出产品 SLA。"
+
+      - alert: AnalysisRunFailureRateHigh
+        expr: increase(analysis_runs_failed_total[15m]) / clamp_min(increase(analysis_runs_created_total[15m]), 1) > 0.10
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "可追溯分析失败率超过 10%"
+          description: "先核查数据源和 LLM；必要时在管理端关闭主开关回退到兼容问答链路。"
+
+      - alert: AnalysisReportTooSlow
+        expr: analysis_report_duration_seconds{quantile="0.95"} > 60
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent 综合报告 P95 超过 60 秒"
+          description: "数据结果仍可用，可临时单独关闭自动报告开关降级。"
+
+      - alert: AnalysisServiceInstanceDown
+        expr: up{job="text2sql-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Text2SQL 后端实例不可用"
+          description: "请检查 /api/health/live 和 /api/health/ready，并从负载均衡移除未就绪实例。"

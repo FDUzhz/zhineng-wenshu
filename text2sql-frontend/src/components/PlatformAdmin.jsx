@@ -38,7 +38,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     try {
       const res = await axios.get(`${API_BASE}/api/platform/tenants`);
       setTenants(res.data.data);
-    } catch (error) {
+    } catch {
       message.error("拉取大盘数据失败");
     } finally {
       setIsLoading(false);

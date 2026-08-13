@@ -15,7 +15,7 @@
  * data: {"type": "done", "data": {...}}       -- 最终结果
  * data: {"type": "error", "msg": "..."}       -- 错误信息
  */
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Input, Button, Spin, Modal, Checkbox,
   Divider, message, Tag, Space, Tooltip, Progress, Tabs } from 'antd';
 import {
@@ -24,9 +24,57 @@ import {
   LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined,
   CheckCircleOutlined, RightOutlined, ClockCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
 import axios from 'axios';
-import ResultPanel from './ResultPanel';
+import ArtifactFilterButton from './analysis/ArtifactFilterButton';
+import SaveAnalysisTemplateButton from './analysis/SaveAnalysisTemplateButton';
+import TemplateLibraryButton from './analysis/TemplateLibraryButton';
 import ReactMarkdown from 'react-markdown';
 import API_BASE from '../config';
+
+const LazyResultPanel = React.lazy(() => import('./ResultPanel'));
+const ResultPanel = props => (
+  <React.Suspense fallback={(
+    <div style={{ padding: 16, color: '#64748b', background: '#f8fafc', borderRadius: 8 }}>
+      正在加载数据结果组件…
+    </div>
+  )}>
+    <LazyResultPanel {...props} />
+  </React.Suspense>
+);
+
+export class WorkspaceErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('问数工作区渲染失败，已启用恢复界面', error, info);
+  }
+
+  componentDidUpdate(previousProps) {
+    if (this.state.error && previousProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return <div style={{ margin: 'auto', maxWidth: 560, padding: 24, background: '#fff', border: '1px solid #ffe58f', borderRadius: 10 }}>
+      <div style={{ fontSize: 16, fontWeight: 600, color: '#ad6800' }}>当前会话显示异常</div>
+      <div style={{ marginTop: 8, color: '#667085', lineHeight: 1.6 }}>
+        任务和已完成结果仍保存在服务端。可先切换到其他会话，或重新加载页面恢复最新快照。
+      </div>
+      <Space style={{ marginTop: 14 }}>
+        <Button type="primary" onClick={() => window.location.reload()}>重新加载并恢复</Button>
+        <Button onClick={() => this.setState({ error: null })}>再试一次</Button>
+      </Space>
+    </div>;
+  }
+}
 
 /**
  * 深度思考折叠面板组件。
@@ -43,7 +91,9 @@ const DeepThink = ({ thoughtText }) => {
   // 首次收到思考内容时自动展开
   useEffect(() => {
     if (thoughtText && !prevContent.current) {
-      setExpanded(true);
+      const timer = window.setTimeout(() => setExpanded(true), 0);
+      prevContent.current = thoughtText;
+      return () => window.clearTimeout(timer);
     }
     prevContent.current = thoughtText;
   }, [thoughtText]);
@@ -169,12 +219,14 @@ const finishRunningQueryTasks = (tasks, hasError = false) => tasks.map(task => {
   return task;
 });
 
-const QueryTaskList = ({ tasks = [], compact = false }) => {
+const QueryTaskList = ({ tasks = [], compact = false, onRetry, onSkip }) => {
   if (!tasks.length) return null;
 
   const statusIcon = (status) => {
     if (status === 'done') return <CheckCircleOutlined style={{ color: '#52c41a' }} />;
-    if (status === 'error') return <CloseCircleOutlined style={{ color: '#ff4d4f' }} />;
+    if (status === 'error' || status === 'stale') return <CloseCircleOutlined style={{ color: status === 'stale' ? '#faad14' : '#ff4d4f' }} />;
+    if (status === 'skipped') return <ClockCircleOutlined style={{ color: '#8c8c8c' }} />;
+    if (status === 'cancelled') return <StopOutlined style={{ color: '#8c8c8c' }} />;
     if (status === 'running') return <Spin size="small" />;
     return <ClockCircleOutlined style={{ color: '#bfbfbf' }} />;
   };
@@ -200,6 +252,10 @@ const QueryTaskList = ({ tasks = [], compact = false }) => {
                 {task.details[task.details.length - 1]}
               </div>
             )}
+            {(task.status === 'error' || task.status === 'stale') && <Space size={10}>
+              {onRetry && <Button size="small" type="link" style={{ padding: 0, marginTop: 3 }} onClick={() => onRetry(task)}>在独立分支重试此步骤</Button>}
+              {onSkip && <Button size="small" type="link" style={{ padding: 0, marginTop: 3, color: '#8c8c8c' }} onClick={() => onSkip(task)}>跳过此步骤</Button>}
+            </Space>}
           </div>
         </div>
       ))}
@@ -252,12 +308,218 @@ const DataPreview = ({ rows = [] }) => {
   );
 };
 
-const InFlightAnalysis = ({ stream }) => {
+const SourceDiscoveryPanel = ({ sources = [], onInterrupt, interrupting = false }) => {
+  if (!sources.length) return null;
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>本次关联的数据</div>
+          <div style={{ fontSize: 12, color: '#667085', marginTop: 2 }}>Agent 已从 RAG 候选中排除无关表；SQL 生成后还会再次核对实际取数来源。如果业务理解仍不正确，可立即中断。</div>
+        </div>
+        {onInterrupt && (
+          <Button size="small" danger icon={<StopOutlined />} loading={interrupting} onClick={onInterrupt}>
+            中断后续分析
+          </Button>
+        )}
+      </div>
+      <div style={{ display: 'grid', gap: 7, marginTop: 8 }}>
+        {sources.map((source, index) => (
+          <div key={source.id || source.source_key || index} style={{ background: '#fff', border: '1px solid #d9f0ff', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ fontSize: 13, fontWeight: 500 }}>
+              {source.display_name || `相关业务数据 ${index + 1}`}
+              {source.physical_name && <span style={{ marginLeft: 6, color: '#8c8c8c', fontWeight: 400 }}>({source.physical_name})</span>}
+              <Tag color={source.status === 'confirmed' ? 'green' : 'blue'} style={{ marginLeft: 7, fontSize: 11 }}>
+                {source.status === 'confirmed' ? 'SQL 已确认' : 'Agent 精选'}
+              </Tag>
+            </div>
+            <div style={{ marginTop: 3, fontSize: 12, color: '#667085' }}>{source.reason || '与当前问题相关，正在验证实际用途。'}</div>
+            <div style={{ marginTop: 4, fontSize: 11, color: '#8c8c8c' }}>
+              数据预览：{source.preview_status === 'ready'
+                ? (source.preview_artifact?.preview?.length ? '已就绪' : '已就绪，当前权限/租户范围内无样本行')
+                : source.preview_status === 'failed' ? '暂不可用'
+                  : source.preview_status === 'restricted' ? '当前角色无预览权限'
+                    : '正在准备，不影响主分析'}
+            </div>
+            {source.preview_artifact?.preview?.length > 0 && <DataPreview rows={source.preview_artifact.preview} />}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const AgentReportCard = ({ status, report, artifactRefs = [], verification, claims = [] }) => {
+  if (!status && !report) return null;
+  if (status === 'generating') {
+    return <div style={{ marginTop: 12, padding: '12px 14px', border: '1px solid #d9f0ff', background: '#f0f7ff', borderRadius: 8 }}>
+      <Space><Spin size="small" /><b>Agent 正在综合各个数据结果…</b></Space>
+      <div style={{ marginTop: 5, fontSize: 12, color: '#667085' }}>数据已经可以独立查看和筛选；报告生成不会阻塞这些操作。</div>
+      {report && <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed #91caff' }}><ReactMarkdown>{report}</ReactMarkdown></div>}
+    </div>;
+  }
+  if (status === 'failed') {
+    return <div style={{ marginTop: 12, padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8, fontSize: 13, color: '#ad6800' }}>
+      综合报告暂未生成，已完成的数据结果不受影响。可点击下方“AI 深度分析”重试。
+    </div>;
+  }
+  if (status === 'stale') {
+    return <div style={{ marginTop: 12, padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8, fontSize: 13, color: '#ad6800' }}>
+      当前表格已应用新的筛选条件；下方报告仍基于筛选前的数据版本。可点击“AI 深度分析”生成新报告。
+    </div>;
+  }
+  const linkedReport = (report || '').replace(/\[结果(\d+)\]/g, (label, number) => {
+    const artifact = artifactRefs[Number(number) - 1];
+    return artifact?.id ? `[${label}](#artifact-${artifact.id})` : label;
+  });
+  const verifiedCount = claims.filter(claim => claim.verified).length;
+  const focusEvidence = (event, evidence) => {
+    event.preventDefault();
+    const detail = {
+      artifactId: evidence.artifact_id,
+      rowIndex: evidence.row_index ?? null,
+      fieldId: evidence.field_id ?? null,
+    };
+    window.sessionStorage.setItem('analysis-evidence-focus', JSON.stringify(detail));
+    window.dispatchEvent(new CustomEvent('analysis-focus-evidence', {
+      detail
+    }));
+    document.getElementById(`artifact-${evidence.artifact_id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+  return <div style={{ marginTop: 12, padding: '14px 16px', border: '1px solid #b7eb8f', background: '#fcfff8', borderRadius: 8 }}>
+    <div style={{ fontWeight: 600, color: '#237804', marginBottom: 8 }}>Agent 综合分析报告</div>
+    {verification && <div style={{ marginBottom: 8, fontSize: 12, color: verification.unverified_numeric_claim_count > 0 ? '#ad6800' : '#3f6600' }}>
+      证据核验：{verifiedCount}/{claims.length} 条数字结论已定位到结果字段或可复算聚合
+    </div>}
+    {verification?.layers?.length > 0 && <details style={{ marginBottom: 10 }}>
+      <summary style={{ cursor: 'pointer', fontSize: 12, color: '#4b5563' }}>查看四层核验结果</summary>
+      <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+        {verification.layers.map(layer => <div key={layer.id} style={{ padding: '7px 9px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 6 }}>
+          <div style={{ fontSize: 12, fontWeight: 600 }}>{layer.label}</div>
+          {(layer.checks || []).map(check => <div key={check.id} style={{ marginTop: 4, fontSize: 11, color: check.status === 'failed' ? '#cf1322' : check.status === 'warning' ? '#ad6800' : check.status === 'passed' ? '#3f6600' : '#667085' }}>
+            {check.status === 'passed' ? '✓' : check.status === 'failed' ? '✕' : check.status === 'warning' ? '⚠' : '—'} {check.label}：{check.detail}
+          </div>)}
+        </div>)}
+      </div>
+    </details>}
+    <ReactMarkdown>{linkedReport}</ReactMarkdown>
+    {claims.length > 0 && <details style={{ marginTop: 10 }}>
+      <summary style={{ cursor: 'pointer', fontSize: 12, color: '#4b5563' }}>查看数字结论与证据定位</summary>
+      <div style={{ display: 'grid', gap: 7, marginTop: 8 }}>
+        {claims.map((claim, index) => <div key={claim.id || index} style={{ padding: 8, borderRadius: 6, background: '#fff', border: '1px solid #e5e7eb', fontSize: 12 }}>
+          <div>{claim.verified ? '✓' : '⚠'} {claim.text} <span style={{ color: '#8c8c8c' }}>· {claim.type || 'fact'} · 置信度 {Math.round((claim.confidence || 0) * 100)}%</span></div>
+          {claim.evidence?.length > 0 ? <div style={{ marginTop: 4, color: '#667085' }}>
+            {claim.evidence.slice(0, 5).map((evidence, evidenceIndex) => <span key={evidenceIndex} style={{ marginRight: 10 }}>
+              <a href={`#artifact-${evidence.artifact_id}`} onClick={event => focusEvidence(event, evidence)}>
+                {evidence.kind === 'cell'
+                  ? `第 ${(evidence.row_index ?? 0) + 1} 行 · ${evidence.field_id}`
+                  : `${evidence.field_id || '结果'} · ${evidence.operation}`}
+              </a>
+            </span>)}
+          </div> : <div style={{ marginTop: 4, color: '#ad6800' }}>尚未找到可程序复算的字段或聚合证据。</div>}
+        </div>)}
+      </div>
+    </details>}
+  </div>;
+};
+
+const RecoveryRequiredCard = ({ onResume, loading = false }) => (
+  <div style={{ marginTop: 12, padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8 }}>
+    <div style={{ fontWeight: 600, color: '#ad6800' }}>上次执行因服务重启或执行器中断而停止</div>
+    <div style={{ marginTop: 4, fontSize: 12, color: '#8c6d1f' }}>已完成的数据仍可查看。恢复会创建独立分支，不覆盖原结果。</div>
+    <Button size="small" type="primary" loading={loading} style={{ marginTop: 8 }} onClick={onResume}>恢复未完成分析</Button>
+  </div>
+);
+
+const TERMINAL_ANALYSIS_STATUSES = new Set([
+  'COMPLETED', 'COMPLETED_DATA_ONLY', 'FAILED', 'CANCELLED', 'INTERRUPTED', 'RECOVERY_REQUIRED'
+]);
+
+const mergeRunSnapshot = (item, snapshot) => {
+  const artifacts = snapshot.artifacts || [];
+  const resultArtifacts = artifacts.filter(artifact => artifact.artifact_type !== 'source_preview');
+  const adaptiveArtifacts = resultArtifacts.filter(artifact => artifact.source?.adaptive);
+  const primaryArtifacts = resultArtifacts.filter(artifact => !artifact.source?.adaptive);
+  const sources = (snapshot.sources || []).map(source => ({
+    ...source,
+    preview_artifact: artifacts.find(artifact => artifact.id === source.preview_artifact_id) || null
+  }));
+  const latestReport = (snapshot.reports || []).slice(-1)[0];
+  const stepTasks = snapshot.steps?.length ? snapshot.steps.map(step => ({
+    id: step.id,
+    title: step.title,
+    status: step.status === 'COMPLETED' ? 'done' : step.status === 'FAILED' ? 'error' : step.status === 'STALE' ? 'stale' : step.status === 'SKIPPED' ? 'skipped' : step.status === 'CANCELLED_BY_USER' ? 'cancelled' : step.status === 'RUNNING' ? 'running' : 'pending',
+    details: [step.status === 'COMPLETED'
+      ? `已完成${step.row_count === undefined || step.row_count === null ? '' : `，返回 ${step.row_count} 条`}`
+      : step.safe_error_message || (step.status === 'RUNNING' ? '正在执行并等待结果…' : step.status === 'CANCELLED_BY_USER' ? '用户已中断，该步骤未执行' : '等待上游步骤完成')]
+  })) : item.query_tasks;
+  return {
+    ...item,
+    run_snapshot_loaded: true,
+    analysis_status: snapshot.status,
+    analysis_event_seq: snapshot.event_seq || item.analysis_event_seq || 0,
+    analysis_sources: sources.length ? sources : item.analysis_sources,
+    artifact_refs: resultArtifacts.map(artifact => ({
+      id: artifact.id,
+      artifact_type: artifact.artifact_type,
+      version: artifact.version,
+      row_count: artifact.row_count
+    })),
+    data: item.data || (primaryArtifacts.length === 1 ? (primaryArtifacts[0].data || primaryArtifacts[0].preview || []) : null),
+    artifact_data_state: primaryArtifacts.length === 1 && !primaryArtifacts[0].data ? 'preview' : item.artifact_data_state,
+    sub_results: item.sub_results?.length
+      ? item.sub_results.map((sub, index) => {
+          const step = snapshot.steps?.find(candidate => candidate.logical_key === `subtask:${sub.id}`);
+          const artifact = primaryArtifacts.find(candidate => candidate.step_id === step?.id) || primaryArtifacts[index];
+          return {
+            ...sub,
+            data: artifact?.data || artifact?.preview || sub.data,
+            artifact_id: artifact?.id || sub.artifact_id,
+            artifact_ref: artifact ? { id: artifact.id, version: artifact.version, row_count: artifact.row_count } : sub.artifact_ref,
+            artifact_data_state: artifact && !artifact.data ? 'preview' : sub.artifact_data_state
+          };
+        })
+      : (snapshot.mode === 'complex' ? primaryArtifacts.map((artifact, index) => ({
+          id: index + 1,
+          title: artifact.source?.title || `数据结果 ${index + 1}`,
+          data: artifact.data || artifact.preview || [],
+          artifact_id: artifact.id,
+          artifact_ref: { id: artifact.id, version: artifact.version, row_count: artifact.row_count },
+          artifact_data_state: artifact.data ? 'inline' : 'preview',
+          chart_suggestion: 'table'
+        })) : (item.sub_results || [])),
+    adaptive_results: adaptiveArtifacts.length
+      ? adaptiveArtifacts.map((artifact, index) => ({
+          id: `adaptive-${index + 1}`,
+          title: artifact.source?.title || `补充分析 ${index + 1}`,
+          reason: artifact.source?.decision?.reason,
+          data: artifact.data || artifact.preview || [],
+          artifact_data_state: artifact.data ? 'inline' : 'preview',
+          artifact_ref: { id: artifact.id, version: artifact.version, row_count: artifact.row_count }
+        }))
+      : item.adaptive_results,
+    message: latestReport?.summary || item.message || (TERMINAL_ANALYSIS_STATUSES.has(snapshot.status)
+      ? '分析任务已结束。'
+      : '分析正在后台继续，页面刷新不会中断执行。'),
+    report: latestReport || item.report,
+    report_status: latestReport ? 'completed' : item.report_status,
+    agent_report: latestReport?.sections?.length
+      ? latestReport.sections.map(section => `## ${section.title}\n\n${section.content}`).join('\n\n')
+      : item.agent_report,
+    report_verification: latestReport?.verification || item.report_verification,
+    report_claims: latestReport?.claims || item.report_claims,
+    query_tasks: stepTasks
+  };
+};
+
+const InFlightAnalysis = ({ stream, onInterrupt }) => {
   if (!stream) return null;
   const steps = stream.analysisPlan?.steps || [];
   const results = Object.values(stream.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
+  const adaptiveResults = stream.adaptiveResults || [];
   return (
     <div style={{ width: 'min(760px, 100%)', border: '1px solid #bae0ff', background: '#f0f7ff', borderRadius: 10, padding: '12px 14px' }}>
+      <SourceDiscoveryPanel sources={stream.sources || []} onInterrupt={stream.runId ? onInterrupt : null} interrupting={stream.interrupting} />
       {steps.length > 0 && <div>
         <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>分析计划</div>
         <div style={{ display: 'grid', gap: 5, marginTop: 7 }}>
@@ -266,15 +528,30 @@ const InFlightAnalysis = ({ stream }) => {
       </div>}
       {stream.dataReady && <div style={{ marginTop: steps.length ? 12 : 0 }}>
         <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>数据已就绪（{stream.dataReady.verification?.row_count ?? stream.dataReady.data?.length ?? 0} 条）</div>
-        <DataPreview rows={stream.dataReady.data || []} />
+        {stream.dataReady.artifact_ref
+          ? <div style={{ marginTop: 6, fontSize: 12, color: '#667085' }}>稳定数据卡已显示在上方，可在 Agent 总结期间直接操作。</div>
+          : <DataPreview rows={stream.dataReady.data || []} />}
         <LogicPlanCard logicPlan={stream.dataReady.logic_plan} />
         <VerificationCard verification={stream.dataReady.verification} />
       </div>}
+      {stream.adaptiveDecision && <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 7, background: '#fffbe6', color: '#8c6d1f', fontSize: 12 }}>
+        <b>观察后的下一步：</b>{stream.adaptiveDecision.message || stream.adaptiveDecision.decision?.reason}
+      </div>}
+      {adaptiveResults.map(result => <div key={result.id} style={{ background: '#fff', marginTop: 8, padding: '9px 10px', borderRadius: 8, border: '1px solid #ffe58f' }}>
+        <div style={{ fontSize: 13, fontWeight: 500 }}>{result.status === 'failed' ? '⚠' : '✓'} {result.title}</div>
+        {result.status === 'failed'
+          ? <div style={{ marginTop: 5, fontSize: 12, color: '#ad6800' }}>{result.message}</div>
+          : <DataPreview rows={result.data || []} />}
+      </div>)}
       {results.length > 0 && <div style={{ marginTop: steps.length ? 12 : 0 }}>
         <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>中间结果</div>
         {results.map(result => <div key={result.id} style={{ background: '#fff', marginTop: 8, padding: '9px 10px', borderRadius: 8, border: '1px solid #d9f0ff' }}>
           <div style={{ fontSize: 13, fontWeight: 500 }}>{result.status === 'error' ? '⚠' : '✓'} {result.title} <span style={{ fontWeight: 400, color: '#888' }}>· {result.row_count || 0} 条</span></div>
-          {result.error ? <div style={{ marginTop: 6, fontSize: 12, color: '#cf1322' }}>该步骤执行失败，系统将如实保留失败状态。</div> : <DataPreview rows={result.data_preview || []} />}
+          {result.error
+            ? <div style={{ marginTop: 6, fontSize: 12, color: '#cf1322' }}>该步骤执行失败，系统将如实保留失败状态。</div>
+            : result.artifact_ref
+              ? <div style={{ marginTop: 6, fontSize: 12, color: '#667085' }}>已作为独立稳定结果卡显示。</div>
+              : <DataPreview rows={result.data_preview || []} />}
           <LogicPlanCard logicPlan={result.logic_plan} />
           <VerificationCard verification={result.verification} />
         </div>)}
@@ -304,7 +581,7 @@ const InFlightAnalysis = ({ stream }) => {
 export default function MainWorkspace({
   currentDb,
   activeSessionId,
-  messages,
+  messages: messageValue,
   setMessages,
   dashboards = [],
   setDashboards,
@@ -316,6 +593,11 @@ export default function MainWorkspace({
   myLlmId,
   currentUser
 }) {
+  // Cloud sessions created by older clients or an interrupted functional
+  // update can contain a non-array value. Keep the workspace renderable and
+  // let the next valid update repair the session instead of blanking the page.
+  const messages = useMemo(() => Array.isArray(messageValue) ? messageValue : [], [messageValue]);
+  const [analysisCapabilities, setAnalysisCapabilities] = useState(null);
   const getMessageTime = (msg) => {
     const rawTime = msg?.createdAt || msg?.timestamp || msg?.time || msg?.id;
     const parsed = typeof rawTime === 'string' || typeof rawTime === 'number' ? new Date(rawTime).getTime() : NaN;
@@ -332,6 +614,76 @@ export default function MainWorkspace({
       hour: '2-digit',
       minute: '2-digit'
     });
+  };
+
+  const requestAutomaticReport = async (systemMessage, question) => {
+    const artifactIds = (systemMessage.artifact_refs || []).map(item => item.id).filter(Boolean);
+    if (!systemMessage.analysis_run_id || !artifactIds.length || analysisCapabilities?.auto_report === false) return;
+    setMessages(current => current.map(item => item.id === systemMessage.id
+      ? { ...item, report_status: 'generating' }
+      : item));
+    try {
+      const token = localStorage.getItem('accessToken');
+      const response = await fetch(`${API_BASE}/api/analyze/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({
+          query: question,
+          data: systemMessage.mode === 'complex' ? [] : (systemMessage.data || []),
+          sub_results: systemMessage.mode === 'complex' ? (systemMessage.sub_results || []) : [],
+          llm_id: myLlmId,
+          analysis_run_id: systemMessage.analysis_run_id,
+          artifact_ids: artifactIds,
+          automatic: true
+        })
+      });
+      if (!response.ok || !response.body) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch { /* response may not be JSON */ }
+        throw new Error(detail);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let reportText = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const event = JSON.parse(line.slice(6));
+          if (event.type === 'report_delta') {
+            reportText += event.data?.delta || '';
+            setMessages(current => current.map(item => item.id === systemMessage.id
+              ? { ...item, report_status: 'generating', agent_report: reportText }
+              : item));
+          } else if (event.type === 'done') {
+            reportText = event.data?.analysis || reportText;
+            setMessages(current => current.map(item => item.id === systemMessage.id ? {
+              ...item,
+              report_status: 'completed',
+              agent_report: reportText,
+              report_id: event.data?.report_id,
+              report_verification: event.data?.report_verification,
+              report_claims: event.data?.report_claims || []
+            } : item));
+          } else if (event.type === 'error') {
+            throw new Error(event.message || '报告生成暂未完成');
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('自动综合报告生成失败', error);
+      setMessages(current => current.map(item => item.id === systemMessage.id
+        ? { ...item, report_status: 'failed' }
+        : item));
+    }
   };
 
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
@@ -368,7 +720,7 @@ export default function MainWorkspace({
     } else if (messages.length > 0) {
       setDynamicSuggestions([]);
     }
-  }, [messages.length, currentDb, myLlmId, activeSessionId]);
+  }, [messages.length, currentDb, myLlmId, activeSessionId, currentUser?.tenant_id]);
 
   const [inputValue, setInputValue] = useState('');
   const [ragOffset, setRagOffset] = useState(0);
@@ -378,6 +730,9 @@ export default function MainWorkspace({
   const currentLoading = loadingMap[activeSessionId] || false;
   const messagesEndRef = useRef(null);
   const abortControllerRef = useRef(null);
+  const recoveredRunIdsRef = useRef(new Set());
+  const durableRunFollowersRef = useRef(new Map());
+  const discoveredRunSessionsRef = useRef(new Set());
 
   const [editingMsgId, setEditingMsgId] = useState(null);
   const [editContent, setEditContent] = useState('');
@@ -391,6 +746,18 @@ export default function MainWorkspace({
   const [dislikeReason, setDislikeReason] = useState('');
   const [submittingDislike, setSubmittingDislike] = useState(false);
   const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    axios.get(`${API_BASE}/api/analysis-capabilities`)
+      .then(response => {
+        if (!cancelled) setAnalysisCapabilities(response.data || null);
+      })
+      .catch(() => {
+        if (!cancelled) setAnalysisCapabilities(null);
+      });
+    return () => { cancelled = true; };
+  }, [currentUser?.tenant_id]);
 
   /**
    * 格式化耗时显示。
@@ -490,7 +857,7 @@ export default function MainWorkspace({
     if (!targetMsgId) {
       scrollToBottom();
     }
-  }, [messages.length]);
+  }, [messages.length, targetMsgId]);
 
   // 独立监听 targetMsgId，确保图表居中显示
   useEffect(() => {
@@ -506,12 +873,173 @@ export default function MainWorkspace({
         setTargetMsgId(null);
       }, 200);
     }
-  }, [targetMsgId]);
+  }, [targetMsgId, setTargetMsgId]);
 
   // 切换会话时清零 RAG Token 偏移量
   useEffect(() => {
     setRagOffset(0);
   }, [activeSessionId]);
+
+  // Discover runs that were created just before a tab crashed or before the
+  // lightweight placeholder finished syncing to the session message list.
+  useEffect(() => {
+    const sessionKey = String(activeSessionId || '');
+    if (!sessionKey || discoveredRunSessionsRef.current.has(sessionKey)) return;
+    discoveredRunSessionsRef.current.add(sessionKey);
+    axios.get(`${API_BASE}/api/analysis-runs`, { params: { session_id: sessionKey, limit: 50 } })
+      .then(response => {
+        const recoverable = (response.data || []).filter(run =>
+          !TERMINAL_ANALYSIS_STATUSES.has(run.status) || run.status === 'RECOVERY_REQUIRED'
+        );
+        if (!recoverable.length) return;
+        setMessages(current => {
+          const known = new Set(current.map(item => item.analysis_run_id).filter(Boolean));
+          const missing = recoverable.filter(run => !known.has(run.run_id)).map(run => ({
+            id: `analysis-${run.run_id}`,
+            role: 'system',
+            type: 'analysis_run',
+            analysis_run_id: run.run_id,
+            analysis_status: run.status,
+            analysis_event_seq: run.event_seq || 0,
+            run_snapshot_loaded: false,
+            message: run.status === 'RECOVERY_REQUIRED'
+              ? '检测到一个可恢复的分析任务，已完成结果仍保留。'
+              : '已找回正在后台执行的分析任务，正在恢复最新进度…',
+            createdAt: run.created_at
+          }));
+          return missing.length ? [...current, ...missing] : current;
+        });
+      })
+      .catch(error => console.warn('暂时无法发现会话中的未完成分析任务', error));
+  }, [activeSessionId, setMessages]);
+
+  // Restore durable artifacts after refresh or cross-device session loading.
+  // The chat message stays lightweight; the run snapshot is authoritative.
+  useEffect(() => {
+    const pendingMessages = messages.filter(item =>
+      item.role === 'system'
+      && item.analysis_run_id
+      && !item.run_snapshot_loaded
+      && !recoveredRunIdsRef.current.has(item.analysis_run_id)
+    );
+    if (!pendingMessages.length) return;
+    let cancelled = false;
+    pendingMessages.forEach(item => recoveredRunIdsRef.current.add(item.analysis_run_id));
+
+    Promise.all(pendingMessages.map(async item => {
+      try {
+        const response = await axios.get(`${API_BASE}/api/analysis-runs/${item.analysis_run_id}`);
+        return [item.id, response.data];
+      } catch (error) {
+        console.warn(`恢复分析任务 ${item.analysis_run_id} 失败`, error);
+        return [item.id, null];
+      }
+    })).then(results => {
+      if (cancelled) return;
+      const snapshots = new Map(results.filter(([, snapshot]) => snapshot));
+      if (!snapshots.size) return;
+      setMessages(messages.map(item => {
+        const snapshot = snapshots.get(item.id);
+        return snapshot ? mergeRunSnapshot(item, snapshot) : item;
+      }));
+    });
+    return () => { cancelled = true; };
+  }, [messages, setMessages]);
+
+  // A refreshed page resumes from the durable event sequence instead of
+  // treating the first recovered snapshot as a frozen final result.
+  useEffect(() => {
+    const candidates = messages.filter(item =>
+      item.role === 'system'
+      && item.analysis_run_id
+      && item.run_snapshot_loaded
+      && !TERMINAL_ANALYSIS_STATUSES.has(item.analysis_status)
+      && !Object.values(streamAnalysisMap).some(stream => stream?.runId === item.analysis_run_id)
+      && !durableRunFollowersRef.current.has(item.analysis_run_id)
+    );
+    candidates.forEach(item => {
+      const controller = new AbortController();
+      durableRunFollowersRef.current.set(item.analysis_run_id, controller);
+      const follow = async () => {
+        let cursor = Number(item.analysis_event_seq || 0);
+        const token = localStorage.getItem('accessToken');
+        let snapshotTimer = null;
+        let snapshotDirty = false;
+        let terminalSnapshotSeen = false;
+        const refreshSnapshot = async () => {
+          snapshotDirty = false;
+          const snapshotResponse = await axios.get(`${API_BASE}/api/analysis-runs/${item.analysis_run_id}`);
+          const snapshot = snapshotResponse.data;
+          setMessages(current => current.map(messageItem => messageItem.id === item.id
+            ? mergeRunSnapshot(messageItem, snapshot)
+            : messageItem));
+          terminalSnapshotSeen = TERMINAL_ANALYSIS_STATUSES.has(snapshot.status);
+          if (terminalSnapshotSeen) controller.abort();
+        };
+        const scheduleSnapshot = () => {
+          snapshotDirty = true;
+          if (snapshotTimer !== null) return;
+          snapshotTimer = window.setTimeout(async () => {
+            snapshotTimer = null;
+            try {
+              await refreshSnapshot();
+            } catch (error) {
+              if (!controller.signal.aborted) console.warn(`合并恢复快照失败 ${item.analysis_run_id}`, error);
+            }
+            if (snapshotDirty && !controller.signal.aborted) scheduleSnapshot();
+          }, 300);
+        };
+        try {
+          while (!controller.signal.aborted) {
+            const response = await fetch(`${API_BASE}/api/analysis-runs/${item.analysis_run_id}/events?after_seq=${cursor}`, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+              signal: controller.signal
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            while (!controller.signal.aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const blocks = buffer.split('\n\n');
+              buffer = blocks.pop() || '';
+              for (const block of blocks) {
+                const idLine = block.split('\n').find(line => line.startsWith('id:'));
+                if (!idLine) continue;
+                cursor = Math.max(cursor, Number(idLine.slice(3).trim()) || cursor);
+                scheduleSnapshot();
+              }
+            }
+            if (snapshotDirty && !terminalSnapshotSeen) {
+              if (snapshotTimer !== null) window.clearTimeout(snapshotTimer);
+              snapshotTimer = null;
+              await refreshSnapshot();
+            }
+            if (terminalSnapshotSeen) return;
+            if (!controller.signal.aborted) await new Promise(resolve => window.setTimeout(resolve, 800));
+          }
+        } catch (error) {
+          if (error.name !== 'AbortError') {
+            console.warn(`分析任务 ${item.analysis_run_id} 的恢复事件流中断，等待下次快照恢复`, error);
+            setMessages(current => current.map(messageItem => messageItem.id === item.id
+              ? { ...messageItem, recovery_connection_state: 'retrying' }
+              : messageItem));
+          }
+        } finally {
+          if (snapshotTimer !== null) window.clearTimeout(snapshotTimer);
+          durableRunFollowersRef.current.delete(item.analysis_run_id);
+        }
+      };
+      void follow();
+    });
+  }, [messages, setMessages, streamAnalysisMap]);
+
+  useEffect(() => () => {
+    durableRunFollowersRef.current.forEach(controller => controller.abort());
+    durableRunFollowersRef.current.clear();
+  }, []);
 
   /**
    * 发送消息到 AI 并处理 SSE 流式响应。
@@ -528,11 +1056,11 @@ export default function MainWorkspace({
    * @param {Array}   historyOverride - 可选的历史覆盖（用于重新编辑发送场景）
    * @param {boolean} isForced        - 是否强制刷新（跳过缓存）
    */
-  const handleSend = async (text = null, historyOverride = null, isForced = false) => {
+  const handleSend = async (text = null, historyOverride = null, isForced = false, precreatedRunId = null) => {
     const query = text || inputValue;
     if (!query.trim()) return;
 
-    const currentHistory = historyOverride !== null ? historyOverride : messages;
+    const currentHistory = historyOverride !== null && Array.isArray(historyOverride) ? historyOverride : messages;
     const now = Date.now();
     const newMessages = [...currentHistory, { id: now, role: 'user', content: query, createdAt: now }];
 
@@ -545,9 +1073,38 @@ export default function MainWorkspace({
     // SSE 动态进度文本
     setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在连接 AI 引擎…" }));
     let currentQueryTasks = createInitialQueryTasks();
-    let currentAnalysis = { analysisPlan: null, subtasks: {}, dataReady: null };
+    let currentAnalysis = { runId: precreatedRunId, sources: [], analysisPlan: null, subtasks: {}, dataReady: null, adaptiveDecision: null, adaptiveResults: [], interrupting: false };
+    let durableMessageId = precreatedRunId ? `analysis-${precreatedRunId}` : null;
+    const persistRunPlaceholder = runId => {
+      durableMessageId = `analysis-${runId}`;
+      setMessages(current => {
+        if (current.some(item => item.analysis_run_id === runId)) return current;
+        return [...current, {
+          id: durableMessageId,
+          role: 'system',
+          type: 'analysis_run',
+          analysis_run_id: runId,
+          analysis_status: 'CREATED',
+          run_snapshot_loaded: false,
+          message: '分析任务已创建，正在识别关联数据。刷新页面不会中断执行。',
+          query_tasks: currentQueryTasks,
+          createdAt: Date.now()
+        }];
+      });
+    };
+    let lastFeedbackAt = Date.now();
+    const feedbackTimer = window.setInterval(() => {
+      if (!currentAnalysis.interrupting && Date.now() - lastFeedbackAt >= 12000) {
+        const elapsedSeconds = Math.max(1, Math.round((Date.now() - now) / 1000));
+        setLoadingTextMap(prev => ({
+          ...prev,
+          [reqSessionId]: `系统仍在处理，已等待 ${elapsedSeconds} 秒；可继续查看已返回的中间结果。`
+        }));
+        lastFeedbackAt = Date.now();
+      }
+    }, 3000);
     setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
-    setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: { analysisPlan: null, subtasks: {}, dataReady: null } }));
+    setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -555,6 +1112,45 @@ export default function MainWorkspace({
     abortControllerRef.current = new AbortController();
 
     try {
+      try {
+        let effectiveCapabilities = analysisCapabilities;
+        if (!precreatedRunId && !effectiveCapabilities) {
+          try {
+            const capabilityResponse = await axios.get(`${API_BASE}/api/analysis-capabilities`);
+            effectiveCapabilities = capabilityResponse.data || { analysis_run_enabled: false };
+            setAnalysisCapabilities(effectiveCapabilities);
+          } catch {
+            effectiveCapabilities = { analysis_run_enabled: false, auto_report: false };
+          }
+        }
+        if (precreatedRunId) {
+          persistRunPlaceholder(precreatedRunId);
+          setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "重试分支已创建，正在重新执行该步骤…" }));
+        } else if (effectiveCapabilities?.analysis_run_enabled === false) {
+          setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在使用兼容问答链路分析…" }));
+        } else {
+          setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在创建可恢复的分析任务…" }));
+          const runResponse = await axios.post(`${API_BASE}/api/analysis-runs`, {
+            session_id: String(reqSessionId),
+            db_id: currentDb,
+            question: query,
+            history_refs: currentHistory.slice(-contextLen).map(m => String(m.id)).filter(Boolean),
+            llm_id: myLlmId,
+            reasoning_mode: 'auto',
+            idempotency_key: typeof globalThis.crypto?.randomUUID === 'function'
+              ? globalThis.crypto.randomUUID()
+              : `${reqSessionId}-${now}`
+          });
+          currentAnalysis = { ...currentAnalysis, runId: runResponse.data.run_id };
+          persistRunPlaceholder(runResponse.data.run_id);
+          setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+        }
+      } catch (runError) {
+        // Compatibility fallback: a durable run improves recovery but must not
+        // prevent the user from querying while the feature is rolling out.
+        console.warn('创建持久化分析任务失败，继续使用兼容链路', runError);
+      }
+
       const recentHistory = currentHistory.slice(-contextLen);
       let sentString = '';
       recentHistory.forEach(m => {
@@ -578,7 +1174,8 @@ export default function MainWorkspace({
           llm_id: myLlmId,
           username: currentUser?.username || 'default_user',
           tenant_id: currentUser?.tenant_id || 'default_tenant',
-          force_refresh: isForced
+          force_refresh: isForced,
+          analysis_run_id: currentAnalysis.runId
         }),
         signal: abortControllerRef.current.signal
       });
@@ -588,7 +1185,9 @@ export default function MainWorkspace({
         try {
           const errJson = await response.json();
           errMsg = errJson.detail || errMsg;
-        } catch (_) {}
+        } catch {
+          // Keep the HTTP status when the server did not return JSON.
+        }
         throw new Error(errMsg);
       }
 
@@ -610,6 +1209,7 @@ export default function MainWorkspace({
           if (!line.startsWith('data: ')) continue;
           try {
             const event = JSON.parse(line.slice(6));
+            lastFeedbackAt = Date.now();
 
             if (event.type === 'progress') {
               setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
@@ -629,22 +1229,131 @@ export default function MainWorkspace({
                 ...prev,
                 [reqSessionId]: { ...(prev[reqSessionId] || {}), analysisPlan: { ...payload, steps } }
               }));
+            } else if (event.type === 'sources_discovered') {
+              const payload = event.data || {};
+              currentAnalysis = {
+                ...currentAnalysis,
+                runId: payload.run_id || currentAnalysis.runId,
+                sources: payload.sources || []
+              };
+              setLoadingTextMap(prev => ({
+                ...prev,
+                [reqSessionId]: payload.message || '已找到相关数据，系统正在继续分析…'
+              }));
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+            } else if (event.type === 'source_preview_ready') {
+              const payload = event.data || {};
+              const updatedSources = (currentAnalysis.sources || []).map(source =>
+                source.id === payload.source_id
+                  ? { ...source, preview_status: payload.preview_status, preview_artifact: payload.artifact || null }
+                  : source
+              );
+              currentAnalysis = { ...currentAnalysis, sources: updatedSources };
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+            } else if (event.type === 'sources_verified') {
+              const payload = event.data || {};
+              const previousById = Object.fromEntries((currentAnalysis.sources || []).map(source => [source.id, source]));
+              const verifiedSources = (payload.sources || []).map(source => ({
+                ...previousById[source.id],
+                ...source,
+                preview_artifact: previousById[source.id]?.preview_artifact || null
+              }));
+              currentAnalysis = { ...currentAnalysis, sources: verifiedSources };
+              setLoadingTextMap(prev => ({
+                ...prev,
+                [reqSessionId]: payload.message || '已核对实际取数来源，正在整理结果…'
+              }));
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
             } else if (event.type === 'subtask_result') {
               const payload = event.data || {};
-              currentAnalysis = { ...currentAnalysis, subtasks: { ...currentAnalysis.subtasks, [payload.id]: payload } };
+              const stableSubtask = {
+                ...payload,
+                data: payload.data || payload.data_preview || [],
+                artifact_id: payload.artifact_id || payload.artifact_ref?.id,
+                artifact_data_state: payload.artifact_ref ? 'preview' : 'inline'
+              };
+              currentAnalysis = { ...currentAnalysis, subtasks: { ...currentAnalysis.subtasks, [payload.id]: stableSubtask } };
               setStreamAnalysisMap(prev => ({
                 ...prev,
                 [reqSessionId]: {
                   ...(prev[reqSessionId] || {}),
-                  subtasks: { ...((prev[reqSessionId] || {}).subtasks || {}), [payload.id]: payload }
+                  subtasks: { ...((prev[reqSessionId] || {}).subtasks || {}), [payload.id]: stableSubtask }
                 }
               }));
+              const subtaskItems = Object.values(currentAnalysis.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
+              const stableComplexMessage = {
+                id: durableMessageId || `analysis-stream-${now}`,
+                role: 'system',
+                type: 'analysis_run',
+                title: '多维度分析结果',
+                message: `已返回 ${subtaskItems.filter(item => !item.error).length} 个中间结果，Agent 正在继续综合分析…`,
+                mode: 'complex',
+                sub_results: subtaskItems,
+                artifact_refs: subtaskItems.map(item => item.artifact_ref).filter(Boolean),
+                analysis_run_id: currentAnalysis.runId,
+                analysis_sources: currentAnalysis.sources,
+                analysis_plan: currentAnalysis.analysisPlan,
+                analysis_status: 'DATA_READY',
+                run_snapshot_loaded: true,
+                query_tasks: currentQueryTasks
+              };
+              setMessages(current => current.some(item => item.id === stableComplexMessage.id)
+                ? current.map(item => item.id === stableComplexMessage.id ? { ...item, ...stableComplexMessage } : item)
+                : [...current, stableComplexMessage]);
             } else if (event.type === 'data_ready') {
               const payload = event.data || {};
-              currentAnalysis = { ...currentAnalysis, dataReady: payload };
+              const previewRows = payload.data || payload.data_preview || payload.artifact_ref?.preview || [];
+              const stableData = {
+                ...payload,
+                data: previewRows,
+                artifact_data_state: payload.artifact_ref ? 'preview' : 'inline'
+              };
+              currentAnalysis = { ...currentAnalysis, dataReady: stableData };
               setStreamAnalysisMap(prev => ({
                 ...prev,
-                [reqSessionId]: { ...(prev[reqSessionId] || {}), dataReady: payload }
+                [reqSessionId]: { ...(prev[reqSessionId] || {}), dataReady: stableData }
+              }));
+              const stableDataMessage = {
+                id: durableMessageId || `analysis-stream-${now}`,
+                role: 'system',
+                type: 'analysis_run',
+                title: payload.title || '查询结果',
+                message: '数据已就绪，可立即查看、筛选或切换图表；Agent 正在继续总结。',
+                data: previewRows,
+                artifact_data_state: stableData.artifact_data_state,
+                chart_suggestion: payload.chart_suggestion || 'table',
+                logic_plan: payload.logic_plan,
+                verification: payload.verification,
+                artifact_refs: payload.artifact_ref ? [payload.artifact_ref] : [],
+                analysis_run_id: currentAnalysis.runId,
+                analysis_sources: currentAnalysis.sources,
+                analysis_status: 'DATA_READY',
+                run_snapshot_loaded: true,
+                query_tasks: currentQueryTasks
+              };
+              setMessages(current => current.some(item => item.id === stableDataMessage.id)
+                ? current.map(item => item.id === stableDataMessage.id ? { ...item, ...stableDataMessage } : item)
+                : [...current, stableDataMessage]);
+            } else if (event.type === 'analysis_decision') {
+              const payload = event.data || {};
+              currentAnalysis = { ...currentAnalysis, adaptiveDecision: payload };
+              setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: payload.message || '首批数据已观察完成，正在决定下一步…' }));
+              setStreamAnalysisMap(prev => ({
+                ...prev,
+                [reqSessionId]: { ...(prev[reqSessionId] || {}), adaptiveDecision: payload }
+              }));
+            } else if (event.type === 'adaptive_result') {
+              const payload = event.data || {};
+              const stableAdaptiveResult = {
+                ...payload,
+                data: payload.data || payload.data_preview || payload.artifact_ref?.preview || [],
+                artifact_data_state: payload.artifact_ref ? 'preview' : 'inline'
+              };
+              const adaptiveResults = [...(currentAnalysis.adaptiveResults || []).filter(item => item.id !== payload.id), stableAdaptiveResult];
+              currentAnalysis = { ...currentAnalysis, adaptiveResults };
+              setStreamAnalysisMap(prev => ({
+                ...prev,
+                [reqSessionId]: { ...(prev[reqSessionId] || {}), adaptiveResults }
               }));
             } else if (event.type === 'done') {
               doneReceived = true;
@@ -668,7 +1377,9 @@ export default function MainWorkspace({
                 sub_results,
                 mode,
                 logic_plan,
-                verification
+                verification,
+                adaptive_results,
+                artifact_refs
               } = data;
 
               // 自动校准 Token 估算系数：真实用量减去文本估算值 = RAG 隐藏开销
@@ -678,17 +1389,14 @@ export default function MainWorkspace({
                 setRagOffset(hiddenRagTokens);
               }
 
-              const finalMessages = newMessages.map((m, index) =>
-                index === newMessages.length - 1 ? { ...m, tokens: token_usage?.user } : m
-              );
-
-              setMessages([...finalMessages, {
-                id: Date.now() + 1,
+              const finalSystemMessage = {
+                id: durableMessageId || Date.now() + 1,
                 role: 'system',
                 title: title,
                 message: replyMsg,
                 sql: sql,
-                data: resultData,
+                data: Array.isArray(resultData) ? resultData : currentAnalysis.dataReady?.data || null,
+                artifact_data_state: Array.isArray(resultData) ? 'inline' : currentAnalysis.dataReady?.artifact_data_state,
                 chart_suggestion: chart_suggestion,
                 suggestions: suggestions,
                 actual_model: actual_model,
@@ -697,17 +1405,40 @@ export default function MainWorkspace({
                 sql_generation_prompt: sql_generation_prompt || '',
                 thought_process: thought_process,
                 tokens: token_usage?.ai,
-                sub_results: (sub_results || []).map(sub => ({
+                sub_results: (sub_results || []).map((sub) => ({
                   ...sub,
+                  data: sub.data || sub.data_preview || currentAnalysis.subtasks[sub.id]?.data || [],
+                  artifact_id: sub.artifact_id || sub.artifact_ref?.id || currentAnalysis.subtasks[sub.id]?.artifact_id,
+                  artifact_ref: sub.artifact_ref || currentAnalysis.subtasks[sub.id]?.artifact_ref,
+                  artifact_data_state: sub.artifact_ref || currentAnalysis.subtasks[sub.id]?.artifact_ref ? 'preview' : 'inline',
                   logic_plan: currentAnalysis.subtasks[sub.id]?.logic_plan,
                   verification: currentAnalysis.subtasks[sub.id]?.verification
                 })),
                 mode: mode || 'simple',
                 logic_plan: logic_plan,
                 verification: verification,
+                adaptive_results: adaptive_results || currentAnalysis.adaptiveResults || [],
                 analysis_plan: currentAnalysis.analysisPlan,
-                query_tasks: currentQueryTasks
-              }]);
+                analysis_run_id: currentAnalysis.runId,
+                analysis_sources: currentAnalysis.sources,
+                artifact_refs: artifact_refs || [],
+                query_tasks: currentQueryTasks,
+                analysis_status: data.interrupted ? 'INTERRUPTED' : 'COMPLETED',
+                run_snapshot_loaded: true
+              };
+              setMessages(current => {
+                const withUsage = current.map(messageItem => messageItem.id === now
+                  ? { ...messageItem, tokens: token_usage?.user }
+                  : messageItem);
+                const existingIndex = withUsage.findIndex(messageItem => messageItem.id === durableMessageId);
+                if (existingIndex < 0) return [...withUsage, finalSystemMessage];
+                return withUsage.map((messageItem, index) => index === existingIndex
+                  ? { ...messageItem, ...finalSystemMessage }
+                  : messageItem);
+              });
+              if ((artifact_refs || []).length > 0) {
+                void requestAutomaticReport(finalSystemMessage, query);
+              }
             } else if (event.type === 'error') {
               currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
@@ -727,22 +1458,39 @@ export default function MainWorkspace({
     } catch (error) {
       if (error.name === 'AbortError' || axios.isCancel(error)) {
         currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
-        setMessages([...newMessages, {
-          id: Date.now() + 1,
+        const interruptedMessage = {
+          id: durableMessageId || Date.now() + 1,
           role: 'system',
-          message: `已手动停止生成。`,
-          query_tasks: currentQueryTasks
-        }]);
+          title: '分析已中断',
+          message: `已停止后续分析，停止前完成的数据仍保留在下方。`,
+          analysis_run_id: currentAnalysis.runId,
+          analysis_sources: currentAnalysis.sources,
+          data: currentAnalysis.dataReady?.data || null,
+          sub_results: Object.values(currentAnalysis.subtasks || {}),
+          chart_suggestion: currentAnalysis.dataReady?.chart_suggestion || 'table',
+          query_tasks: currentQueryTasks,
+          analysis_status: 'INTERRUPTED'
+        };
+        setMessages(current => current.some(item => item.id === durableMessageId)
+          ? current.map(item => item.id === durableMessageId ? { ...item, ...interruptedMessage } : item)
+          : [...current, interruptedMessage]);
       } else {
         currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
-        setMessages([...newMessages, {
-          id: Date.now() + 1,
+        const failedMessage = {
+          id: durableMessageId || Date.now() + 1,
           role: 'system',
           message: `请求失败: ${error.message}`,
+          analysis_run_id: currentAnalysis.runId,
+          analysis_status: currentAnalysis.runId ? 'RUNNING' : 'FAILED',
+          recovery_connection_state: currentAnalysis.runId ? 'retrying' : undefined,
           query_tasks: currentQueryTasks
-        }]);
+        };
+        setMessages(current => current.some(item => item.id === durableMessageId)
+          ? current.map(item => item.id === durableMessageId ? { ...item, ...failedMessage } : item)
+          : [...current, failedMessage]);
       }
     } finally {
+      window.clearInterval(feedbackTimer);
       setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
       setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: '' }));
       setStreamAnalysisMap(prev => {
@@ -752,6 +1500,98 @@ export default function MainWorkspace({
       });
       setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: [] }));
       abortControllerRef.current = null;
+    }
+  };
+
+  const handleRetryAnalysisStep = async (runId, task) => {
+    const retryKey = typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${runId}-${task.id}-${Date.now()}`;
+    const hide = message.loading('正在创建独立重试分支…', 0);
+    try {
+      const response = await axios.post(`${API_BASE}/api/analysis-runs/${runId}/steps/${task.id}/retry`, {
+        reason: '用户从步骤状态卡发起单独重试',
+        idempotency_key: retryKey
+      });
+      hide();
+      message.info(response.data.message || '重试分支已创建');
+      await handleSend(response.data.question, null, true, response.data.run_id);
+    } catch (error) {
+      hide();
+      message.error(error.response?.data?.detail || '暂时无法重试该步骤');
+    }
+  };
+
+  const handleSkipAnalysisStep = async (runId, task) => {
+    const hide = message.loading('正在跳过该步骤…', 0);
+    try {
+      const response = await axios.post(`${API_BASE}/api/analysis-runs/${runId}/steps/${task.id}/skip`);
+      const snapshotResponse = await axios.get(`${API_BASE}/api/analysis-runs/${runId}`);
+      setMessages(current => current.map(item => item.analysis_run_id === runId
+        ? mergeRunSnapshot(item, snapshotResponse.data)
+        : item));
+      message.info(response.data.message || '已跳过该步骤');
+    } catch (error) {
+      message.error(error.response?.data?.detail || '暂时无法跳过该步骤');
+    } finally {
+      hide();
+    }
+  };
+
+  const handleResumeAnalysisRun = async (runId) => {
+    setMessages(current => current.map(item => item.analysis_run_id === runId ? { ...item, resume_loading: true } : item));
+    try {
+      const idempotencyKey = typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${runId}-resume-${Date.now()}`;
+      const response = await axios.post(`${API_BASE}/api/analysis-runs/${runId}/resume`, {
+        reason: '用户从恢复状态卡继续未完成分析',
+        idempotency_key: idempotencyKey
+      });
+      message.info(response.data.message || '恢复分支已创建');
+      await handleSend(response.data.question, null, true, response.data.run_id);
+    } catch (error) {
+      message.error(error.response?.data?.detail || '暂时无法恢复该分析');
+    } finally {
+      setMessages(current => current.map(item => item.analysis_run_id === runId ? { ...item, resume_loading: false } : item));
+    }
+  };
+
+  const handleFilterRecompute = async recomputeRun => {
+    if (!recomputeRun?.run_id || !recomputeRun?.question) return;
+    await handleSend(recomputeRun.question, null, true, recomputeRun.run_id);
+  };
+
+  const handleInterruptAnalysis = async () => {
+    const stream = streamAnalysisMap[activeSessionId];
+    if (!stream?.runId || stream.interrupting) return;
+    setStreamAnalysisMap(prev => ({
+      ...prev,
+      [activeSessionId]: { ...(prev[activeSessionId] || {}), interrupting: true }
+    }));
+    setLoadingTextMap(prev => ({
+      ...prev,
+      [activeSessionId]: '正在停止后续查询；已完成的数据会保留…'
+    }));
+    try {
+      const response = await axios.post(`${API_BASE}/api/analysis-runs/${stream.runId}/interrupt`, {
+        reason: '用户在查看关联数据或中间结果后主动中断',
+        rejected_source_ids: []
+      });
+      message.info(response.data.message || '后续分析已中断');
+      // Stop waiting on the compatibility SSE request immediately. The durable
+      // run has already recorded the interruption and preserved completed data.
+      abortControllerRef.current?.abort();
+    } catch (error) {
+      setStreamAnalysisMap(prev => ({
+        ...prev,
+        [activeSessionId]: { ...(prev[activeSessionId] || {}), interrupting: false }
+      }));
+      setLoadingTextMap(prev => ({
+        ...prev,
+        [activeSessionId]: '中断请求未成功，分析仍在继续…'
+      }));
+      message.error(`中断失败：${error.response?.data?.detail || error.message}`);
     }
   };
 
@@ -803,7 +1643,7 @@ export default function MainWorkspace({
         document.body.removeChild(textarea);
       }
       message.success('已复制到剪贴板');
-    } catch (e) {
+    } catch {
       message.error('复制失败，请手动复制');
     }
   };
@@ -857,57 +1697,43 @@ export default function MainWorkspace({
     if (msgIndex === -1) return;
     const systemMsg = messages[msgIndex];
     const userMsg = messages[msgIndex - 1];
-
-    // 复杂多维度模式：将子结果数据合并传给分析接口
-    if (systemMsg.mode === 'complex' && systemMsg.sub_results?.length > 0) {
-      const analysisQuery = "请结合业务背景，对上方的多维度数据结果进行深度总结与分析。";
-      const userMsgId = Date.now();
-      const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery, createdAt: userMsgId }];
-      setMessages(newMessages);
-      setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
-      try {
-        const response = await axios.post(`${API_BASE}/api/analyze`, {
-          query: userMsg.content,
-          data: [],
-          llm_id: myLlmId,
-          sub_results: systemMsg.sub_results
-        });
-        const finalMessages = newMessages.map(m =>
-          m.id === userMsgId ? { ...m, tokens: response.data.token_usage?.user } : m
-        );
-        setMessages([...finalMessages, {
-          id: Date.now() + 1,
-          role: 'system',
-          message: response.data.insight || response.data.message,
-          tokens: response.data.token_usage?.ai
-        }]);
-      } catch (error) {
-        setMessages([...newMessages, {
-          id: Date.now() + 1,
-          role: 'system',
-          message: `AI 数据洞察生成失败: ${error.message}`
-        }]);
-      } finally {
-        setLoadingMap(prev => ({ ...prev, [activeSessionId]: false }));
-      }
-      return;
-    }
-
-    if (!systemMsg.data || systemMsg.data.length === 0) {
+    const isComplex = systemMsg.mode === 'complex' && systemMsg.sub_results?.length > 0;
+    if (!isComplex && (!systemMsg.data || systemMsg.data.length === 0)) {
       return message.warning("当前没有可供分析的数据！");
     }
 
-    const analysisQuery = "请结合业务背景，对上方的数据结果进行深度总结与分析。";
+    const analysisQuery = isComplex
+      ? "请结合业务背景，对上方的多维度数据结果进行深度总结与分析。"
+      : "请结合业务背景，对上方的数据结果进行深度总结与分析。";
     const userMsgId = Date.now();
     const newMessages = [...messages, { id: userMsgId, role: 'user', content: analysisQuery, createdAt: userMsgId }];
     setMessages(newMessages);
     setLoadingMap(prev => ({ ...prev, [activeSessionId]: true }));
+    setLoadingTextMap(prev => ({
+      ...prev,
+      [activeSessionId]: isComplex
+        ? `数据已就绪，AI 正在综合 ${systemMsg.sub_results.length} 个结果…`
+        : `数据已就绪，AI 正在分析 ${systemMsg.data.length} 条结果…`
+    }));
+
+    // The endpoint is currently a single HTTP response. Keep the user informed
+    // when model generation takes longer than expected instead of looking stuck.
+    const slowHintTimer = window.setTimeout(() => {
+      setLoadingTextMap(prev => ({
+        ...prev,
+        [activeSessionId]: "AI 仍在核对各项数据并组织报告，请稍候…"
+      }));
+    }, 6000);
 
     try {
       const response = await axios.post(`${API_BASE}/api/analyze`, {
-        query: userMsg.content,
-        data: systemMsg.data.slice(0, 50),
-        llm_id: myLlmId
+        query: userMsg?.content || analysisQuery,
+        data: isComplex ? [] : systemMsg.data,
+        llm_id: myLlmId,
+        sub_results: isComplex ? systemMsg.sub_results : [],
+        analysis_run_id: systemMsg.analysis_run_id,
+        artifact_ids: (systemMsg.artifact_refs || []).map(item => item.id).filter(Boolean),
+        automatic: false
       });
 
       const finalMessages = newMessages.map(m =>
@@ -916,17 +1742,22 @@ export default function MainWorkspace({
       setMessages([...finalMessages, {
         id: Date.now() + 1,
         role: 'system',
-        message: response.data.insight || response.data.message,
-        tokens: response.data.token_usage?.ai
+        title: 'AI 深度分析报告',
+        message: response.data.analysis || response.data.insight || response.data.message || '分析已完成，但未生成可展示内容。',
+        actual_model: response.data.actual_model,
+        tokens: response.data.token_usage?.ai,
+        analysis_source_msg_id: systemMsgId
       }]);
     } catch (error) {
       setMessages([...newMessages, {
         id: Date.now() + 1,
         role: 'system',
-        message: `AI 数据洞察生成失败: ${error.message}`
+        message: `AI 数据洞察生成失败：${error.response?.data?.detail || error.message}`
       }]);
     } finally {
+      window.clearTimeout(slowHintTimer);
       setLoadingMap(prev => ({ ...prev, [activeSessionId]: false }));
+      setLoadingTextMap(prev => ({ ...prev, [activeSessionId]: '' }));
     }
   };
 
@@ -1005,16 +1836,6 @@ export default function MainWorkspace({
   const handleSubDataUpdate = (msgId, updatedSubResults) => {
     const updatedMessages = messages.map(msg =>
       msg.id === msgId ? { ...msg, sub_results: updatedSubResults } : msg
-    );
-    setMessages(updatedMessages);
-  };
-
-  /**
-   * 思考过程文本更新回调（用于流式追加 thought_process）。
-   */
-  const handleThoughtProcessUpdate = (msgId, text) => {
-    const updatedMessages = messages.map(msg =>
-      msg.id === msgId ? { ...msg, thought_process: text } : msg
     );
     setMessages(updatedMessages);
   };
@@ -1371,13 +2192,40 @@ export default function MainWorkspace({
                         <ReactMarkdown>
                           {item.message || item.content}
                         </ReactMarkdown>
+                        {item.analysis_sources?.length > 0 && (
+                          <div style={{ marginTop: 12 }}>
+                            <SourceDiscoveryPanel sources={item.analysis_sources} />
+                          </div>
+                        )}
                         {item.mode === 'complex' && <LogicPlanCard logicPlan={item.analysis_plan} />}
                         <LogicPlanCard logicPlan={item.logic_plan} />
                         <VerificationCard verification={item.verification} />
                         {item.query_tasks?.length > 0 && (
                           <div style={{ marginTop: 12 }}>
-                            <QueryTaskList tasks={item.query_tasks} compact />
+                            <QueryTaskList
+                              tasks={item.query_tasks}
+                              compact
+                              onRetry={item.run_snapshot_loaded && item.analysis_run_id
+                                ? task => handleRetryAnalysisStep(item.analysis_run_id, task)
+                                : null}
+                              onSkip={item.run_snapshot_loaded && item.analysis_run_id
+                                ? task => handleSkipAnalysisStep(item.analysis_run_id, task)
+                                : null}
+                            />
                           </div>
+                        )}
+                        <AgentReportCard
+                          status={item.report_status}
+                          report={item.agent_report}
+                          artifactRefs={item.artifact_refs || []}
+                          verification={item.report_verification}
+                          claims={item.report_claims || []}
+                        />
+                        {item.analysis_status === 'RECOVERY_REQUIRED' && (
+                          <RecoveryRequiredCard
+                            loading={item.resume_loading}
+                            onResume={() => handleResumeAnalysisRun(item.analysis_run_id)}
+                          />
                         )}
                       </div>
                     )}
@@ -1432,8 +2280,11 @@ export default function MainWorkspace({
                   )}
 
                   {(item.sql || Array.isArray(item.data)) && (
-                    <div style={{ marginTop: '12px', width: '100%', minWidth: '600px' }}>
+                    <div id={item.artifact_refs?.[0]?.id ? `artifact-${item.artifact_refs[0].id}` : undefined} style={{ marginTop: '12px', width: '100%', minWidth: '600px', scrollMarginTop: 20 }}>
                       <ResultPanel
+                        artifactId={item.artifact_refs?.[0]?.id}
+                        artifactRowCount={item.artifact_refs?.[0]?.row_count}
+                        hydrateFromArtifact={item.artifact_data_state === 'preview'}
                         sql={item.sql}
                         data={item.data}
                         chartType={isTextOnly ? 'table' : item.chart_suggestion}
@@ -1444,6 +2295,66 @@ export default function MainWorkspace({
                         onPush={() => handleOpenPushModal(item)}
                         msgId={item.id}
                       />
+                      <div style={{ marginTop: 8 }}>
+                        <ArtifactFilterButton
+                          artifactId={item.artifact_refs?.[0]?.id}
+                          onRecompute={handleFilterRecompute}
+                          onApplied={result => setMessages(current => current.map(messageItem => messageItem.id === item.id ? {
+                            ...messageItem,
+                            data: result.rows,
+                            report_status: messageItem.agent_report ? 'stale' : messageItem.report_status,
+                            artifact_refs: result.mode === 'rerun'
+                              ? [{ ...(messageItem.artifact_refs?.[0] || {}), id: result.artifact_id, version: result.version, row_count: result.row_count }, ...(messageItem.artifact_refs || []).slice(1)]
+                              : messageItem.artifact_refs
+                          } : messageItem))}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {item.adaptive_results?.length > 0 && (
+                    <div style={{ marginTop: 14, width: '100%' }}>
+                      <div style={{ marginBottom: 8, fontSize: 13, color: '#8c6d1f' }}>🔎 观察首批结果后自动补充</div>
+                      {item.adaptive_results.map((result, index) => {
+                        const adaptiveArtifactId = result.artifact_ref?.id;
+                        return <div
+                          key={result.id || index}
+                          id={adaptiveArtifactId ? `artifact-${adaptiveArtifactId}` : undefined}
+                          style={{ marginTop: 8, padding: 12, border: '1px solid #ffe58f', borderRadius: 8, background: '#fffef7', scrollMarginTop: 20 }}
+                        >
+                          <div style={{ fontWeight: 600, marginBottom: 3 }}>{result.title || `补充结果 ${index + 1}`}</div>
+                          {result.reason && <div style={{ fontSize: 12, color: '#8c6d1f', marginBottom: 8 }}>{result.reason}</div>}
+                          {result.status === 'failed' ? (
+                            <div style={{ fontSize: 13, color: '#ad6800' }}>{result.message || '补充分析未完成，首批结果不受影响。'}</div>
+                          ) : <>
+                            <ResultPanel
+                              artifactId={adaptiveArtifactId}
+                              artifactRowCount={result.artifact_ref?.row_count}
+                              hydrateFromArtifact={Boolean(adaptiveArtifactId)}
+                              data={result.data || result.data_preview || []}
+                              chartType="table"
+                              canViewSql={false}
+                              canEditSql={false}
+                              msgId={`${item.id}-adaptive-${index}`}
+                            />
+                            <div style={{ marginTop: 8 }}>
+                              <ArtifactFilterButton
+                                artifactId={adaptiveArtifactId}
+                                onRecompute={handleFilterRecompute}
+                                onApplied={filtered => setMessages(current => current.map(messageItem => messageItem.id === item.id ? {
+                                  ...messageItem,
+                                  report_status: messageItem.agent_report ? 'stale' : messageItem.report_status,
+                                  adaptive_results: (messageItem.adaptive_results || []).map(child => child.id === result.id ? {
+                                    ...child,
+                                    data: filtered.rows,
+                                    artifact_ref: filtered.mode === 'rerun' ? { ...child.artifact_ref, id: filtered.artifact_id, version: filtered.version } : child.artifact_ref
+                                  } : child)
+                                } : messageItem))}
+                              />
+                            </div>
+                          </>}
+                        </div>;
+                      })}
                     </div>
                   )}
 
@@ -1499,8 +2410,11 @@ export default function MainWorkspace({
                               />
                             </div>
                           ) : (
-                            <div>
+                            <div id={sub.artifact_id ? `artifact-${sub.artifact_id}` : undefined} style={{ scrollMarginTop: 20 }}>
                             <ResultPanel
+                              artifactId={sub.artifact_id}
+                              artifactRowCount={sub.artifact_ref?.row_count}
+                              hydrateFromArtifact={sub.artifact_data_state === 'preview'}
                               sql={sub.sql}
                               data={sub.data || []}
                               chartType={sub.chart_suggestion === 'table' || !sub.chart_suggestion ? 'table' : sub.chart_suggestion}
@@ -1527,6 +2441,24 @@ export default function MainWorkspace({
                               })}
                               msgId={`${item.id}-sub-${sub.id}`}
                             />
+                            <div style={{ marginTop: 8 }}>
+                              <ArtifactFilterButton
+                                artifactId={sub.artifact_id}
+                                onRecompute={handleFilterRecompute}
+                                onApplied={result => setMessages(current => current.map(messageItem => messageItem.id === item.id ? {
+                                  ...messageItem,
+                                  report_status: messageItem.agent_report ? 'stale' : messageItem.report_status,
+                                  sub_results: (messageItem.sub_results || []).map(child => child.id === sub.id ? {
+                                    ...child,
+                                    data: result.rows,
+                                    artifact_id: result.mode === 'rerun' ? result.artifact_id : child.artifact_id
+                                  } : child),
+                                  artifact_refs: result.mode === 'rerun'
+                                    ? (messageItem.artifact_refs || []).map(ref => ref.id === sub.artifact_id ? { ...ref, id: result.artifact_id, version: result.version, row_count: result.row_count } : ref)
+                                    : messageItem.artifact_refs
+                                } : messageItem))}
+                              />
+                            </div>
                             <LogicPlanCard logicPlan={sub.logic_plan} />
                             <VerificationCard verification={sub.verification} />
                             </div>
@@ -1534,6 +2466,19 @@ export default function MainWorkspace({
                         }))}
                         style={{ background: '#fff', borderRadius: 8 }}
                       />
+                    </div>
+                  )}
+
+                  {item.role === 'system' && item.analysis_run_id && item.artifact_refs?.length > 0 && (
+                    <div style={{ marginTop: 10 }}>
+                      <SaveAnalysisTemplateButton
+                        runId={item.analysis_run_id}
+                        defaultName={item.title ? `${item.title}分析模板` : '可复用分析模板'}
+                        onSaved={template => setMessages(current => current.map(messageItem => messageItem.id === item.id
+                          ? { ...messageItem, saved_template: template }
+                          : messageItem))}
+                      />
+                      {item.saved_template && <Tag color="green" style={{ marginLeft: 8 }}>模板草稿已保存</Tag>}
                     </div>
                   )}
 
@@ -1691,7 +2636,7 @@ export default function MainWorkspace({
                  <Spin size="small" style={{ marginRight: 8 }} />
                  <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
                </div>
-               <InFlightAnalysis stream={streamAnalysisMap[activeSessionId]} />
+               <InFlightAnalysis stream={streamAnalysisMap[activeSessionId]} onInterrupt={handleInterruptAnalysis} />
                <QueryTaskList tasks={queryTaskMap[activeSessionId] || []} />
              </div>
           </div>
@@ -1733,6 +2678,12 @@ export default function MainWorkspace({
 
             {/* 左侧：Token 用量胶囊仪表盘 */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <TemplateLibraryButton
+                currentDb={currentDb}
+                sessionId={activeSessionId}
+                disabled={currentLoading}
+                onRun={(question, runId) => handleSend(question, null, false, runId)}
+              />
               <Tooltip
                 title={
                   <div>

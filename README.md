@@ -40,6 +40,7 @@ uvicorn main:app --reload --port 8080
 
 ```bash
 export SQL_EXECUTOR_MAX_WORKERS=24
+export SOURCE_PREVIEW_MAX_WORKERS=3
 export SQL_EXACT_CACHE_TTL_SEC=1800
 export RAG_SIMILAR_CACHE_TTL_SEC=300
 uvicorn main:app --host 0.0.0.0 --port 8080 --workers 4
@@ -48,6 +49,7 @@ uvicorn main:app --host 0.0.0.0 --port 8080 --workers 4
 | 环境变量 | 说明 |
 |---|---|
 | `SQL_EXECUTOR_MAX_WORKERS` | 单进程 SQL 执行线程池大小 |
+| `SOURCE_PREVIEW_MAX_WORKERS` | 来源预览独立线程池大小，同时也是 SQL 生成前的最大预览来源数 |
 | `SQL_EXACT_CACHE_TTL_SEC` | 相同问题 SQL 缓存时长（秒） |
 | `RAG_SIMILAR_CACHE_TTL_SEC` | 相似问题召回结果缓存时长（秒） |
 

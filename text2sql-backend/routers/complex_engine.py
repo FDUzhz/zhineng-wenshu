@@ -35,6 +35,7 @@ from services.rag_retriever import (
     hybrid_retrieve_rule_docs,
 )
 from core.logging import get_logger
+from services.sql_execution import ExecutionCancelledError
 
 logger = get_logger()
 
@@ -160,7 +161,9 @@ class ComplexQueryEngine:
                  dialect, isolation_customer_id, tenant_id, username,
                  active_db_name, selected_llm_id,
                  sub_task_prompt_base="", planner_llm_client=None,
-                 planner_llm_model: str | None = None):
+                 planner_llm_model: str | None = None,
+                 analysis_run_id: str | None = None,
+                 template_definition: dict | None = None):
         self.tenant_vn = tenant_vn
         self.client = llm_client
         self.model = llm_model
@@ -174,6 +177,8 @@ class ComplexQueryEngine:
         self.active_db_name = active_db_name
         self.selected_llm_id = selected_llm_id
         self.sub_task_prompt_base = sub_task_prompt_base
+        self.analysis_run_id = analysis_run_id
+        self.template_definition = template_definition or {}
         self.token_usage = new_token_usage()
         # 语料缓存：在 run() 生命周期内惰性加载一次，避免每个子任务重复读取
         self._ddl_corpus_cache: list[str] | None = None
@@ -643,6 +648,8 @@ class ComplexQueryEngine:
             forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
             ddl=related_ddl,
             matched_rules=top_rules,
+            cancellation_scope=self.analysis_run_id,
+            cancellation_probe=getattr(self, "_cancellation_probe", None),
         )
 
         elapsed = time.time() - start_time
@@ -843,7 +850,8 @@ class ComplexQueryEngine:
     # =========================================================
 
     def run(self, question: str, context_str: str = "", ddl: str = "",
-            matched_rules_text: str = "", on_progress=None, on_event=None) -> dict:
+            matched_rules_text: str = "", on_progress=None, on_event=None,
+            should_stop=None, on_artifact=None) -> dict:
         """
         执行完整的多智能体管线。
 
@@ -875,11 +883,27 @@ class ComplexQueryEngine:
         pipeline_start = time.time()
         _p = on_progress or (lambda s, m: None)
         _event = on_event or (lambda event_type, payload: None)
+        _artifact = on_artifact or (lambda result: None)
+        _should_stop = should_stop or (lambda: False)
+        self._cancellation_probe = _should_stop
+
+        def _ensure_active():
+            if _should_stop():
+                raise ExecutionCancelledError("分析已由用户中断")
 
         # ① 规划
         logger.info("[Complex] ① 规划阶段: 分析问题复杂度")
         _p("planning", "正在分析问题结构，判断是否需要拆解…")
-        plan_result = self.plan(question, context_str)
+        template_steps = self.template_definition.get("steps") or []
+        if len(template_steps) > 1:
+            plan_result = {
+                "is_complex": True,
+                "reason": "使用已审核模板的多步骤结构，并按本次问题重新解析条件",
+                "estimated_sub_queries": len(template_steps),
+            }
+        else:
+            plan_result = self.plan(question, context_str)
+        _ensure_active()
 
         if not plan_result["is_complex"]:
             logger.info(f"问题为简单问题，降级: {plan_result['reason']}")
@@ -892,7 +916,24 @@ class ComplexQueryEngine:
         # ② 拆解
         logger.info("[Complex] ② 拆解阶段: 将问题分解为子任务")
         _p("decomposing", "正在将问题拆解为独立子查询…")
-        sub_tasks = self.decompose(question, context_str, ddl, matched_rules_text)
+        if len(template_steps) > 1:
+            id_by_key = {
+                str(step.get("logical_key") or index): index
+                for index, step in enumerate(template_steps, start=1)
+            }
+            sub_tasks = [{
+                "id": index,
+                "query": f"{question}\n本步骤重点：{step.get('title') or f'步骤 {index}'}",
+                "title": step.get("title") or f"步骤 {index}",
+                "dependencies": [
+                    id_by_key[str(item)] for item in step.get("dependencies") or []
+                    if str(item) in id_by_key
+                ],
+                "execution": step.get("step_type") if step.get("step_type") in {"sql", "derived"} else "sql",
+            } for index, step in enumerate(template_steps, start=1)]
+        else:
+            sub_tasks = self.decompose(question, context_str, ddl, matched_rules_text)
+        _ensure_active()
         sub_tasks = self._normalize_sub_tasks(sub_tasks)
         logger.info(f"拆解为 {len(sub_tasks)} 个子任务")
         _p("decomposed", f"已拆解为 {len(sub_tasks)} 个子任务：{', '.join(t['title'] for t in sub_tasks)}")
@@ -919,6 +960,7 @@ class ComplexQueryEngine:
         completed = {}
 
         for batch_idx, batch in enumerate(batches):
+            _ensure_active()
             batch_titles = [t["title"] for t in batch]
             logger.info(f"  批次 {batch_idx + 1}/{len(batches)} 开始")
             _p("executing", f"正在执行批次 {batch_idx + 1}/{len(batches)}：{', '.join(batch_titles)}")
@@ -931,30 +973,51 @@ class ComplexQueryEngine:
                     fut_map = {}
                     for t in sql_tasks:
                         dep_context = self._build_dependency_context(t.get("dependencies") or [], completed)
+                        _event("subtask_started", {
+                            "id": t["id"], "title": t.get("title"),
+                            "dependencies": t.get("dependencies") or [], "status": "running",
+                        })
                         fut_map[executor.submit(self.execute_single_sub_task, t, dep_context)] = t
                     for future in concurrent.futures.as_completed(fut_map):
+                        _ensure_active()
                         result = future.result()
                         completed[result["id"]] = result
                         sub_title = result.get("title", "")
+                        artifact_ref = None
                         if result.get("error"):
                             _p("subtask_done", f"子任务「{sub_title}」执行失败：{result['error']}")
                         else:
                             _p("subtask_done", f"子任务「{sub_title}」执行完成")
-                        _event("subtask_result", self._build_public_subtask_event(result))
+                            artifact_ref = _artifact(result)
+                        public_result = self._build_public_subtask_event(result)
+                        if artifact_ref:
+                            public_result["artifact_ref"] = artifact_ref
+                        _event("subtask_result", public_result)
 
             for t in derived_tasks:
+                _ensure_active()
+                _event("subtask_started", {
+                    "id": t["id"], "title": t.get("title"),
+                    "dependencies": t.get("dependencies") or [], "status": "running",
+                })
                 result = self._compute_derived_sub_task(t, completed)
                 completed[result["id"]] = result
                 sub_title = result.get("title", "")
+                artifact_ref = None
                 if result.get("error"):
                     _p("subtask_done", f"子任务「{sub_title}」派生失败：{result['error']}")
                 else:
                     _p("subtask_done", f"子任务「{sub_title}」派生完成")
-                _event("subtask_result", self._build_public_subtask_event(result))
+                    artifact_ref = _artifact(result)
+                public_result = self._build_public_subtask_event(result)
+                if artifact_ref:
+                    public_result["artifact_ref"] = artifact_ref
+                _event("subtask_result", public_result)
 
         all_results = [completed[t["id"]] for t in sub_tasks if t["id"] in completed]
 
         # ⑤ 验证
+        _ensure_active()
         logger.info("[Complex] ⑤ 验证阶段")
         self.verify_and_retry(all_results)
 

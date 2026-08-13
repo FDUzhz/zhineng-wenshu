@@ -11,7 +11,7 @@ API 请求/响应数据模型模块。
 """
 
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # =============================================================================
@@ -171,6 +171,11 @@ class SystemSettingsRequest(BaseModel):
     default_llm_id: Optional[str] = None
     planner_llm_id: Optional[str] = None
     rag_ddl_top_k: Optional[int] = None
+    analysis_run_enabled: Optional[bool] = None
+    analysis_auto_reasoning: Optional[bool] = None
+    analysis_adaptive_followup_enabled: Optional[bool] = None
+    analysis_auto_report_enabled: Optional[bool] = None
+    analysis_templates_enabled: Optional[bool] = None
 
 
 # =============================================================================
@@ -194,6 +199,7 @@ class AskRequest(BaseModel):
     history: list = []
     llm_id: Optional[str] = None
     force_refresh: bool = False
+    analysis_run_id: Optional[str] = None
 
 
 class RunSQLRequest(BaseModel):
@@ -222,9 +228,12 @@ class AnalyzeRequest(BaseModel):
         sub_results: 复杂查询中各子任务的执行结果列表
     """
     query: str
-    data: list = []
+    data: list = Field(default_factory=list)
     llm_id: Optional[str] = None
-    sub_results: Optional[list] = None
+    sub_results: list = Field(default_factory=list)
+    analysis_run_id: Optional[str] = None
+    artifact_ids: list[str] = Field(default_factory=list)
+    automatic: bool = False
 
 
 class AnswerFeedbackRequest(BaseModel):

@@ -1,0 +1,1210 @@
+﻿题号,提问,端到端结论,主原因,原因集合,SQL-LLM评估,结果-LLM评估,Prompt诊断
+Q-003,上个月新增了多少会员？与上上月相比增长了多少？,未通过,其他未通过,其他未通过,部分一致(70分): AI SQL 拆分为两条查询分别计算上月和上上月新增会员数，逻辑基本正确，但存在关键差异：1）第二条查询额外增加了 IsDeleted = 0 条件，而标准 SQL 未过滤删除状态，可能导致结果不一致；2）第一条查询中 CustomerId = 42（数值）与字符串 '42' 混用，虽可能在数据库中隐式转换，但存在类型不一致风险；3）重复写了 CustomerId 条件。,部分一致(80分): AI 成功查询了上月和上上月的新增会员数，数值与标准结果一致；但未能完成增长量计算（因不支持 subtract 操作），需用户手动计算差值。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""fls_firstbuy_member"",
+    ""fls_member_tag"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_member_ownership_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-006,本月活跃会员数是多少？活跃率是多少？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI使用Prompt外表,未评测,未评测,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_integraldetails"",
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_integraldetails"",
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""fls_firstbuy_member"",
+    ""fls_member_tag"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_member_ownership_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""afe_scanqrcode_record""
+  ],
+  ""ai_tables_not_in_prompt"": [
+    ""afe_scanqrcode_record""
+  ],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-008,当前流失会员数是多少？流失率是多少？,AI反问,AI反问,AI反问、RAG召回缺表、AI漏用标准表、AI反问,未评测,未评测,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [],
+  ""prompt_ddl_tables"": [
+    ""afe_activity"",
+    ""afe_activity_award"",
+    ""afe_activity_record"",
+    ""fls_firstbuy_member"",
+    ""fls_gift_expense"",
+    ""fls_member_tag"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_member_ownership_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""afe_scanqrcode_record""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""afe_scanqrcode_record"",
+    ""mka_memberses""
+  ]
+}"
+Q-010,本月复购会员数是多少？复购率是多少？,未通过,其他未通过,其他未通过,部分一致(70分): AI SQL 能正确计算复购会员数，但第二条 SQL 的时间范围与标准不一致，且未用于计算复购率；同时部分冗余条件和类型不一致（CustomerId 字符串 vs 数字）可能影响结果。,部分一致(70分): AI 成功计算出复购会员数（与标准结果一致为0），并额外查询了购买会员总数以支持复购率计算，但未能成功输出复购率（第3个子查询失败）。虽然复购率可通过前两个结果手动计算（0/0 无定义），但未明确给出，故不完全满足用户问题。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""mka_integraldetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity"",
+    ""afe_activity_award"",
+    ""afe_activity_record"",
+    ""fls_firstbuy_member"",
+    ""fls_member_tag"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_member_ownership_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-015,近3个月的首购会员，后续产生二次购买行为的是多少？,未通过,AI使用Prompt外表,AI使用Prompt外表、AI疑似用错表,语义一致(95分): AI SQL 正确识别了近3个月首购会员，并通过两个数据源（积分和活动记录）判断二次购买行为，且确保二次购买时间晚于首次购买时间，逻辑更严谨；标准SQL未显式校验二次购买时间是否在首购之后，可能存在逻辑漏洞。两者在业务语义上等价，AI实现甚至更准确。,"不一致(30分): AI 查询逻辑基本正确，但过滤条件存在关键差异：标准 SQL 使用 toStartOfMonth(subtractMonths(now(), 3)) 作为起始时间，而 AI 使用 subtractMonths(today(), 3)，可能导致首购会员范围不同；此外，AI 在积分表中增加了 IsDeleted IS NULL 条件，而标准仅要求 IsDeleted = 0，扩大了排除范围；最终导致首购会员数（1 vs 4）和二次购买数（0 vs 4）严重偏离。","{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""fls_firstbuy_member"",
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""activity_source"",
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""first_buy"",
+    ""fls_firstbuy_member"",
+    ""integral_source"",
+    ""mka_integraldetails"",
+    ""second_purchase""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity"",
+    ""afe_activity_award"",
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""fls_firstbuy_member"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_memberses""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [
+    ""activity_source"",
+    ""first_buy"",
+    ""integral_source"",
+    ""second_purchase""
+  ],
+  ""ai_tables_not_in_standard_sql"": [
+    ""activity_source"",
+    ""first_buy"",
+    ""integral_source"",
+    ""second_purchase""
+  ],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-016,各标签下分别有多少会员？占总会员比例是多少？,未通过,其他未通过,其他未通过,部分一致(75分): AI SQL 基本逻辑正确，但存在关键过滤条件不一致和冗余连接问题，可能导致结果偏差。,部分一致(85分): AI 查询逻辑基本正确，但过滤条件更严格（如增加了 IsEnabled=1、IsDeleted=0），导致总会员数和各标签会员数略低于标准结果；此外 AI 结果仅返回60行，而标准有102行，可能遗漏部分标签。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""fls_member_tag"",
+    ""fls_tag"",
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""fls_member_tag"",
+    ""fls_tag"",
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_scanqrcode_record"",
+    ""fls_channel_tag"",
+    ""fls_firstbuy_member"",
+    ""fls_member_tag"",
+    ""fls_tag"",
+    ""mka_integraldetails"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-021,本月各门店的积分参与次数和参与人数分别是多少？,未通过,AI使用Prompt外表,AI使用Prompt外表、AI疑似用错表,不一致(30分): AI 使用了错误的核心表（afe_activity_record）来统计积分参与人数，而标准 SQL 基于 mka_integraldetails 表；两者业务语义不一致。,不一致(30分): AI 使用了错误的数据源（afe_activity_record）计算参与人数，与标准SQL使用的 mka_integraldetails 表不一致，导致业务语义不符。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""mka_integraldetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_award"",
+    ""afe_activity_record"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""mka_channelintegraldetails"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_integralruels"",
+    ""mka_memberses"",
+    ""mka_prizes"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [
+    ""afe_activity""
+  ],
+  ""ai_tables_not_in_standard_sql"": [
+    ""afe_activity"",
+    ""afe_activity_record""
+  ],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-025,导购名下各有多少会员？导购拉新排行？,未通过,AI疑似用错表,AI疑似用错表,不一致(40分): AI生成SQL将问题拆分为两个不同业务含义的查询：第一个查的是导购名下总会员数（与标准SQL一致），但第二个查询使用了PullNewPromoterId和拉新状态，属于‘拉新’场景，而原问题并未区分‘名下会员’和‘拉新会员’，标准SQL也未涉及拉新逻辑。因此第二条SQL偏离了用户原始意图。,部分一致(70分): AI 正确回答了‘导购名下各有多少会员’，但‘导购拉新排行’结果为空，可能因数据或逻辑问题未返回有效结果。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""fls_channel_tag"",
+    ""fls_firstbuy_member"",
+    ""fls_gift_expense"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_integralruels"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""mka_promoters""
+  ],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-026,本月各门店的会员积分参与次数和参与人数分别是多少？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(70分): AI SQL 拆分为两个查询分别获取次数和人数，但存在关键差异：1）时间范围过滤不一致（标准用 CreatedTime < 下月月初，AI 用 toDate(CreatedTime) >= 本月月初，可能漏掉月末数据）；2）AI 多加了 IsDeleted = 0 条件而标准 SQL 未包含；3）门店维度不一致（一个用 StoreName，另一个用 StoreId + StoreName），可能导致关联困难；4）缺少所属经销商字段。,部分一致(70分): AI拆分为两个子查询分别统计参与次数和人数，逻辑基本正确，但存在两点问题：1）时间过滤条件不一致（第二个子查询使用 toDate(CreatedTime) 可能导致跨月数据误包含）；2）缺少所属经销商维度，无法与标准结果完全对齐。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_award"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_integralruels"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_prizes"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-027,各门店近 3 个月每月的会员积分参与次数趋势？,未通过,其他未通过,其他未通过,不一致(40分): 时间范围错误且过滤条件不一致，导致业务语义偏差,不一致(20分): AI 查询结果为空，而标准 SQL 返回了7行有效数据；且 AI 错误地排除了 StoreId 为 NULL 的记录，并使用了错误的时间范围（近2个月而非近3个月）。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_integralruels"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-030b,本月各门店动销行为综合汇总（门店/经销商/省份维度）？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI疑似用错表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""bis_store"",
+    ""lgs_clientoutstoreorderdetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""mka_integraldetails"",
+    ""mka_memberses"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_store"",
+    ""lgs_clientoutstoreorderdetails""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""afe_activity"",
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""mka_integraldetails""
+  ]
+}"
+Q-031,本月有扫码动销记录的门店数是多少？占全部门店比例？,未通过,AI疑似用错表,AI疑似用错表、输出字段/指标缺失,部分一致(60分): AI SQL 能分别查出动销门店数和总门店数，但缺少关键过滤条件 IsChannelAwarded = 0，且总门店数查询中 CustomerId 类型不一致（42 vs '42'），可能影响结果准确性。,部分一致(70分): AI 正确计算了动销门店数和总门店数，并给出了占比，但标准 SQL 中的过滤条件包含 IsChannelAwarded = 0，而 AI 的子查询1未包含该条件，可能导致动销门店数不一致；此外，标准结果仅返回动销门店数与经销商数，未涉及总门店数和占比，但用户问题明确要求占比，因此 AI 更贴合用户意图。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record""
+  ],
+  ""ai_tables"": [
+    ""afe_scanqrcode_record"",
+    ""bis_store""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""bis_client"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clients"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_store""
+  ],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-037,近 6 个月每月扫码总次数趋势？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(75分): AI SQL 正确计算了近6个月每月扫码总次数，但时间范围逻辑有偏差：标准SQL从6个月前月初至今（含当前月），而AI SQL使用INTERVAL '5' MONTH导致仅覆盖最近6个自然月（不含当前月完整数据），且冗余重复CustomerId条件。,部分一致(70分): AI 查询逻辑基本正确，但时间范围不完整：标准 SQL 覆盖最近6个月（含当前月前推6个自然月），而 AI 使用了 'today() - 5 MONTH' 且未包含完整6个月数据（仅返回3个月）。此外，月份格式不同但不影响语义。因缺失部分月份数据，无法完整反映趋势。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record""
+  ],
+  ""ai_tables"": [
+    ""afe_scanqrcode_record""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""fls_firstbuy_member"",
+    ""lgs_fakeqrecs"",
+    ""mka_channelintegraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-050,本月积分收入和支出的对比（积分流水汇总）？,未通过,输出字段/指标缺失,输出字段/指标缺失,"部分一致(70分): AI SQL 覆盖了收入和支出的金额与次数，但缺失「获得/消耗积分的会员数」指标；且时间范围在收入查询中错误地使用 addDays(today(),1) 导致仅查到今天而非整月。",部分一致(70分): AI 成功执行了收入和支出两个子查询，覆盖了积分总额与笔数，但缺失会员数维度且第三个对比查询失败；标准 SQL 还包含获得/消耗积分的会员去重统计。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""mka_integraldetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_award"",
+    ""fls_gift_expense"",
+    ""mka_channelintegraldetails"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_integralruels"",
+    ""mka_prizes"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-053,本月各门店的首购会员数和积分参与人数对比？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(70分): AI拆分为两个独立查询分别计算首购会员数和积分参与人数，逻辑基本正确，但存在门店匹配不一致风险：标准SQL通过门店名称（StoreName）左连接对齐数据，而AI使用门店ID（StoreId/CodeStoreId），若两表门店ID与名称映射不一致会导致结果偏差；此外积分参与人数的时间范围上限为today()而非月末，可能少计月末当天部分数据。,部分一致(70分): AI 拆分为两个独立子查询分别统计首购会员数和积分参与人数，逻辑基本正确，但未按门店对齐合并展示对比结果；且时间范围在积分查询中使用了 <= today() 而非 < 下月月初，可能包含未来数据（虽实际无影响），另外缺少所属经销商字段。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""fls_firstbuy_member"",
+    ""mka_integraldetails""
+  ],
+  ""ai_tables"": [
+    ""fls_firstbuy_member"",
+    ""mka_integraldetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_award"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""mka_channelintegraldetails"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_integralruels"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_prizes"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-065,各省份下分别有多少家经销商？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI疑似用错表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""bis_client""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_award"",
+    ""afe_activity_record"",
+    ""bis_client"",
+    ""fls_firstbuy_member"",
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_client""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""mka_memberses""
+  ]
+}"
+Q-066,各城市下分别有多少家门店？,AI反问,AI反问,AI反问、AI漏用标准表、AI反问,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [],
+  ""prompt_ddl_tables"": [
+    ""afe_scanqrcode_record"",
+    ""bis_client"",
+    ""bis_store"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""mka_memberses""
+  ]
+}"
+Q-068,各经销商名下分别有多少家门店？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI疑似用错表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""bis_client"",
+    ""bis_store""
+  ],
+  ""prompt_ddl_tables"": [
+    ""bis_client"",
+    ""bis_store"",
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients"",
+    ""mka_member_different_store_record"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_client"",
+    ""bis_store""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""mka_memberses""
+  ]
+}"
+Q-070,哪些门店至今没有任何会员注册？,未通过,AI使用Prompt外表,AI使用Prompt外表、AI疑似用错表、AI漏用标准表,不一致(40分): AI SQL 使用了错误的核心表（bis_store）且逻辑复杂化，未对齐标准SQL的业务语义；标准SQL基于扫码记录表找无会员门店，而AI试图从门店主表出发并引入额外关联，可能导致结果偏差。,不一致(40分): AI 查询逻辑与标准 SQL 存在关键差异：1）数据源不同，标准使用 afe_scanqrcode_record 表作为门店来源，而 AI 使用 bis_store；2）过滤条件不一致，标准仅考虑 StoreId > 0 且非空的扫码记录中的门店，AI 则基于所有启用状态的门店；3）结果数量相差较大（32 vs 425），说明覆盖范围明显不同。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""bis_store"",
+    ""has_member_stores"",
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_scanqrcode_record"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [
+    ""has_member_stores""
+  ],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_store"",
+    ""has_member_stores""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""afe_scanqrcode_record""
+  ]
+}"
+Q-071,各门店会员数排行,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(60分): AI SQL仅返回了门店会员数降序排行（类似标准SQL第1条），但缺少后10名和各经销商平均会员数统计；且未包含ClientName（经销商）字段，无法体现“各门店”所属经销商维度。,部分一致(75分): AI 查询结果覆盖了用户问题中‘各门店会员数排行’的核心需求，返回了按会员数降序排列的门店列表，且前几名数据与标准 SQL 1 的结果一致。但未提供升序排行（对应标准 SQL 2）和经销商维度的汇总统计（对应标准 SQL 3），信息完整性不足。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-072,近 90 天内有/无扫码行为的门店各有多少？,未通过,AI疑似用错表,AI疑似用错表、AI漏用标准表,不一致(40分): AI SQL 使用了错误的核心门店表 bis_store，而标准 SQL 使用的是 mka_memberses；且 AI 仅统计近90天内有扫码的门店，未考虑历史有扫码但近90天无扫码的门店，导致“无扫码行为”定义错误。,不一致(30分): AI 查询使用了错误的门店数据源（bis_store 而非 mka_memberses），导致无扫码门店数严重偏高（20072 vs 标准61），业务范围不一致。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""afe_scanqrcode_record"",
+    ""bis_store""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""bis_store"",
+    ""lgs_fakeqrecs"",
+    ""mka_channelintegraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_store""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""mka_memberses""
+  ]
+}"
+Q-073,哪些门店存在会员归属变更记录？变更频次最高的门店是哪些？,未通过,AI使用Prompt外表,AI使用Prompt外表、AI疑似用错表、输出字段/指标缺失,不一致(30分): AI SQL 与标准 SQL 在业务逻辑上存在重大偏差：1）标准 SQL 解析 JSON 数组中的多条变更记录（通过 idx 展开），而 AI SQL 假设每行只有一条变更（直接提取 OldStoreName/NewStoreName），会漏掉数组中多个元素的情况；2）标准 SQL 聚合的是「迁入-迁出」门店对的变更次数，AI 第二条 SQL 只统计迁入门店（NewStoreId），忽略迁出维度，且未处理 JSON 大小写兼容问题；3）第一条 AI SQL 查询的是所有涉及变更的门店基础信息，但未体现‘变更记录’的核心是 ownership record 中的变动事件，且过滤条件不一致（如 IsDeleted）。,不一致(30分): AI 查询逻辑与标准 SQL 存在关键差异：1）标准查询基于 JSON 数组展开（最多10项），提取每次变更的迁入/迁出门店并统计组合频次；而 AI 的两个子查询分别从 OldStoreName/NewStoreName 或 NewStoreId 单独提取，未处理 JSON 数组结构，遗漏多条记录场景；2）标准关注‘变更对’（迁出→迁入）的频次，AI 第二个查询仅统计迁入门店次数，语义不一致；3）数据源字段使用不同（如 StoreName vs ChannelValueName），可能导致门店识别错误。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""mka_member_ownership_record""
+  ],
+  ""ai_tables"": [
+    ""bis_store"",
+    ""mka_member_ownership_record"",
+    ""store_names""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_member_ownership_record"",
+    ""mka_memberses"",
+    ""mka_orderchange"",
+    ""mka_orderses"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [
+    ""store_names""
+  ],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_store"",
+    ""store_names""
+  ],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-075,各经销商下门店新增情况,AI反问,AI反问,AI反问、AI漏用标准表、AI反问,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [],
+  ""prompt_ddl_tables"": [
+    ""bis_client"",
+    ""fls_firstbuy_member"",
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients"",
+    ""mka_integraldetails"",
+    ""mka_memberses""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""mka_memberses""
+  ]
+}"
+Q-076,近一年各门店每月新增会员趋势？,未通过,输出字段/指标缺失,输出字段/指标缺失,"部分一致(75分): AI SQL基本覆盖了近一年各门店每月新增会员趋势，但存在关键差异：1）过滤条件中使用了 IsDeleted = 0 和 StoreName 非空，而标准SQL未包含这些条件，可能排除了部分有效数据；2）时间范围逻辑不同：标准SQL从当前月往前推12个完整月（toStartOfMonth(subtractMonths(now(),12))），而AI使用 subtractYears(today(),1) 到 today()，可能导致包含不完整月份或边界不一致；3）缺少 ClientName（所属经销商）字段，无法满足标准SQL中的业务维度展示。","部分一致(80分): AI结果缺少‘门店ID’和‘所属经销商’字段，且时间范围使用 subtractYears(today(),1) 而非标准的 toStartOfMonth(subtractMonths(now(),12))，可能导致包含不完整起始月数据；但核心指标‘每月各门店新增会员数’基本一致，且样例中关键门店如'test刘'的数值匹配。","{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_scanqrcode_record"",
+    ""fls_firstbuy_member"",
+    ""fls_member_tag"",
+    ""mka_clientintegralruels"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-077,按门店统计近 6 个月新增会员数排行？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(70分): AI SQL 缺少所属经销商字段，且时间范围逻辑可能不准确；同时未过滤 StoreId > 0 和 IS NOT NULL 条件。,不一致(60分): AI结果中漠河门店新增会员数为5，而标准结果为6；且AI结果包含门店ID为null的记录，未按要求过滤StoreId>0；缺少‘所属经销商’字段，无法完全对应业务维度。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""mka_memberses""
+  ],
+  ""ai_tables"": [
+    ""mka_memberses""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-F04,各门店的窜货发生情况？异店扫码记录最多的门店是哪些？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(75分): AI SQL 覆盖了两个子问题，但存在关键差异：1）第一条未包含‘所属经销商’字段，信息不全；2）第二条重复写了 CustomerId 条件且逻辑冗余；3）未统计‘涉及会员数’指标，丢失业务维度。,部分一致(85分): AI 正确拆解了两个子问题并分别查询，异店扫码部分与标准结果基本一致；但窜货发生情况未包含‘所属经销商’字段，且未过滤 StoreId IS NOT NULL，导致出现空值门店，影响业务解读。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_member_different_store_record""
+  ],
+  ""ai_tables"": [
+    ""afe_scanqrcode_record"",
+    ""mka_member_different_store_record""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""bis_store"",
+    ""fls_firstbuy_member"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_fakeqrecs"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-S02,本月各经销商的防伪码查询次数汇总？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_clients"",
+    ""lgs_fakeqrecs""
+  ],
+  ""ai_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_scanqrcode_record"",
+    ""fls_firstbuy_member"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_fakeqrecs"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clients""
+  ]
+}"
+Q-S03,本月超次查询的防伪码有多少？涉及哪些产品和经销商？,未通过,其他未通过,其他未通过,"部分一致(65分): AI SQL 能部分回答用户问题，但存在关键缺陷：1）第二条 SQL 的时间范围错误（用了 addDays(today(),1) 而非下月月初），导致数据范围不准确；2）未按产品和经销商分别聚合统计超次码数和次数，仅列出明细，无法体现“涉及哪些产品和经销商”的分布情况。","部分一致(70分): AI 正确统计了本月超次查询的防伪码数量，但第二个子查询在时间范围上错误地使用了 addDays(today(), 1) 而非月末，且未按产品和经销商分别聚合统计，仅返回明细（虽无数据但逻辑不完整）。","{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""ai_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_scanqrcode_record"",
+    ""bis_client"",
+    ""lgs_allocationdetails"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""lgs_fakeqrecs"",
+    ""lgs_outstoredetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-S04,本月异常查询记录有多少？异常类型分布如何？,AI失败(复杂模式无数据),AI失败(复杂模式无数据),AI失败(复杂模式无数据),未评测,未评测,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""ai_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_award"",
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""bis_client"",
+    ""bis_store"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_fakeqrecs"",
+    ""lgs_outstoredetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_orderchange"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-S05,当前处于冻结状态的防伪码有多少？按产品/经销商分布如何？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(70分): AI SQL 合并了三个查询，但丢失了部分关键信息：1）未统计“冻结查询总次数”等汇总指标；2）经销商分布未过滤 FClientCode IS NOT NULL，可能包含空值干扰；3）产品/经销商分布缺少各自维度的查询次数统计；4）CustomerId 条件重复且类型混用（数字与字符串）。,部分一致(85分): AI结果正确给出了总冻结码数（206）和经销商分布的部分Top数据，但未完整呈现产品维度的分布情况（仅混在union中且未明确区分），且缺少标准SQL中的“涉及产品数/经销商数”等汇总指标。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""ai_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""fls_firstbuy_member"",
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_fakeqrecs"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-S06,近 6 个月每月防伪码查询总次数趋势？,未通过,输出字段/指标缺失,输出字段/指标缺失,部分一致(70分): AI SQL 正确返回了近6个月每月的防伪码查询总次数趋势，满足用户核心需求；但存在冗余条件（CustomerId 重复过滤）、未使用 toStartOfMonth 导致月份边界可能不一致、且缺少标准 SQL 中的其他辅助指标（虽非用户直接要求，但不影响主问题）。主要问题是 CustomerId 类型不一致（数值 vs 字符串）可能影响结果。,不一致(40分): AI 查询结果中1月查询次数为2，与标准结果中的18严重不符，存在数据源或过滤条件错误；虽趋势方向一致，但关键数值错误导致结论不可靠。,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""ai_tables"": [
+    ""lgs_fakeqrecs""
+  ],
+  ""prompt_ddl_tables"": [
+    ""afe_activity_record"",
+    ""afe_scanqrcode_record"",
+    ""fls_firstbuy_member"",
+    ""lgs_fakeqrecs"",
+    ""mka_channelintegraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_memberses"",
+    ""mka_promoters""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-W01,各经销商本月入库、出库、调拨、退货数量汇总？,未通过,AI漏用标准表,AI漏用标准表、输出字段/指标缺失,不一致(40分): AI生成SQL在多个关键维度存在偏差：1）未关联经销商主表（lgs_clients），导致无法获取所属省份且可能包含非一级经销商；2）出库查询使用ParentCode而非ClientCode，逻辑错误；3）调拨查询用ClientId而非OutClientCode，且字段不一致；4）时间范围部分使用<=today()而非月末，口径不统一；5）缺少对ParentId=0（一级经销商）的过滤。,不一致(40分): AI子查询在数据源关联、维度字段和过滤条件上存在多处不一致，无法保证汇总结果与标准SQL语义等价。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 4,
+  ""matched_rules_count"": 12,
+  ""standard_tables"": [
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables"": [
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""bis_client"",
+    ""fls_firstbuy_member"",
+    ""lgs_allocationdetails"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients"",
+    ""lgs_clientstock"",
+    ""lgs_outstoredetails"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clients""
+  ]
+}"
+Q-W02,各分销商本月入库、出库、调拨、退货数量汇总？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI使用Prompt外表、AI疑似用错表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables"": [
+    ""distributor_codes"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock""
+  ],
+  ""prompt_ddl_tables"": [
+    ""lgs_allocationdetails"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""lgs_outstoredetails"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clientallocationdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [
+    ""distributor_codes""
+  ],
+  ""ai_tables_not_in_standard_sql"": [
+    ""distributor_codes"",
+    ""lgs_clientstock""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clientallocationdetails"",
+    ""lgs_clients""
+  ]
+}"
+Q-W04,本月各仓库的调拨次数和调拨数量？调拨方向如何？,未通过,其他未通过,其他未通过,不一致(40分): AI SQL 拆分为调入和调出两个方向，但丢失了调拨方向的完整配对信息（无法看出从哪个仓到哪个仓），且调入查询错误地将接收方作为唯一维度聚合，忽略了发出方；同时调出查询的时间范围错误地用了 <= today() 而非 < 下月月初，可能导致包含未来数据（若 BillDate 非严格当日）。,不一致(30分): AI 拆分为调入和调出两个单向汇总，但丢失了调拨方向（即发出仓→接收仓）的配对关系，无法回答‘调拨方向如何’；且标准查询按调拨单明细聚合（含双向仓库编码+名称），而 AI 结果仅分别统计调入/调出总量，维度不匹配。,"{
+  ""mode"": ""complex"",
+  ""prompt_count"": 2,
+  ""matched_rules_count"": 6,
+  ""standard_tables"": [
+    ""lgs_allocationdetails""
+  ],
+  ""ai_tables"": [
+    ""lgs_allocationdetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""lgs_allocationdetails"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""lgs_outstoredetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record""
+  ],
+  ""missing_standard_tables_in_prompt"": [],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": []
+}"
+Q-W05,本月各经销商的退货次数和退货数量排行？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables"": [
+    ""lgs_clientexitstoreorderdetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_member_different_store_record"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clients""
+  ]
+}"
+Q-W06,各经销商的退货率排行？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI使用Prompt外表、AI疑似用错表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables"": [
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""month_start"",
+    ""return_qty"",
+    ""sale_qty""
+  ],
+  ""prompt_ddl_tables"": [
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [
+    ""month_start"",
+    ""return_qty"",
+    ""sale_qty""
+  ],
+  ""ai_tables_not_in_standard_sql"": [
+    ""lgs_clientstock"",
+    ""month_start"",
+    ""return_qty"",
+    ""sale_qty""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ]
+}"
+Q-W07,哪些经销商超过 30 天没有出库记录（滞销预警）？,基准SQL失败,基准SQL失败,基准SQL失败、RAG召回缺表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables"": [
+    ""lgs_clientoutstoreorderdetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""lgs_outstoredetails"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clients""
+  ]
+}"
+Q-W08,哪些经销商本月库存净增量最高？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_clients"",
+    ""lgs_clientstock""
+  ],
+  ""ai_tables"": [
+    ""lgs_clientstock""
+  ],
+  ""prompt_ddl_tables"": [
+    ""lgs_allocationdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""mka_channelintegraldetails"",
+    ""mka_integraldetails"",
+    ""mka_promoters"",
+    ""mka_storeintegraldetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clients""
+  ]
+}"
+Q-W09,各省份经销商的出库总量分布？,RAG召回缺表,RAG召回缺表,RAG召回缺表、AI疑似用错表、AI漏用标准表,未评测,未评测,"{
+  ""mode"": ""simple"",
+  ""prompt_count"": 1,
+  ""matched_rules_count"": 8,
+  ""standard_tables"": [
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clients""
+  ],
+  ""ai_tables"": [
+    ""bis_client"",
+    ""lgs_clientoutstoreorderdetails""
+  ],
+  ""prompt_ddl_tables"": [
+    ""bis_client"",
+    ""lgs_allocationdetails"",
+    ""lgs_client_instoreorderdetails"",
+    ""lgs_clientallocationdetails"",
+    ""lgs_clientexitstoreorderdetails"",
+    ""lgs_clientoutstoreorderdetails"",
+    ""lgs_clientstock"",
+    ""lgs_outstoredetails""
+  ],
+  ""missing_standard_tables_in_prompt"": [
+    ""lgs_clients""
+  ],
+  ""ai_tables_not_in_prompt"": [],
+  ""ai_tables_not_in_standard_sql"": [
+    ""bis_client""
+  ],
+  ""standard_tables_not_in_ai_sql"": [
+    ""lgs_clients""
+  ]
+}"

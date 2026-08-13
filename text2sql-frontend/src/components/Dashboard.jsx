@@ -14,7 +14,7 @@
  * 和影子快照缓存（widget_{widgetId}）。当用户断开实时联动时，
  * 快照缓存保留当前缩放位置，防止退回后坐标重置。
  */
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useId, useRef } from 'react';
 import { Table, Card, Button, Empty, Tabs, Modal, List, message, Tag, Space, Tooltip } from 'antd';
 import {
   DeleteOutlined, PrinterOutlined, AppstoreAddOutlined,
@@ -47,7 +47,7 @@ const GridLayout = ReactGridLayout.default || ReactGridLayout;
 const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
   const chartRef = useRef(null);
   const containerRef = useRef(null);
-  const instanceId = useRef(Math.random().toString(36).substring(2, 9)).current;
+  const instanceId = useId();
 
   // ResizeObserver 监听容器尺寸变化，驱动 ECharts 自适应重绘
   useEffect(() => {
@@ -112,7 +112,7 @@ const AutoResizeChart = ({ option, cacheKey, backupCacheKey }) => {
         }, 50);
       }
     }
-  }, [cacheKey, option]);
+  }, [backupCacheKey, cacheKey, option]);
 
   return (
     <div

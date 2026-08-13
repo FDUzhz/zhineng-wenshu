@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     # ---- 安全 ----
     # JWT 签名密钥：生产环境务必通过环境变量覆盖此默认值
     jwt_secret_key: str = "super-secret-saas-key-change-this-in-production"
+    # Dedicated key material for encrypted analysis metadata. Production should
+    # set this independently so JWT rotation does not invalidate stored names.
+    analysis_metadata_encryption_key: str = ""
     jwt_expire_minutes: int = 60 * 24  # Token 有效期，默认 24 小时
 
     # ---- 数据库 ----

@@ -13,10 +13,13 @@
 """
 
 import time
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
+from fastapi.responses import PlainTextResponse
+from sqlalchemy import text
 
 from core.db import SessionLocal
 from core.state import app_state
+from services.analysis.telemetry import prometheus_lines
 
 router = APIRouter()
 
@@ -75,6 +78,23 @@ def record_llm_error(model: str):
     _metrics_store["llm_call_errors_total"][model] = _metrics_store["llm_call_errors_total"].get(model, 0) + 1
 
 
+@router.get("/api/health/live")
+def liveness_check():
+    """Cheap process liveness probe; never calls the database or LLM."""
+    return {"status": "alive"}
+
+
+@router.get("/api/health/ready")
+def readiness_check():
+    """Load-balancer readiness probe limited to the required database."""
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+        return {"status": "ready", "checks": {"database": "ok"}}
+    except Exception:
+        return PlainTextResponse("database unavailable", status_code=503)
+
+
 @router.get("/api/health")
 def health_check():
     """
@@ -89,7 +109,7 @@ def health_check():
     db_ok = False
     try:
         db = SessionLocal()
-        db.execute("SELECT 1")
+        db.execute(text("SELECT 1"))
         db.close()
         db_ok = True
     except Exception:
@@ -166,4 +186,5 @@ def get_metrics():
     for model, count in _metrics_store["llm_call_errors_total"].items():
         lines.append(f'llm_call_errors_total{{model="{model}"}} {count} {now_ms}')
 
-    return lines
+    lines.extend(prometheus_lines(now_ms))
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

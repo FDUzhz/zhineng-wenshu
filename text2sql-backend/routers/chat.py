@@ -12,7 +12,7 @@ SQL 生成与问答核心路由模块。
 - 复杂问题委派：将复杂问题路由到 complex_engine 的多智能体管线
 """
 
-import re, json, random, os, asyncio
+import re, json, random, os, asyncio, uuid
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -24,10 +24,36 @@ import tiktoken
 
 from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshSuggestionsRequest, ExtractRuleRequest, AnswerFeedbackRequest
 from core.state import app_state
-from core.config import DATA_DIR, get_default_tenant_settings
+from core.config import DATA_DIR, get_default_tenant_settings, get_effective_tenant_settings
+from core.logging import get_logger
 from core.security import get_current_user
 from core.vanna_custom import normalize_customer_id
 from services.context_gate import compact_history_for_context_gate, should_use_conversation_context
+from services.analysis_formatter import build_analysis_prompt
+from services.analysis.legacy_bridge import (
+    complete_run,
+    is_run_interrupted,
+    mark_run_status,
+    mark_source_preview,
+    persist_adaptive_step,
+    persist_pipeline_event,
+    reconcile_sources,
+    record_artifact,
+    record_sources,
+)
+from services.analysis.source_discovery import discover_sources_from_ddl
+from services.analysis.source_preview import build_source_preview_spec, mask_source_preview_rows
+from services.analysis.source_selection import (
+    enrich_source_candidates,
+    select_relevant_sources_fast,
+    sources_for_sql,
+    tables_used_by_sql,
+)
+from services.analysis.adaptive_loop import build_full_count_query, execute_derived_followup, plan_followup
+from services.analysis.evidence import resolve_numeric_evidence
+from services.analysis.report_verifier import build_four_layer_verification
+from services.analysis.lease import release_run_lease, renew_run_lease, try_acquire_run_lease
+from services.analysis.telemetry import increment, observe
 from services.query_context import QueryContext, QueryTrace, RetrievedContext
 from services.sql_execution import execute_sql_with_timeout
 from services.rag_retriever import (
@@ -48,8 +74,9 @@ from services.rag_retriever import (
     hybrid_retrieve_rule_docs,
 )
 
-from core.db import get_db
-from core.models import Tenant
+from core.db import SessionLocal, get_db
+from core.models import AnalysisTemplateVersion, InsightReport, ResultArtifact, Tenant
+from repositories.analysis import append_event, get_owned_run, new_id
 
 import sqlglot
 from sqlglot import exp
@@ -64,6 +91,7 @@ import datetime
 
 QA_LOG_DB = os.path.join(DATA_DIR, "qa_audit_log.db")
 SQL_FAILURE_LOG_FILE = os.path.join(DATA_DIR, "sql_failure_samples.jsonl")
+logger = get_logger(component="chat")
 
 
 def get_token_count(text: str, model="gpt-3.5-turbo"):
@@ -83,10 +111,20 @@ def get_token_count(text: str, model="gpt-3.5-turbo"):
     if not text:
         return 0
     try:
-        encoding = tiktoken.encoding_for_model(model)
-    except KeyError:
-        encoding = tiktoken.get_encoding("cl100k_base")
-    return len(encoding.encode(str(text)))
+        try:
+            encoding = tiktoken.encoding_for_model(model)
+        except KeyError:
+            encoding = tiktoken.get_encoding("cl100k_base")
+        return len(encoding.encode(str(text)))
+    except Exception:
+        # Token accounting is observability only. A first-time tiktoken model
+        # cache miss must never turn a successful query into a network failure.
+        # This conservative bilingual approximation is explicitly marked as
+        # estimated by callers when provider usage is unavailable.
+        raw = str(text)
+        cjk = len(re.findall(r"[\u3400-\u9fff]", raw))
+        other = max(0, len(raw) - cjk)
+        return cjk + max(1, (other + 3) // 4)
 
 
 def _as_int_token(value) -> int | None:
@@ -459,6 +497,9 @@ feedback_lock = Lock()
 # SQL 执行线程池：用于在后台线程中执行阻塞的 SQL 查询，避免阻塞事件循环
 SQL_EXECUTOR_MAX_WORKERS = int(os.getenv("SQL_EXECUTOR_MAX_WORKERS", "24"))
 SQL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=SQL_EXECUTOR_MAX_WORKERS)
+# Source previews must never queue ahead of the user's primary SQL.
+SOURCE_PREVIEW_MAX_WORKERS = int(os.getenv("SOURCE_PREVIEW_MAX_WORKERS", "3"))
+SOURCE_PREVIEW_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=SOURCE_PREVIEW_MAX_WORKERS)
 
 # 规则表名强校验开关：启用后 AI 的 SQL 必须包含业务规则中"必须/只能"使用的表
 ENABLE_RULE_STRICT_TABLE_CHECK = os.getenv("ENABLE_RULE_STRICT_TABLE_CHECK", "false").lower() == "true"
@@ -1448,6 +1489,8 @@ def run_sql_generation_pipeline(
     ddl: str | None = None,
     matched_rules: list[str] | None = None,
     on_progress=None,
+    cancellation_scope: str | None = None,
+    cancellation_probe=None,
 ) -> dict:
     """
     核心 SQL 生成管线：多轮 LLM 调用 → think 标签提取 → SQL 提取
@@ -1851,6 +1894,8 @@ def run_sql_generation_pipeline(
                 safe_sql,
                 timeout_sec,
                 SQL_EXECUTOR,
+                cancellation_scope=cancellation_scope,
+                cancellation_probe=cancellation_probe,
             )
             record_timing(
                 "pipeline.execute_sql",
@@ -1956,8 +2001,31 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
     通过 SSE (Server-Sent Events) 流式返回进度和最终结果。
     """
     queue = asyncio.Queue()
+    pending_source_previews: list[tuple[asyncio.Task, str, str]] = []
     loop = asyncio.get_event_loop()
     can_view_sql_payload = False
+    can_preview_sources = False
+    lease_owner = f"pid-{os.getpid()}:{uuid.uuid4().hex}"
+    lease_renew_lock = Lock()
+    last_lease_renewal = 0.0
+
+    def renew_execution_lease(force: bool = False):
+        nonlocal last_lease_renewal
+        if not request.analysis_run_id:
+            return
+        now = time.monotonic()
+        if not force and now - last_lease_renewal < 10:
+            return
+        with lease_renew_lock:
+            now = time.monotonic()
+            if not force and now - last_lease_renewal < 10:
+                return
+            lease_db = SessionLocal()
+            try:
+                if renew_run_lease(lease_db, request.analysis_run_id, lease_owner):
+                    last_lease_renewal = now
+            finally:
+                lease_db.close()
 
     def public_result_payload(payload: dict) -> dict:
         """Keep operational internals out of normal-user SSE/history payloads."""
@@ -1992,6 +2060,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         通过 loop.call_soon_threadsafe 将回调调度到事件循环线程，
         避免跨线程直接操作 asyncio.Queue 的线程安全问题。
         """
+        renew_execution_lease()
         loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "stage": stage, "msg": msg})
         loop.call_soon_threadsafe(queue.put_nowait, {"type": "task", "stage": stage, "status": "running", "msg": msg})
 
@@ -2002,12 +2071,14 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         立即将进度事件推入队列并让出控制权，
         确保 SSE 消费者能立即收到数据。
         """
+        renew_execution_lease()
         queue.put_nowait({"type": "progress", "stage": stage, "msg": msg})
         queue.put_nowait({"type": "task", "stage": stage, "status": "running", "msg": msg})
         await asyncio.sleep(0)
 
     async def emit_task(stage, status, msg=None, detail=None):
         """推送结构化任务状态，供前端任务清单展示。"""
+        renew_execution_lease()
         queue.put_nowait({
             "type": "task",
             "stage": stage,
@@ -2019,15 +2090,87 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
     async def emit_done(data):
         """推送最终结果事件。"""
+        # Preview starts before SQL generation but is optional. Never delay the
+        # terminal answer for it; completed previews persist independently.
+        artifact_refs = list(data.get("artifact_refs") or [])
+        known_artifact_ids = {item.get("id") for item in artifact_refs if isinstance(item, dict)}
+
+        def add_artifact_ref(artifact):
+            if artifact and artifact.get("id") not in known_artifact_ids:
+                artifact_refs.append(artifact)
+                known_artifact_ids.add(artifact.get("id"))
+        tenant_value = str(current_user.get("tenant_id") or "")
+        username_value = str(current_user.get("username") or current_user.get("sub") or "")
+        if isinstance(data.get("data"), list):
+            artifact = record_artifact(
+                request.analysis_run_id,
+                tenant_value,
+                username_value,
+                title=data.get("title") or "查询结果",
+                data=data.get("data"),
+                query_sql=data.get("sql"),
+                step_logical_key="simple:query",
+                is_truncated=bool(data.get("verification", {}).get("is_truncated")),
+            )
+            add_artifact_ref(artifact)
+        public_sub_results = []
+        for sub_result in data.get("sub_results") or []:
+            public_sub_result = dict(sub_result) if isinstance(sub_result, dict) else sub_result
+            if isinstance(sub_result, dict) and isinstance(sub_result.get("data"), list):
+                artifact = record_artifact(
+                    request.analysis_run_id,
+                    tenant_value,
+                    username_value,
+                    title=sub_result.get("title") or f"分析结果 {sub_result.get('id', '')}",
+                    data=sub_result.get("data"),
+                    query_sql=sub_result.get("sql"),
+                    step_logical_key=f"subtask:{sub_result.get('id')}",
+                    artifact_type="derived" if sub_result.get("execution") == "derived" else "table",
+                )
+                add_artifact_ref(artifact)
+                if artifact:
+                    public_sub_result["artifact_ref"] = artifact
+                    public_sub_result["artifact_id"] = artifact.get("id")
+                    # Durable runs expose rows through the paged artifact API.
+                    # Keep only a bounded first paint in the terminal SSE event.
+                    public_sub_result["data_preview"] = (sub_result.get("data") or [])[:20]
+                    public_sub_result.pop("data", None)
+            public_sub_results.append(public_sub_result)
+        if "sub_results" in data:
+            data = {**data, "sub_results": public_sub_results}
+        if artifact_refs:
+            data = {**data, "analysis_run_id": request.analysis_run_id, "artifact_refs": artifact_refs}
         queue.put_nowait({"type": "done", "data": public_result_payload(data)})
+        complete_run(
+            request.analysis_run_id,
+            str(current_user.get("tenant_id") or ""),
+            str(current_user.get("username") or current_user.get("sub") or ""),
+            "分析已完成，结果已经就绪。",
+        )
         await asyncio.sleep(0)
 
     async def emit_analysis_event(event_type: str, data: dict):
         """Push non-terminal user-facing analysis events."""
+        renew_execution_lease()
+        persist_pipeline_event(
+            request.analysis_run_id,
+            str(current_user.get("tenant_id") or ""),
+            str(current_user.get("username") or current_user.get("sub") or ""),
+            event_type,
+            data,
+        )
         queue.put_nowait({"type": event_type, "data": data})
         await asyncio.sleep(0)
 
     def emit_analysis_event_threadsafe(event_type: str, data: dict):
+        renew_execution_lease()
+        persist_pipeline_event(
+            request.analysis_run_id,
+            str(current_user.get("tenant_id") or ""),
+            str(current_user.get("username") or current_user.get("sub") or ""),
+            event_type,
+            data,
+        )
         loop.call_soon_threadsafe(queue.put_nowait, {"type": event_type, "data": data})
 
     async def emit_error(msg):
@@ -2036,10 +2179,11 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         await asyncio.sleep(0)
 
     async def _run_impl():
-        nonlocal can_view_sql_payload
+        nonlocal can_view_sql_payload, can_preview_sources
         request_start_time = time.time()
         matched_rule_docs = []
         similar_items = []
+        adaptive_results = []
         sql_generation_prompt = ""
         query_trace = QueryTrace()
 
@@ -2055,10 +2199,57 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         tenant_id = current_user["tenant_id"]
         username = current_user["username"]
 
+        if request.analysis_run_id:
+            lease_db = SessionLocal()
+            try:
+                acquired = try_acquire_run_lease(
+                    lease_db, request.analysis_run_id, lease_owner, ttl_seconds=45
+                )
+            finally:
+                lease_db.close()
+            if not acquired:
+                await emit_error("该分析任务已在另一个执行器中运行，请查看当前进度，避免重复执行。")
+                return
+
         # ---- 获取租户配置 ----
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-        tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
-        can_view_sql_payload = "view_sql" in (tenant_settings.get("rbac_policies", {}).get(current_user.get("role", ""), []))
+        tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+        template_definition = None
+        template_guidance = ""
+        active_run = get_owned_run(db, request.analysis_run_id, tenant_id, username) if request.analysis_run_id else None
+        if active_run and active_run.template_version_id:
+            template_version = db.query(AnalysisTemplateVersion).filter(
+                AnalysisTemplateVersion.id == active_run.template_version_id
+            ).first()
+            if template_version:
+                template_definition = template_version.definition or {}
+                template_titles = [
+                    str(step.get("title") or "分析步骤")
+                    for step in template_definition.get("steps") or []
+                ]
+                if template_titles:
+                    template_guidance = (
+                        "\n【已审核模板的结构参考】\n"
+                        f"建议覆盖这些业务步骤：{'、'.join(template_titles)}。"
+                        "必须使用本次问题中的时间、范围和业务条件，禁止沿用模板来源运行的具体值。\n"
+                    )
+        role_policies = tenant_settings.get("rbac_policies", {}).get(current_user.get("role", ""), [])
+        can_view_sql_payload = "view_sql" in role_policies
+        can_preview_sources = (
+            "view_source_preview" in role_policies
+            or can_view_sql_payload
+            or (
+                tenant_settings.get("analysis_source_preview_for_analysts", True)
+                and "ai_analysis" in role_policies
+            )
+        )
+        mark_run_status(
+            request.analysis_run_id,
+            tenant_id,
+            username,
+            "DISCOVERING_SOURCES",
+            "正在识别与问题相关的数据来源…",
+        )
         rag_ddl_top_k = max(1, min(int(tenant_settings.get("rag_ddl_top_k", 8)), 20))
 
         saved_llms = tenant_settings.get("saved_llms", [])
@@ -2596,6 +2787,195 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 },
             )
 
+            rag_source_candidates = discover_sources_from_ddl(
+                related_ddl or "",
+                can_view_physical=can_view_sql_payload,
+            )
+            all_source_candidates = enrich_source_candidates(
+                related_ddl or "", rag_source_candidates, active_db_type,
+            )
+            await emit_progress(
+                "selecting_sources",
+                f"RAG 已找到 {len(all_source_candidates)} 个候选来源，正在快速准备数据预览…",
+            )
+            source_selection_start = time.time()
+            source_candidates = select_relevant_sources_fast(
+                candidates=all_source_candidates,
+                forced_tables=forced_table_candidates,
+                forbidden_tables=forbidden_table_candidates,
+                max_sources=SOURCE_PREVIEW_MAX_WORKERS,
+            )
+            query_trace.add("sources_selected", {
+                "rag_candidate_count": len(all_source_candidates),
+                "selected_count": len(source_candidates),
+                "selected_keys": [item.get("source_key") for item in source_candidates],
+                "selection_mode": "rag_fast_path",
+                "elapsed_ms": _elapsed_ms(source_selection_start),
+            })
+            if not can_preview_sources:
+                for candidate in source_candidates:
+                    candidate["preview_status"] = "restricted"
+            public_sources = record_sources(
+                request.analysis_run_id,
+                tenant_id,
+                username,
+                source_candidates,
+            )
+            await emit_analysis_event("sources_discovered", {
+                "run_id": request.analysis_run_id,
+                "sources": public_sources,
+                "non_blocking": True,
+                "message": f"已从 {len(all_source_candidates)} 个 RAG 候选中快速选出 {len(public_sources)} 个预览来源，SQL 生成后会再核对实际取数来源。",
+            })
+
+            async def prepare_source_preview(candidate: dict, public_source: dict):
+                source_id = public_source.get("id")
+                if not source_id or not can_preview_sources:
+                    return
+                preview_start = time.time()
+                spec = build_source_preview_spec(
+                    related_ddl or "",
+                    candidate.get("internal_physical_name") or candidate.get("source_key") or "",
+                    active_db_type,
+                    normalized_customer_id,
+                    max_columns=8,
+                    max_rows=20,
+                )
+                if not spec:
+                    elapsed_ms = _elapsed_ms(preview_start)
+                    mark_source_preview(
+                        request.analysis_run_id,
+                        tenant_id,
+                        username,
+                        source_id,
+                        status="failed",
+                        message="该来源暂时无法生成安全预览，不影响主分析。",
+                    )
+                    query_trace.add("source_preview_failed", {
+                        "source_id": source_id,
+                        "reason": "safe_preview_spec_unavailable",
+                        "source_type": candidate.get("source_type"),
+                        "elapsed_ms": elapsed_ms,
+                    })
+                    logger.warning(
+                        "source_preview_spec_unavailable",
+                        source_id=source_id,
+                        source_type=candidate.get("source_type"),
+                        dialect=active_db_type,
+                        elapsed_ms=elapsed_ms,
+                    )
+                    await emit_analysis_event("source_preview_ready", {
+                        "source_id": source_id,
+                        "preview_status": "failed",
+                        "message": "该来源暂时无法生成安全预览，不影响主分析。",
+                    })
+                    return
+                try:
+                    df_preview = await asyncio.to_thread(
+                        execute_sql_with_timeout,
+                        tenant_vn,
+                        spec.sql,
+                        min(float(tenant_settings.get("timeout", 30)), 10.0),
+                        SOURCE_PREVIEW_EXECUTOR,
+                        request.analysis_run_id,
+                        lambda: is_run_interrupted(request.analysis_run_id, tenant_id, username),
+                    )
+                    preview_rows = mask_source_preview_rows(
+                        dataframe_to_json_records(df_preview),
+                        can_view_sensitive="view_sensitive_preview" in role_policies,
+                    )
+                    artifact = record_artifact(
+                        request.analysis_run_id,
+                        tenant_id,
+                        username,
+                        title=f"{public_source.get('display_name', '关联数据')}预览",
+                        data=preview_rows,
+                        artifact_type="source_preview",
+                        query_sql=spec.sql,
+                        source_snapshot={"source_id": source_id, "preview": True},
+                    )
+                    if not artifact:
+                        return
+                    mark_source_preview(
+                        request.analysis_run_id,
+                        tenant_id,
+                        username,
+                        source_id,
+                        status="ready",
+                        artifact_id=artifact["id"],
+                        message="关联数据预览已就绪。",
+                    )
+                    await emit_analysis_event("source_preview_ready", {
+                        "source_id": source_id,
+                        "preview_status": "ready",
+                        "artifact": artifact,
+                    })
+                    query_trace.add("source_preview_ready", {
+                        "source_id": source_id,
+                        "row_count": len(preview_rows),
+                        "elapsed_ms": _elapsed_ms(preview_start),
+                    })
+                except Exception as preview_error:
+                    elapsed_ms = _elapsed_ms(preview_start)
+                    mark_source_preview(
+                        request.analysis_run_id,
+                        tenant_id,
+                        username,
+                        source_id,
+                        status="failed",
+                        message="该来源预览暂不可用，不影响主分析继续执行。",
+                    )
+                    await emit_analysis_event("source_preview_ready", {
+                        "source_id": source_id,
+                        "preview_status": "failed",
+                        "message": "该来源预览暂不可用，不影响主分析。",
+                    })
+                    query_trace.add("source_preview_failed", {
+                        "source_id": source_id,
+                        "reason": type(preview_error).__name__,
+                        "error": str(preview_error)[:300],
+                        "elapsed_ms": elapsed_ms,
+                    })
+                    logger.warning(
+                        "source_preview_failed",
+                        source_id=source_id,
+                        source_type=candidate.get("source_type"),
+                        dialect=active_db_type,
+                        error_type=type(preview_error).__name__,
+                        error=str(preview_error)[:500],
+                        elapsed_ms=elapsed_ms,
+                    )
+
+            previewed_source_keys = set()
+            for candidate, public_source in zip(source_candidates, public_sources):
+                previewed_source_keys.add(str(candidate.get("source_key") or "").lower())
+                task = asyncio.create_task(prepare_source_preview(candidate, public_source))
+                pending_source_previews.append((
+                    task,
+                    str(public_source.get("id") or ""),
+                    str(candidate.get("source_key") or "").lower(),
+                ))
+            mark_run_status(
+                request.analysis_run_id,
+                tenant_id,
+                username,
+                "PLANNING",
+                "相关数据来源已展示，正在自动规划分析步骤…",
+            )
+
+            if is_run_interrupted(request.analysis_run_id, tenant_id, username):
+                await emit_done(add_total_elapsed({
+                    "title": "已中断后续分析",
+                    "message": "已按您的要求停止后续查询；当前已完成结果仍会保留。",
+                    "data": [],
+                    "chart_suggestion": "text_only",
+                    "suggestions": [],
+                    "interrupted": True,
+                    "analysis_run_id": request.analysis_run_id,
+                    "token_usage": {"user": user_bubble_tokens, "ai": 0},
+                }))
+                return
+
             if not related_ddl:
                 retrieved_context.confidence = estimate_retrieval_confidence(retrieved_context)
                 query_trace.add("rag_quality_gate_blocked", {
@@ -2637,6 +3017,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             final_query = (
                 f"{ddl_reminder}\n"
                 f"{matched_rules_prompt}\n"
+                f"{template_guidance}\n"
                 f"{clarify_instruction}\n"
                 f"{feedback_instruction}\n\n"
                 f"{context_str}\n"
@@ -2664,13 +3045,30 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         sub_task_prompt_base=clarify_instruction,
                         planner_llm_client=planner_client,
                         planner_llm_model=planner_llm["model"],
+                        analysis_run_id=request.analysis_run_id,
+                        template_definition=template_definition,
                     )
+                    def persist_completed_subtask(result: dict):
+                        return record_artifact(
+                            request.analysis_run_id,
+                            tenant_id,
+                            username,
+                            title=result.get("title") or f"分析结果 {result.get('id', '')}",
+                            data=result.get("data") or [],
+                            query_sql=result.get("sql"),
+                            step_logical_key=f"subtask:{result.get('id')}",
+                            artifact_type="derived" if result.get("execution") == "derived" else "table",
+                        )
                     complex_start = time.time()
                     complex_result = await asyncio.to_thread(
                         engine.run, actual_search_query, context_str, related_ddl or "",
-                        matched_rules_text=matched_rules_prompt,
+                        matched_rules_text=matched_rules_prompt + template_guidance,
                         on_progress=emit_threadsafe,
                         on_event=emit_analysis_event_threadsafe,
+                        should_stop=lambda: is_run_interrupted(
+                            request.analysis_run_id, tenant_id, username
+                        ),
+                        on_artifact=persist_completed_subtask,
                     )
                     query_trace.add("complex_planner_finished", {
                         "mode": complex_result.get("mode"),
@@ -2857,6 +3255,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 ddl=related_ddl,
                 matched_rules=prompt_rule_docs,
                 on_progress=emit_threadsafe,
+                cancellation_scope=request.analysis_run_id,
+                cancellation_probe=lambda: is_run_interrupted(
+                    request.analysis_run_id, tenant_id, username
+                ),
             )
             query_trace.add("sql_pipeline_finished", {
                 "error": bool(pipeline_result.get("error")),
@@ -2936,6 +3338,50 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             thought_process = pipeline_result["thought_process"]
             chart_suggestion = pipeline_result["chart_suggestion"]
 
+            confirmed_candidates = sources_for_sql(all_source_candidates, safe_sql, active_db_type)
+            confirmed_candidate_keys = {
+                str(item.get("source_key") or "").lower().split(".")[-1]
+                for item in confirmed_candidates
+            }
+            for table_name in sorted(tables_used_by_sql(safe_sql, active_db_type) - confirmed_candidate_keys):
+                confirmed_candidates.append({
+                    "source_key": table_name,
+                    "internal_physical_name": table_name,
+                    "display_name": table_name if can_view_sql_payload else f"实际取数来源 {len(confirmed_candidates) + 1}",
+                    "physical_name": table_name if can_view_sql_payload else None,
+                    "source_type": "table",
+                    "status": "confirmed",
+                    "confidence": 1.0,
+                    "reason": "SQL 生成与安全审查确认该来源实际参与本次取数。",
+                    "usage": {"sql_verified": True},
+                    "preview_status": "pending",
+                })
+            if not confirmed_candidates:
+                # A pseudo source-free query (for example SELECT 1) should not
+                # erase the semantically selected sources before presentation.
+                confirmed_candidates = source_candidates
+            confirmed_keys = {str(item.get("source_key") or "").lower() for item in confirmed_candidates}
+            for preview_task, _, preview_key in pending_source_previews:
+                if preview_key not in confirmed_keys and not preview_task.done():
+                    preview_task.cancel()
+            confirmed_public_sources = reconcile_sources(
+                request.analysis_run_id,
+                tenant_id,
+                username,
+                confirmed_candidates,
+            )
+            await emit_analysis_event("sources_verified", {
+                "sources": confirmed_public_sources,
+                "message": f"SQL 生成与安全审查已确认 {len(confirmed_public_sources)} 个实际取数来源。",
+            })
+            for candidate, public_source in zip(confirmed_candidates, confirmed_public_sources):
+                source_key = str(candidate.get("source_key") or "").lower()
+                if source_key in previewed_source_keys or not can_preview_sources:
+                    continue
+                previewed_source_keys.add(source_key)
+                task = asyncio.create_task(prepare_source_preview(candidate, public_source))
+                pending_source_previews.append((task, str(public_source.get("id") or ""), source_key))
+
             # Data is real and has completed the full SQL safety/review/execute
             # pipeline at this point.  Send it before the optional presentation
             # LLM call so users can verify the data without waiting for wording.
@@ -2943,16 +3389,122 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 "mode": "simple",
                 "logic_plan": build_business_logic_plan(actual_search_query, safe_sql, active_db_type),
             })
+            ready_artifact = record_artifact(
+                request.analysis_run_id,
+                tenant_id,
+                username,
+                title="查询结果",
+                data=json_data,
+                query_sql=safe_sql,
+                step_logical_key="simple:query",
+                is_truncated=bool(len(json_data or []) >= tenant_settings.get("max_limit", 500)),
+            )
             await emit_analysis_event("data_ready", {
                 "mode": "simple",
                 "title": "查询结果",
-                "data": json_data,
+                # Once an artifact exists the SSE only carries a bounded preview;
+                # the stable card hydrates rows from /api/artifacts/{id}/rows.
+                "data": json_data if not ready_artifact else None,
+                "data_preview": json_data[:20],
+                "row_count": len(json_data),
                 "chart_suggestion": chart_suggestion,
                 "logic_plan": build_business_logic_plan(actual_search_query, safe_sql, active_db_type),
                 "verification": build_result_verification(
                     json_data, safe_sql, tenant_settings.get("max_limit", 500)
                 ),
+                "artifact_ref": ready_artifact,
             })
+
+            if (
+                tenant_settings.get("analysis_adaptive_followup_enabled", True)
+                and not is_run_interrupted(request.analysis_run_id, tenant_id, username)
+                and ready_artifact
+            ):
+                decision = plan_followup(
+                    actual_search_query,
+                    json_data,
+                    ready_artifact.get("profile", {}).get("fields", []),
+                    ready_artifact.get("profile", {}),
+                    has_replayable_query=bool(safe_sql),
+                )
+                await emit_analysis_event("analysis_decision", {
+                    "decision": decision,
+                    "message": (
+                        decision.get("reason")
+                        if decision.get("action") == "stop"
+                        else f"首批数据已就绪。{decision.get('reason')}，系统将自动补充一步。"
+                    ),
+                })
+                if decision.get("action") != "stop" and int(decision.get("max_steps") or 0) > 0:
+                    persist_adaptive_step(
+                        request.analysis_run_id, tenant_id, username,
+                        decision, status="RUNNING",
+                    )
+                    await emit_progress("adaptive_followup", f"正在执行补充步骤：{decision.get('title') or '补充分析'}…")
+                    followup_sql = None
+                    try:
+                        if decision.get("action") == "count_full_result":
+                            followup_sql = build_full_count_query(safe_sql, active_db_type)
+                            followup_df = await asyncio.to_thread(
+                                execute_sql_with_timeout,
+                                tenant_vn,
+                                followup_sql,
+                                min(float(tenant_settings.get("timeout", 30)), 20.0),
+                                SQL_EXECUTOR,
+                                request.analysis_run_id,
+                                lambda: is_run_interrupted(request.analysis_run_id, tenant_id, username),
+                            )
+                            followup_rows = dataframe_to_json_records(followup_df)
+                        else:
+                            followup_rows = execute_derived_followup(
+                                decision, json_data, ready_artifact.get("profile", {})
+                            )
+                        followup_artifact = record_artifact(
+                            request.analysis_run_id,
+                            tenant_id,
+                            username,
+                            title=decision.get("title") or "补充分析",
+                            data=followup_rows,
+                            query_sql=followup_sql,
+                            step_logical_key="adaptive:1",
+                            artifact_type="derived",
+                            source_snapshot={
+                                "adaptive": True,
+                                "decision": decision,
+                                "upstream_artifact_id": ready_artifact.get("id"),
+                            },
+                        )
+                        persist_adaptive_step(
+                            request.analysis_run_id, tenant_id, username,
+                            decision, status="COMPLETED", data_preview=followup_rows,
+                        )
+                        if followup_artifact:
+                            adaptive_result = {
+                                "id": "adaptive-1",
+                                "title": decision.get("title") or "补充分析",
+                                "reason": decision.get("reason"),
+                                "data": followup_rows,
+                                "artifact_ref": followup_artifact,
+                            }
+                            adaptive_results.append(adaptive_result)
+                            await emit_analysis_event("adaptive_result", {
+                                **adaptive_result,
+                                "data": None,
+                                "data_preview": followup_rows[:20],
+                                "row_count": len(followup_rows),
+                            })
+                    except Exception:
+                        persist_adaptive_step(
+                            request.analysis_run_id, tenant_id, username,
+                            decision, status="FAILED",
+                            safe_error_message="补充分析未完成，首批结果不受影响。",
+                        )
+                        await emit_analysis_event("adaptive_result", {
+                            "id": "adaptive-1",
+                            "title": decision.get("title") or "补充分析",
+                            "status": "failed",
+                            "message": "补充分析未完成，首批结果不受影响，系统将继续生成基础报告。",
+                        })
 
             # 缓存命中的思考文案兜底
             if cached_sql and not thought_process:
@@ -3095,7 +3647,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "title": title,
             "message": message,
             "sql": safe_sql,
-            "data": json_data,
+            # Avoid sending the same durable result a second time. Compatibility
+            # mode (without an analysis run/artifact) still receives inline rows.
+            "data": json_data if not ready_artifact else None,
+            "data_preview": json_data[:20],
             "chart_suggestion": chart_suggestion,
             "suggestions": suggestions,
             "actual_model": actual_model,
@@ -3105,8 +3660,23 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "verification": build_result_verification(
                 json_data, safe_sql, tenant_settings.get("max_limit", 500)
             ),
+            "adaptive_results": [{
+                **item,
+                "data": None,
+                "data_preview": (item.get("data") or [])[:20],
+            } if item.get("artifact_ref") else item for item in adaptive_results],
+            "artifact_refs": [
+                ready_artifact,
+                *[item.get("artifact_ref") for item in adaptive_results if item.get("artifact_ref")],
+            ] if ready_artifact else [],
             "token_usage": final_token_usage
         }))
+        complete_run(
+            request.analysis_run_id,
+            tenant_id,
+            username,
+            "分析完成，数据结果与报告均已就绪。",
+        )
         return
 
     async def _run():
@@ -3125,7 +3695,21 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 )
             except Exception as log_err:
                 print(f"[失败样本] 外层异常记录失败: {log_err}")
+            mark_run_status(
+                request.analysis_run_id,
+                tenant_id,
+                username,
+                "FAILED",
+                "分析执行失败，已保留完成的中间结果，可从失败步骤重试。",
+            )
             await emit_error(f"查询失败: {str(e)}")
+        finally:
+            if request.analysis_run_id:
+                lease_db = SessionLocal()
+                try:
+                    release_run_lease(lease_db, request.analysis_run_id, lease_owner)
+                finally:
+                    lease_db.close()
 
     # 在事件循环中创建后台任务执行主逻辑
     asyncio.create_task(_run())
@@ -3243,17 +3827,12 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
 # =====================================================================
 
 
-@router.post("/api/analyze")
-async def analyze_data(request: AnalyzeRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
-    """
-    对已有数据执行 AI 深度分析。
-
-    与 ask 端点的区别：不生成 SQL，直接使用已有数据进行自然语言分析。
-    """
+def _prepare_analysis_context(request: AnalyzeRequest, current_user: dict, db: Session):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
-
+    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    if request.automatic and not tenant_settings.get("analysis_auto_report_enabled", True):
+        raise HTTPException(status_code=409, detail="自动综合报告尚未对当前租户开启")
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
@@ -3261,16 +3840,270 @@ async def analyze_data(request: AnalyzeRequest, current_user: dict = Depends(get
         target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
     if not target_llm:
         raise HTTPException(status_code=400, detail="未配置可用大模型")
-
     client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
 
-    prompt = f"请分析以下数据：\n\n用户问题：{request.query}\n\n数据：{json.dumps(request.data, ensure_ascii=False, default=str)}"
-    resp = client.chat.completions.create(
+    username = str(current_user.get("username") or current_user.get("sub") or "")
+    owned_run = None
+    owned_artifacts = []
+    if request.analysis_run_id:
+        owned_run = get_owned_run(db, request.analysis_run_id, tenant_id, username)
+        if not owned_run:
+            raise HTTPException(status_code=404, detail="分析任务不存在或无权访问")
+        if request.artifact_ids:
+            owned_artifacts = db.query(ResultArtifact).filter(
+                ResultArtifact.run_id == owned_run.id,
+                ResultArtifact.tenant_id == tenant_id,
+                ResultArtifact.username == username,
+                ResultArtifact.id.in_(request.artifact_ids[:20]),
+            ).all()
+            artifact_by_id = {artifact.id: artifact for artifact in owned_artifacts}
+            owned_artifacts = [artifact_by_id[item] for item in request.artifact_ids if item in artifact_by_id]
+            if len(owned_artifacts) != len(set(request.artifact_ids)):
+                raise HTTPException(status_code=400, detail="部分数据结果不存在或不属于当前分析")
+
+    analysis_data = request.data
+    analysis_sub_results = request.sub_results
+    if owned_artifacts:
+        if len(owned_artifacts) == 1 and not request.sub_results:
+            analysis_data = owned_artifacts[0].data_json or []
+            analysis_sub_results = []
+        else:
+            analysis_data = []
+            analysis_sub_results = [{
+                "id": index + 1,
+                "title": (artifact.source_snapshot or {}).get("title") or f"数据结果 {index + 1}",
+                "data": artifact.data_json or [],
+            } for index, artifact in enumerate(owned_artifacts)]
+    if not analysis_data and not analysis_sub_results:
+        raise HTTPException(status_code=400, detail="没有可供分析的数据结果")
+    prompt, input_summary = build_analysis_prompt(request.query, analysis_data, analysis_sub_results)
+    return client, target_llm, owned_run, owned_artifacts, prompt, input_summary
+
+
+def _persist_analysis_report(
+    db: Session,
+    owned_run,
+    owned_artifacts: list,
+    analysis: str,
+    input_summary: dict,
+    model: str,
+    automatic: bool,
+):
+    if not owned_run:
+        return None
+    previous = db.query(InsightReport).filter(InsightReport.run_id == owned_run.id).order_by(
+        InsightReport.version.desc()
+    ).first()
+    version = int(previous.version if previous else 0) + 1
+    sections = []
+    active_title = "分析报告"
+    active_lines = []
+    for line in analysis.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            if active_lines:
+                sections.append({"title": active_title, "content": "\n".join(active_lines).strip()})
+            active_title = stripped.lstrip("#").strip() or "分析报告"
+            active_lines = []
+        else:
+            active_lines.append(line)
+    if active_lines or not sections:
+        sections.append({"title": active_title, "content": "\n".join(active_lines).strip()})
+    summary_section = next((item for item in sections if "核心结论" in item["title"]), sections[0])
+    claims = []
+    for line in analysis.splitlines():
+        claim_text = line.strip().lstrip("-* ")
+        if not claim_text or not re.search(r"\d", claim_text):
+            continue
+        ref_numbers = [int(value) for value in re.findall(r"\[结果(\d+)\]", claim_text)]
+        artifact_refs = [
+            owned_artifacts[index - 1].id
+            for index in ref_numbers
+            if 1 <= index <= len(owned_artifacts)
+        ]
+        claim_artifacts = [
+            owned_artifacts[index - 1]
+            for index in ref_numbers
+            if 1 <= index <= len(owned_artifacts)
+        ]
+        evidence = resolve_numeric_evidence(claim_text, claim_artifacts)
+        if re.search(r"建议|应当|需要", claim_text):
+            claim_type = "recommendation"
+        elif re.search(r"可能|推测|原因", claim_text):
+            claim_type = "hypothesis"
+        elif re.search(r"趋势|上升|下降|增长|下滑", claim_text):
+            claim_type = "trend"
+        elif re.search(r"同比|环比|较|高于|低于", claim_text):
+            claim_type = "comparison"
+        else:
+            claim_type = "fact"
+        verified = bool(artifact_refs and evidence)
+        claims.append({
+            "id": f"claim_{len(claims) + 1:02d}",
+            "type": claim_type,
+            "text": claim_text[:1000],
+            "artifact_ids": artifact_refs,
+            "evidence": evidence,
+            "citation_verified": bool(artifact_refs),
+            "verified": verified,
+            "confidence": 1.0 if verified else (0.65 if artifact_refs else 0.35),
+        })
+    verification = build_four_layer_verification(owned_artifacts, claims, input_summary)
+    report = InsightReport(
+        id=new_id("report"), run_id=owned_run.id, version=version,
+        status="completed", title="Agent 综合分析报告",
+        summary=summary_section.get("content") or analysis[:500], sections=sections,
+        result_blocks=[{
+            "artifact_id": artifact.id,
+            "title": (artifact.source_snapshot or {}).get("title") or f"数据结果 {index + 1}",
+            "version": artifact.version, "row_count": artifact.row_count,
+        } for index, artifact in enumerate(owned_artifacts)],
+        claims=claims, artifact_ids=[artifact.id for artifact in owned_artifacts],
+        verification=verification,
+        model_snapshot={"model": model, "automatic": automatic},
+    )
+    db.add(report)
+    db.flush()
+    owned_run.report_completed_at = datetime.datetime.utcnow()
+    if owned_run.first_artifact_at:
+        observe(
+            "analysis_report_duration_seconds",
+            (owned_run.report_completed_at - owned_run.first_artifact_at).total_seconds(),
+        )
+    increment("analysis_reports_completed_total")
+    append_event(db, owned_run, "report.ready", {
+        "report_id": report.id, "version": report.version,
+        "artifact_ids": report.artifact_ids,
+        "message": "Agent 已综合全部可用结果，分析报告已就绪。",
+    }, entity_type="report", entity_id=report.id)
+    db.commit()
+    return report
+
+
+@router.post("/api/analyze")
+async def analyze_data(request: AnalyzeRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    对已有数据执行 AI 深度分析。
+
+    与 ask 端点的区别：不生成 SQL，直接使用已有数据进行自然语言分析。
+    """
+    client, target_llm, owned_run, owned_artifacts, prompt, input_summary = _prepare_analysis_context(
+        request, current_user, db
+    )
+    resp = await asyncio.to_thread(
+        client.chat.completions.create,
         model=target_llm["model"],
         messages=[{"role": "user", "content": prompt}],
         temperature=0.3,
     )
-    return {"analysis": resp.choices[0].message.content}
+    analysis = (resp.choices[0].message.content or "").strip()
+    token_usage = extract_llm_token_usage(resp, prompt, analysis, target_llm["model"])
+    report = _persist_analysis_report(
+        db, owned_run, owned_artifacts, analysis, input_summary,
+        target_llm["model"], request.automatic,
+    )
+    report_id = report.id if report else None
+    # Keep aliases during the compatibility window. New clients should use
+    # `analysis`; legacy clients previously looked for `insight` or `message`.
+    return {
+        "analysis": analysis,
+        "insight": analysis,
+        "message": analysis,
+        "token_usage": token_usage,
+        "actual_model": target_llm["model"],
+        "report_id": report_id,
+        "report_verification": report.verification if report else None,
+        "report_claims": report.claims if report else [],
+        "input_summary": {
+            "simple_row_count": input_summary["simple"]["row_count"],
+            "sub_result_count": len(input_summary["sub_results"]),
+            "omitted_sub_result_count": input_summary["omitted_sub_result_count"],
+        },
+    }
+
+
+@router.post("/api/analyze/stream")
+async def analyze_data_stream(
+    request: AnalyzeRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Stream report deltas while preserving the same grounded final report contract."""
+    client, target_llm, owned_run, owned_artifacts, prompt, input_summary = _prepare_analysis_context(
+        request, current_user, db
+    )
+    event_loop = asyncio.get_running_loop()
+    delta_queue: asyncio.Queue = asyncio.Queue()
+
+    def produce_deltas():
+        try:
+            response_stream = client.chat.completions.create(
+                model=target_llm["model"],
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                stream=True,
+            )
+            for chunk in response_stream:
+                choices = getattr(chunk, "choices", None) or []
+                delta = getattr(choices[0].delta, "content", None) if choices else None
+                if delta:
+                    event_loop.call_soon_threadsafe(delta_queue.put_nowait, ("delta", delta))
+            event_loop.call_soon_threadsafe(delta_queue.put_nowait, ("done", None))
+        except Exception:
+            event_loop.call_soon_threadsafe(delta_queue.put_nowait, ("error", None))
+
+    async def event_stream():
+        yield f"data: {json.dumps({'type': 'report_status', 'data': {'status': 'generating', 'message': 'Agent 正在核对数据并生成报告…'}}, ensure_ascii=False)}\n\n"
+        worker = asyncio.create_task(asyncio.to_thread(produce_deltas))
+        parts = []
+        while True:
+            try:
+                event_type, payload = await asyncio.wait_for(delta_queue.get(), timeout=10)
+            except asyncio.TimeoutError:
+                heartbeat = {"type": "report_status", "data": {"status": "generating", "message": "Agent 仍在核对数据，报告生成中…"}}
+                yield f"data: {json.dumps(heartbeat, ensure_ascii=False)}\n\n"
+                continue
+            if event_type == "delta":
+                parts.append(payload)
+                yield f"data: {json.dumps({'type': 'report_delta', 'data': {'delta': payload}}, ensure_ascii=False)}\n\n"
+                continue
+            if event_type == "error":
+                yield f"data: {json.dumps({'type': 'error', 'message': '报告生成暂未完成，数据结果不受影响。'}, ensure_ascii=False)}\n\n"
+                break
+            analysis = "".join(parts).strip()
+            if not analysis:
+                yield f"data: {json.dumps({'type': 'error', 'message': '报告未生成有效内容，数据结果不受影响。'}, ensure_ascii=False)}\n\n"
+                break
+            report = _persist_analysis_report(
+                db, owned_run, owned_artifacts, analysis, input_summary,
+                target_llm["model"], request.automatic,
+            )
+            prompt_tokens = get_token_count(prompt, target_llm["model"])
+            completion_tokens = get_token_count(analysis, target_llm["model"])
+            done_payload = {
+                "type": "done",
+                "data": {
+                    "analysis": analysis,
+                    "actual_model": target_llm["model"],
+                    "report_id": report.id if report else None,
+                    "report_verification": report.verification if report else None,
+                    "report_claims": report.claims if report else [],
+                    "token_usage": {
+                        "prompt": prompt_tokens,
+                        "completion": completion_tokens,
+                        "total": prompt_tokens + completion_tokens,
+                    },
+                },
+            }
+            yield f"data: {json.dumps(done_payload, ensure_ascii=False, default=str)}\n\n"
+            break
+        await worker
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/api/suggestions")
@@ -3284,7 +4117,7 @@ def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get
     """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
 
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
@@ -3388,7 +4221,7 @@ def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict =
     """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
@@ -3468,7 +4301,7 @@ async def extract_rule_from_history(request: ExtractRuleRequest, current_user: d
     """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)

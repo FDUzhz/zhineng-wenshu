@@ -1,0 +1,225 @@
+"""Use an LLM to narrow RAG table candidates to the minimum useful set."""
+
+from __future__ import annotations
+
+import json
+import re
+
+import sqlglot
+from sqlglot import exp
+
+
+def enrich_source_candidates(ddl: str, candidates: list[dict], dialect: str = "") -> list[dict]:
+    """Attach bounded column context for selection without exposing it publicly."""
+    columns_by_table: dict[str, list[str]] = {}
+    for statement in sqlglot.parse(ddl or "", read=dialect or None, error_level="ignore"):
+        if not isinstance(statement, exp.Create):
+            continue
+        schema = statement.this
+        table = schema.this if isinstance(schema, exp.Schema) else schema
+        name = str(getattr(table, "name", "") or "").lower()
+        if name:
+            columns_by_table[name] = [
+                column.name for column in statement.find_all(exp.ColumnDef) if column.name
+            ][:30]
+    enriched = []
+    for candidate in candidates:
+        key = str(candidate.get("source_key") or "")
+        enriched.append({
+            **candidate,
+            "selection_columns": columns_by_table.get(key.lower().split(".")[-1], []),
+        })
+    return enriched
+
+
+def _extract_json(text: str) -> dict:
+    match = re.search(r"\{.*\}", text or "", re.DOTALL)
+    if not match:
+        raise ValueError("模型未返回 JSON")
+    value = json.loads(match.group())
+    if not isinstance(value, dict):
+        raise ValueError("模型返回格式错误")
+    return value
+
+
+def _fallback_selection(candidates: list[dict], forced_tables: set[str], max_sources: int) -> list[dict]:
+    forced_lower = {str(name).lower().split(".")[-1] for name in forced_tables}
+    forced = [item for item in candidates if str(item.get("source_key", "")).lower().split(".")[-1] in forced_lower]
+    remaining = [item for item in candidates if item not in forced]
+    selected = (forced + remaining)[:max_sources]
+    return [{
+        **item,
+        "status": "selected",
+        "confidence": 0.45,
+        "reason": "LLM 精选暂不可用；根据业务规则与 RAG 相关度保留的最小候选，生成 SQL 后会再次核对。",
+        "usage": {"selection": "fallback", "required_for": "待 SQL 交叉验证"},
+    } for item in selected]
+
+
+def select_relevant_sources_fast(
+    *,
+    candidates: list[dict],
+    forced_tables: set[str] | None = None,
+    forbidden_tables: set[str] | None = None,
+    max_sources: int = 3,
+) -> list[dict]:
+    """Select preview candidates locally without adding an LLM round trip.
+
+    Hybrid RAG has already ranked ``candidates``. Business-rule-required tables
+    are promoted, forbidden tables are removed, and the final generated SQL
+    remains the authority that confirms the actual source set.
+    """
+    forced_tables = forced_tables or set()
+    forbidden_lower = {str(name).lower().split(".")[-1] for name in (forbidden_tables or set())}
+    forced_lower = {str(name).lower().split(".")[-1] for name in forced_tables}
+    allowed = [
+        item for item in candidates
+        if str(item.get("source_key", "")).lower().split(".")[-1] not in forbidden_lower
+    ]
+    required = [
+        item for item in allowed
+        if str(item.get("source_key", "")).lower().split(".")[-1] in forced_lower
+    ]
+    ranked = required + [item for item in allowed if item not in required]
+    selected = ranked[:max(1, max_sources)]
+    return [{
+        **item,
+        "status": "selected",
+        "confidence": 1.0 if item in required else 0.6,
+        "reason": (
+            "该来源由已审核业务规则明确要求参与本次计算。"
+            if item in required
+            else "根据 RAG 相关度优先用于快速预览，生成 SQL 后会再次核对实际用途。"
+        ),
+        "usage": {
+            "selection": "business_rule" if item in required else "rag_fast_path",
+            "required_for": "业务口径" if item in required else "待 SQL 交叉验证",
+        },
+    } for item in selected]
+
+
+def select_relevant_sources(
+    *,
+    client,
+    model: str,
+    question: str,
+    candidates: list[dict],
+    forced_tables: set[str] | None = None,
+    forbidden_tables: set[str] | None = None,
+    max_sources: int = 3,
+) -> tuple[list[dict], object | None]:
+    """Select only tables needed to answer the question, then validate output."""
+    if not candidates:
+        return [], None
+    forced_tables = forced_tables or set()
+    forbidden_lower = {str(name).lower().split(".")[-1] for name in (forbidden_tables or set())}
+    allowed = [
+        item for item in candidates
+        if str(item.get("source_key", "")).lower().split(".")[-1] not in forbidden_lower
+    ]
+    if len(allowed) <= 1:
+        return [{
+            **item, "status": "selected", "confidence": 1.0,
+            "reason": "当前问题只召回一个可用业务数据来源，生成 SQL 后仍会再次核对。",
+            "usage": {"selection": "single_candidate", "required_for": "回答当前问题"},
+        } for item in allowed], None
+
+    candidate_payload = [{
+        "source_key": item.get("source_key"),
+        "business_name": item.get("display_name"),
+        "source_type": item.get("source_type"),
+        "columns": item.get("selection_columns", [])[:30],
+        "required_by_rule": str(item.get("source_key", "")).lower().split(".")[-1]
+            in {str(name).lower().split(".")[-1] for name in forced_tables},
+    } for item in allowed[:12]]
+    prompt = f"""
+你是企业数据分析的“取数来源选择器”。RAG 已召回一批候选表，但它们不等于真正相关表。
+请根据用户问题和字段结构，选择回答问题实际需要的最小表集合。
+
+用户问题：{question}
+候选来源：{json.dumps(candidate_payload, ensure_ascii=False)}
+
+规则：
+1. 只选择真正参与取数、过滤、关联或口径计算的表；不要因为“可能有用”就选择。
+2. 必需的关联桥表必须保留；与问题无直接关系的表必须排除。
+3. required_by_rule=true 的表必须保留。
+4. 最多选择 {max_sources} 张；如仅一张即可回答，只选一张。
+5. 只能使用候选中的 source_key，禁止创造表名。
+6. reason 使用业务人员能理解的一句话，不写 SQL。
+
+只输出 JSON：
+{{"sources":[{{"source_key":"候选表名","reason":"为何确实需要","required_for":"指标/筛选/关联","confidence":0.0}}]}}
+""".strip()
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+        )
+        payload = _extract_json(response.choices[0].message.content or "")
+        chosen = payload.get("sources") or []
+        by_key = {str(item.get("source_key", "")).lower(): item for item in allowed}
+        selected = []
+        seen = set()
+        for choice in chosen:
+            key = str(choice.get("source_key") or "")
+            normalized = key.lower()
+            if normalized not in by_key or normalized in seen:
+                continue
+            seen.add(normalized)
+            candidate = by_key[normalized]
+            selected.append({
+                **candidate,
+                "status": "selected",
+                "confidence": max(0.0, min(float(choice.get("confidence", 0.7)), 1.0)),
+                "reason": str(choice.get("reason") or "经问题语义和字段结构分析，该来源参与本次取数。")[:500],
+                "usage": {
+                    "selection": "llm",
+                    "required_for": str(choice.get("required_for") or "回答当前问题")[:200],
+                },
+            })
+            if len(selected) >= max_sources:
+                break
+        forced_lower = {str(name).lower().split(".")[-1] for name in forced_tables}
+        for candidate in allowed:
+            table_key = str(candidate.get("source_key", "")).lower().split(".")[-1]
+            if table_key in forced_lower and str(candidate.get("source_key", "")).lower() not in seen:
+                selected.insert(0, {
+                    **candidate, "status": "selected", "confidence": 1.0,
+                    "reason": "该来源由已审核业务规则明确要求参与本次计算。",
+                    "usage": {"selection": "business_rule", "required_for": "业务口径"},
+                })
+        selected = selected[:max_sources]
+        if not selected:
+            return _fallback_selection(allowed, forced_tables, max_sources), response
+        return selected, response
+    except Exception:
+        return _fallback_selection(allowed, forced_tables, max_sources), None
+
+
+def tables_used_by_sql(sql: str, dialect: str = "") -> set[str]:
+    try:
+        expression = sqlglot.parse_one(sql or "", read=dialect or None)
+    except Exception:
+        return set()
+    cte_names = {str(cte.alias_or_name).lower() for cte in expression.find_all(exp.CTE)}
+    return {
+        str(table.name).lower()
+        for table in expression.find_all(exp.Table)
+        if table.name and str(table.name).lower() not in cte_names
+    }
+
+
+def sources_for_sql(candidates: list[dict], sql: str, dialect: str = "") -> list[dict]:
+    used = tables_used_by_sql(sql, dialect)
+    return [{
+        **candidate,
+        "status": "confirmed",
+        "confidence": 1.0,
+        "reason": (
+            candidate.get("reason")
+            if candidate.get("status") == "selected"
+            else "SQL 生成与安全审查确认该来源实际参与本次取数。"
+        ),
+        "usage": {**(candidate.get("usage") or {}), "sql_verified": True},
+    } for candidate in candidates if str(candidate.get("source_key", "")).lower().split(".")[-1] in used]
