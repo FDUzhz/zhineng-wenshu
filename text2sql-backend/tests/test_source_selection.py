@@ -1,0 +1,59 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from services.analysis.source_selection import (
+    enrich_source_candidates,
+    select_relevant_sources,
+    sources_for_sql,
+    tables_used_by_sql,
+)
+
+
+def _client(content: str):
+    client = MagicMock()
+    client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+    )
+    return client
+
+
+def test_llm_narrows_rag_candidates_to_minimum_relevant_set():
+    candidates = [
+        {"source_key": "orders", "display_name": "订单", "selection_columns": ["member_id", "amount"]},
+        {"source_key": "members", "display_name": "会员", "selection_columns": ["id", "region"]},
+        {"source_key": "coupons", "display_name": "优惠券", "selection_columns": ["id", "status"]},
+    ]
+    client = _client('''{"sources":[
+      {"source_key":"orders","reason":"提供消费金额","required_for":"销售额","confidence":0.96},
+      {"source_key":"members","reason":"提供会员地区","required_for":"地区分组","confidence":0.91}
+    ]}''')
+
+    selected, _ = select_relevant_sources(
+        client=client, model="test", question="按地区统计会员销售额",
+        candidates=candidates, max_sources=3,
+    )
+
+    assert [item["source_key"] for item in selected] == ["orders", "members"]
+    assert all(item["status"] == "selected" for item in selected)
+
+
+def test_sql_cross_validation_replaces_semantic_guess_with_actual_tables():
+    candidates = [
+        {"source_key": "orders", "display_name": "订单"},
+        {"source_key": "members", "display_name": "会员"},
+        {"source_key": "coupons", "display_name": "优惠券"},
+    ]
+    sql = "WITH paid AS (SELECT member_id, amount FROM orders) SELECT * FROM paid JOIN members ON paid.member_id = members.id"
+
+    assert tables_used_by_sql(sql, "sqlite") == {"orders", "members"}
+    assert [item["source_key"] for item in sources_for_sql(candidates, sql, "sqlite")] == ["orders", "members"]
+
+
+def test_candidate_enrichment_supplies_columns_to_selector_only():
+    ddl = "CREATE TABLE orders (id INT, amount DECIMAL); CREATE TABLE members (id INT, region TEXT);"
+    candidates = [{"source_key": "orders"}, {"source_key": "members"}]
+
+    enriched = enrich_source_candidates(ddl, candidates, "sqlite")
+
+    assert enriched[0]["selection_columns"] == ["id", "amount"]
+    assert enriched[1]["selection_columns"] == ["id", "region"]
