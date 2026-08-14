@@ -28,7 +28,7 @@ from core.config import DATA_DIR, get_default_tenant_settings, get_effective_ten
 from core.logging import get_logger
 from core.security import get_current_user
 from core.vanna_custom import normalize_customer_id
-from services.context_gate import compact_history_for_context_gate, should_use_conversation_context
+from services.context_gate import compact_history_for_context_gate, resolve_conversational_query
 from services.analysis_formatter import build_analysis_prompt
 from services.analysis.legacy_bridge import (
     complete_run,
@@ -42,9 +42,15 @@ from services.analysis.legacy_bridge import (
     record_sources,
 )
 from services.analysis.source_discovery import discover_sources_from_ddl
-from services.analysis.source_preview import build_source_preview_spec, mask_source_preview_rows
+from services.analysis.source_preview import (
+    build_source_preview_describe_sql,
+    build_source_preview_metadata_sql,
+    build_source_preview_spec_from_columns,
+    label_source_preview_rows,
+    mask_source_preview_rows,
+    source_preview_column_labels,
+)
 from services.analysis.source_selection import (
-    enrich_source_candidates,
     select_relevant_sources_fast,
     sources_for_sql,
     tables_used_by_sql,
@@ -788,11 +794,10 @@ def strip_sql_fence(raw_sql: str) -> str:
 
 
 def dataframe_to_json_records(df) -> list[dict]:
-    """Convert a DataFrame to JSON-safe records, replacing NaN/NaT with None."""
+    """Convert database rows to JSON-native records for SSE and artifact storage."""
     if df is None:
         return []
-    safe_df = df.astype(object).where(df.notna(), None)
-    return safe_df.to_dict(orient='records')
+    return json.loads(df.to_json(orient="records", date_format="iso"))
 
 
 def build_empty_result_presentation() -> dict:
@@ -1488,6 +1493,8 @@ def run_sql_generation_pipeline(
     forbidden_table_candidates: set | None = None,
     ddl: str | None = None,
     matched_rules: list[str] | None = None,
+    enable_llm_review: bool = True,
+    can_stream_sql_draft: bool = False,
     on_progress=None,
     cancellation_scope: str | None = None,
     cancellation_probe=None,
@@ -1551,7 +1558,7 @@ def run_sql_generation_pipeline(
     safe_sql = None
     df = None
     last_failure_reason = ""
-    _p = on_progress or (lambda stage, msg: None)
+    _p = on_progress or (lambda stage, msg, detail=None: None)
     timings = []
     token_usage = new_token_usage()
 
@@ -1724,6 +1731,11 @@ def run_sql_generation_pipeline(
         clean_sql = strip_sql_fence(raw_sql)
         if clean_sql:
             _p("generating_sql", f"已生成候选 SQL，长度 {len(clean_sql)} 字符，正在做格式检查…")
+            if can_stream_sql_draft:
+                _p("sql_draft", "已生成候选 SQL，正在进行安全与方言校验…", {
+                    "round": round_no,
+                    "sql": clean_sql[:4000],
+                })
         sql_for_check = re.sub(r'--.*?\n|/\*.*?\*/', '', clean_sql, flags=re.DOTALL).strip()
         if not re.match(r'^(SELECT|WITH)\b', sql_for_check, re.IGNORECASE) or "无法生成" in clean_sql or "抱歉" in clean_sql:
             last_failure_reason = f"第 {round_no} 轮生成的 SQL 不可执行: {clean_sql[:200]}"
@@ -1754,6 +1766,12 @@ def run_sql_generation_pipeline(
                 dialect=dialect,
             )
             if not valid:
+                if can_stream_sql_draft:
+                    _p("sql_validation", "候选 SQL 未通过数据库校验，正在根据错误定向修复…", {
+                        "round": round_no,
+                        "passed": False,
+                        "reason": validation_reason[:500],
+                    })
                 repair_succeeded = False
                 repair_start = time.time()
                 repair_result = repair_sql_with_validation_error(
@@ -1833,61 +1851,50 @@ def run_sql_generation_pipeline(
                         _p("generating_sql", "已根据缺表/缺字段错误补充少量相关 DDL，将进入下一轮精准修复。")
                     continue
 
-            # ---- 只对通过真实方言校验的最终候选 SQL 进行 LLM 审查 ----
-            _p("generating_sql", "最终 SQL 已通过技术校验，正在进行 LLM 审查…")
-            review_start = time.time()
-            syntax_review = review_sql_syntax_with_llm(
-                client=llm_client,
-                model=llm_model,
-                sql=safe_sql,
-                dialect=dialect,
-                ddl=ddl,
-                question=question,
-                matched_rules=matched_rules,
-                token_usage_tracker=token_usage,
-            )
-            record_timing(
-                "pipeline.llm_review_sql",
-                review_start,
-                round=round_no,
-                passed=bool(syntax_review.get("passed")),
-                sql_chars=len(safe_sql or ""),
-                reason=str(syntax_review.get("reason") or "")[:300],
-                checks=syntax_review.get("checks") or {},
-            )
-            if not syntax_review.get("passed"):
-                last_failure_reason = f"第 {round_no} 轮 LLM 审查未通过: {syntax_review.get('reason', '未知原因')}"
-                _p("generating_sql", last_failure_reason)
-                continue
-
-            reviewed_sql = syntax_review.get("sql") or safe_sql
-            if reviewed_sql.strip() != safe_sql.strip():
-                reviewed_sql, preparation_error = prepare_candidate_sql(reviewed_sql, round_no, "LLM 审查改写后")
-                if not reviewed_sql:
-                    last_failure_reason = preparation_error
+            # A second LLM review is optional.  It is not a security control:
+            # AST isolation, read-only checks and real-database validation have
+            # already completed above and remain mandatory in fast mode.
+            if enable_llm_review:
+                _p("generating_sql", "最终 SQL 已通过技术校验，正在进行补充 LLM 审查…")
+                review_start = time.time()
+                syntax_review = review_sql_syntax_with_llm(
+                    client=llm_client, model=llm_model, sql=safe_sql, dialect=dialect,
+                    ddl=ddl, question=question, matched_rules=matched_rules,
+                    token_usage_tracker=token_usage,
+                )
+                record_timing("pipeline.llm_review_sql", review_start, round=round_no,
+                              passed=bool(syntax_review.get("passed")), sql_chars=len(safe_sql or ""),
+                              reason=str(syntax_review.get("reason") or "")[:300], checks=syntax_review.get("checks") or {})
+                if not syntax_review.get("passed"):
+                    last_failure_reason = f"第 {round_no} 轮 LLM 审查未通过: {syntax_review.get('reason', '未知原因')}"
                     _p("generating_sql", last_failure_reason)
                     continue
-                reviewed_validation_start = time.time()
-                reviewed_valid, reviewed_reason = validate_final_sql_before_execution(
-                    tenant_vn=tenant_vn,
-                    sql=reviewed_sql,
-                    dialect=dialect,
-                    timeout_sec=timeout_sec,
-                )
-                record_timing(
-                    "pipeline.validate_reviewed_sql",
-                    reviewed_validation_start,
-                    round=round_no,
-                    valid=bool(reviewed_valid),
-                    dialect=dialect,
-                )
-                if not reviewed_valid:
-                    last_failure_reason = f"第 {round_no} 轮 LLM 审查改写后技术校验失败: {reviewed_reason}"
-                    _p("generating_sql", last_failure_reason)
-                    continue
-                safe_sql = reviewed_sql
+                reviewed_sql = syntax_review.get("sql") or safe_sql
+                if reviewed_sql.strip() != safe_sql.strip():
+                    reviewed_sql, preparation_error = prepare_candidate_sql(reviewed_sql, round_no, "LLM 审查改写后")
+                    if not reviewed_sql:
+                        last_failure_reason = preparation_error
+                        _p("generating_sql", last_failure_reason)
+                        continue
+                    reviewed_validation_start = time.time()
+                    reviewed_valid, reviewed_reason = validate_final_sql_before_execution(tenant_vn=tenant_vn, sql=reviewed_sql, dialect=dialect, timeout_sec=timeout_sec)
+                    record_timing("pipeline.validate_reviewed_sql", reviewed_validation_start, round=round_no, valid=bool(reviewed_valid), dialect=dialect)
+                    if not reviewed_valid:
+                        last_failure_reason = f"第 {round_no} 轮 LLM 审查改写后技术校验失败: {reviewed_reason}"
+                        _p("generating_sql", last_failure_reason)
+                        continue
+                    safe_sql = reviewed_sql
+            else:
+                _p("generating_sql", "SQL 已通过安全与真实方言校验，跳过非必要的模型复审，正在执行查询…")
 
-            _p("generating_sql", "最终 SQL 审查通过，正在执行查询…")
+            if can_stream_sql_draft:
+                _p("sql_validation", "候选 SQL 已通过安全与数据库方言校验，准备执行。", {
+                    "round": round_no,
+                    "passed": True,
+                    "sql": safe_sql[:4000],
+                })
+
+            _p("generating_sql", "最终 SQL 已就绪，正在执行查询…")
             execute_start = time.time()
             df = execute_sql_with_timeout(
                 tenant_vn,
@@ -2053,7 +2060,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             ]
         return safe
 
-    def emit_threadsafe(stage, msg):
+    def emit_threadsafe(stage, msg, detail=None):
         """
         供后台线程调用的线程安全进度推送。
 
@@ -2061,8 +2068,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         避免跨线程直接操作 asyncio.Queue 的线程安全问题。
         """
         renew_execution_lease()
-        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "stage": stage, "msg": msg})
-        loop.call_soon_threadsafe(queue.put_nowait, {"type": "task", "stage": stage, "status": "running", "msg": msg})
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "stage": stage, "msg": msg, "detail": detail or {}})
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "task", "stage": stage, "status": "running", "msg": msg, "detail": detail or {}})
 
     async def emit_progress(stage, msg):
         """
@@ -2090,8 +2097,15 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
     async def emit_done(data):
         """推送最终结果事件。"""
-        # Preview starts before SQL generation but is optional. Never delay the
-        # terminal answer for it; completed previews persist independently.
+        # A preview event belongs to this SSE response.  Do not send its
+        # terminal marker until the still-relevant preview tasks have either
+        # produced their event or failed; otherwise the stream closes and a
+        # late ``source_preview_ready`` is invisible to the requester.
+        active_preview_tasks = [
+            task for task, _, _ in pending_source_previews if not task.cancelled()
+        ]
+        if active_preview_tasks:
+            await asyncio.gather(*active_preview_tasks, return_exceptions=True)
         artifact_refs = list(data.get("artifact_refs") or [])
         known_artifact_ids = {item.get("id") for item in artifact_refs if isinstance(item, dict)}
 
@@ -2161,6 +2175,20 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         )
         queue.put_nowait({"type": event_type, "data": data})
         await asyncio.sleep(0)
+
+    async def emit_agent_trajectory(target: str, evidence: str, decision: str, next_step: str):
+        """Emit a decision record produced from this run's actual evidence.
+
+        Unlike a fixed progress label, this records why the analysis chose its
+        next action.  The client can render it as a live, inspectable execution
+        trail and the durable analysis run keeps it after a refresh.
+        """
+        await emit_analysis_event("agent_trajectory", {
+            "target": target,
+            "evidence": evidence,
+            "decision": decision,
+            "next_step": next_step,
+        })
 
     def emit_analysis_event_threadsafe(event_type: str, data: dict):
         renew_execution_lease()
@@ -2402,73 +2430,92 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
         feedback_instruction = build_feedback_instruction(username)
 
-        # ====== 对话上下文 Gate + 必要时意图重写 ======
+        # ====== 语义上下文消解 ======
+        # 有历史时统一交给规划模型消解指代、继承和歧义，不再以关键词
+        # 决定是否为追问。首轮问题无需额外模型调用。
         actual_search_query = request.query
-        context_gate_start = time.time()
-        use_context, context_reason, context_source = await asyncio.to_thread(
-            should_use_conversation_context,
-            client=new_client,
-            model=target_llm["model"],
-            query=request.query,
-            history=request.history,
-        )
-        query_trace.add("context_gate", {
-            "use_context": use_context,
-            "reason": context_reason,
-            "source": context_source,
-            "history_count": len(request.history or []),
-            "elapsed_ms": _elapsed_ms(context_gate_start),
-        })
-        await emit_task(
-            "context_gate",
-            "running",
-            f"已检查 {len(request.history or [])} 条历史上下文，{'需要结合上下文' if use_context else '本轮可独立处理'}。",
-            {"use_context": use_context, "reason": context_reason, "source": context_source},
-        )
-
         context_str = ""
-        if use_context:
+        context_resolution = {
+            "action": "independent",
+            "inherited": [],
+            "overridden": [],
+            "fallback": False,
+        }
+        context_resolution_public = context_resolution.copy()
+        if request.history:
             context_text = compact_history_for_context_gate(
                 request.history,
-                max_turns=min(tenant_settings.get("context_len", 4), 2),
-                include_sql=True,
+                max_turns=min(tenant_settings.get("context_len", 4), 4),
+                include_sql=False,
             )
             context_str = f"【历史对话上下文】\n{context_text}\n================\n" if context_text else ""
-
-            rewrite_prompt = f"""
-            你是一个底层的搜索意图重写引擎。
-            请根据用户的【历史对话上下文】，判断用户的【最新提问】是否省略了主语、指标名称或前提条件。
-            - 如果省略了（例如只回答了时间、地点，或说了"那如果是今年呢"）：请结合上下文，把【最新提问】重写为一个完整、独立、可以直接去数据库检索的句子。
-            - 如果没有省略（即最新提问是一个全新的独立话题）：请直接原样输出【最新提问】。
-
-            【历史对话上下文】
-            {context_str}
-
-            【最新提问】：{request.query}
-
-            要求：只输出最终重写后的一个句子，绝对不要包含任何解释、分析，不要带引号。
-            """
-            try:
-                rewrite_start = time.time()
-                rewrite_res = await asyncio.to_thread(
-                    new_client.chat.completions.create,
-                    model=target_llm["model"],
-                    messages=[{"role": "user", "content": rewrite_prompt}],
-                    temperature=0.0,
-                )
-                actual_search_query = rewrite_res.choices[0].message.content.strip()
+            resolution_start = time.time()
+            context_resolution = await asyncio.to_thread(
+                resolve_conversational_query,
+                client=planner_client,
+                model=planner_llm["model"],
+                query=request.query,
+                context=context_text,
+            )
+            if context_resolution.get("response") is not None:
                 add_token_usage(
                     request_token_usage,
-                    extract_llm_token_usage(rewrite_res, rewrite_prompt, actual_search_query, target_llm["model"]),
+                    extract_llm_token_usage(
+                        context_resolution["response"],
+                        context_resolution.get("prompt", ""),
+                        context_resolution.get("content", ""),
+                        planner_llm["model"],
+                    ),
                 )
-                query_trace.add("intent_rewrite_llm", {
-                    "elapsed_ms": _elapsed_ms(rewrite_start),
-                    "prompt_chars": len(rewrite_prompt or ""),
-                })
-                print(f"[多轮对话大模型重写] 原提问: '{request.query}' -> 重写后: '{actual_search_query}'")
-            except Exception as e:
-                print(f"[大模型重写意图失败] 降级使用原提问: {e}")
-                actual_search_query = request.query
+            context_resolution_public = {
+                key: context_resolution.get(key)
+                for key in ("action", "standalone_question", "inherited", "overridden", "clarification", "fallback", "error")
+            }
+            actual_search_query = context_resolution.get("standalone_question") or request.query
+            query_trace.add("context_resolution", {
+                "action": context_resolution.get("action"),
+                "inherited": context_resolution.get("inherited") or [],
+                "overridden": context_resolution.get("overridden") or [],
+                "fallback": bool(context_resolution.get("fallback")),
+                "error": str(context_resolution.get("error") or "")[:200],
+                "history_count": len(request.history or []),
+                "elapsed_ms": _elapsed_ms(resolution_start),
+            })
+            if context_resolution.get("action") == "clarify":
+                clarification = context_resolution.get("clarification") or "为了准确查询，您希望基于哪一项上轮结果继续分析？"
+                await emit_task(
+                    "context_gate", "done", "发现当前问题存在多个可能的上下文，已请求澄清。",
+                    {"action": "clarify", "inherited": context_resolution.get("inherited") or []},
+                )
+                await emit_done(add_total_elapsed({
+                    "title": "需要确认分析范围",
+                    "message": clarification,
+                    "sql": None,
+                    "data": [],
+                    "chart_suggestion": "text_only",
+                    "suggestions": [],
+                    "thought_process": "",
+                    "standalone_question": "",
+                    "query_summary": "",
+                    "context_resolution": context_resolution_public,
+                    "token_usage": request_token_usage,
+                }))
+                return
+        query_trace.add("context_gate", {
+            "use_context": bool(request.history),
+            "reason": context_resolution.get("action", "independent"),
+            "source": "semantic_resolver" if request.history else "no_history",
+            "history_count": len(request.history or []),
+        })
+        await emit_task(
+            "context_gate", "done",
+            "已确认本轮为独立问题。" if context_resolution.get("action") == "independent" else "已继承上轮已确认的业务上下文。",
+            {
+                "action": context_resolution.get("action"),
+                "inherited": context_resolution.get("inherited") or [],
+                "overridden": context_resolution.get("overridden") or [],
+            },
+        )
         query_context.rewritten_query = actual_search_query
         query_trace.add("intent_rewritten", {
             "original_query": request.query,
@@ -2478,8 +2525,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
         await emit_task(
             "intent_rewritten",
             "done",
-            f"查询意图已确认：{actual_search_query}" if actual_search_query != request.query else "查询意图已确认，无需重写。",
-            {"rewritten_query": actual_search_query, "changed": actual_search_query != request.query},
+            f"查询意图已确认：{actual_search_query}" if actual_search_query != request.query else "查询意图已确认，无需改写。",
+            {"rewritten_query": actual_search_query, "changed": actual_search_query != request.query,
+             "context_resolution": context_resolution_public},
         )
 
         # ---- 缓存 Key 构建 ----
@@ -2673,28 +2721,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，允许反问时间。
                如果用户的提问中【已经包含】了明确的时间词汇（如：近一个月、今年、所有历史等），需要按照当前时间推断，你【禁止】触发此条时间反问！如果此时你依然觉得缺少信息，请回头检查是否应该触发第 4 条（抽象指标拦截）去询问业务定义！
 
-            【深度思考指令（Chain of Thought）- 极度重要】
-            在生成最终的 SQL 之前，你【必须】对问题进行深度拆解，并将思考过程严格包裹在 <think> 和 </think> 标签之内。
-            【目标受众要求】：你的思考过程将展示给【完全不懂 SQL 的业务和运营人员】看！因此，你必须用大白话解释你的取数逻辑，让他们能判断你是否算对了账。
-
-            你的思考必须严格包含以下三个结构：
-            1. 业务意图翻译：用一句话的大白话解释你理解的查询目标，如果有业务专有名词（如"召回"、"高价值"、"沉默会员"等），请给出你理解的业务定义，如果你不明确定义，请参考【智能意图路由与反脑补指令 - 极度重要】第4条。
-            2. 白话取数步骤（给业务看）：用普通人能听懂的语言，分步描述你打算怎么筛选、怎么计算。
-               - 正面示范："第一步：先找出近一年所有的消费记录，并剔除掉虚假的返利数据；第二步：按人头合并，找出购买过2次以上的会员..."
-               - 反面示范（严禁）：绝对不要在这里出现"LEFT JOIN"、"GROUP BY"、"mka_xxx表"等技术词汇！
-            3. 底层技术映射（附注）：在解释完业务逻辑后，简要附上对应的物理表名和核心过滤条件，供技术人员核对。
-
-            输出格式必须严格如下：
-            <think>
-            1. 业务意图：...
-            2. 取数步骤：
-               - 第一步：...
-               - 第二步：...
-            3. 技术映射：...
-            </think>
-            ```sql
-            SELECT ...
-            ```
+            【输出约束（用于快速、安全执行）】
+            先在内部完成业务口径、字段、关联和时间范围判断；不要输出思考过程、解释或 Markdown。
+            除非需要按上述规则发起 CLARIFY/CHAT，否则只输出一条可执行的 SELECT/WITH SQL。
+            用户可见的取数计划由系统根据已确认来源、校验结果和执行轨迹生成，不能把未校验草稿当成结论。
 
             【SQL 语法与图表渲染极度严格限制（防崩溃）】
             无论用户问什么，当你生成真实 SQL 时必须遵守：
@@ -2790,10 +2820,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             rag_source_candidates = discover_sources_from_ddl(
                 related_ddl or "",
                 can_view_physical=can_view_sql_payload,
+                dialect=active_db_type,
             )
-            all_source_candidates = enrich_source_candidates(
-                related_ddl or "", rag_source_candidates, active_db_type,
-            )
+            all_source_candidates = rag_source_candidates
             await emit_progress(
                 "selecting_sources",
                 f"RAG 已找到 {len(all_source_candidates)} 个候选来源，正在快速准备数据预览…",
@@ -2804,6 +2833,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 forced_tables=forced_table_candidates,
                 forbidden_tables=forbidden_table_candidates,
                 max_sources=SOURCE_PREVIEW_MAX_WORKERS,
+            )
+            await emit_agent_trajectory(
+                "确认可用于回答问题的业务来源",
+                f"RAG 召回 {len(all_source_candidates)} 个候选，按问题语义选出 {len(source_candidates)} 个优先验证来源。",
+                "先并行准备少量候选的脱敏样本，让用户和 Agent 都能尽早核对业务口径。",
+                "读取来源字段并生成受租户隔离约束的验证样本。",
             )
             query_trace.add("sources_selected", {
                 "rag_candidate_count": len(all_source_candidates),
@@ -2833,14 +2868,35 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 if not source_id or not can_preview_sources:
                     return
                 preview_start = time.time()
-                spec = build_source_preview_spec(
-                    related_ddl or "",
-                    candidate.get("internal_physical_name") or candidate.get("source_key") or "",
-                    active_db_type,
-                    normalized_customer_id,
-                    max_columns=8,
-                    max_rows=20,
-                )
+                try:
+                    physical_name = candidate.get("internal_physical_name") or candidate.get("source_key") or ""
+                    metadata_df = await asyncio.to_thread(
+                        execute_sql_with_timeout,
+                        tenant_vn,
+                        build_source_preview_metadata_sql(physical_name, active_db_type),
+                        min(float(tenant_settings.get("timeout", 30)), 5.0),
+                        SOURCE_PREVIEW_EXECUTOR,
+                        request.analysis_run_id,
+                        lambda: is_run_interrupted(request.analysis_run_id, tenant_id, username),
+                    )
+                    spec = build_source_preview_spec_from_columns(
+                        physical_name,
+                        [str(column) for column in metadata_df.columns],
+                        active_db_type,
+                        normalized_customer_id,
+                        max_columns=8,
+                        max_rows=20,
+                    )
+                except Exception as metadata_error:
+                    spec = None
+                    logger.warning(
+                        "source_preview_metadata_unavailable",
+                        source_id=source_id,
+                        source_type=candidate.get("source_type"),
+                        dialect=active_db_type,
+                        error_type=type(metadata_error).__name__,
+                        error=str(metadata_error)[:500],
+                    )
                 if not spec:
                     elapsed_ms = _elapsed_ms(preview_start)
                     mark_source_preview(
@@ -2884,6 +2940,30 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         dataframe_to_json_records(df_preview),
                         can_view_sensitive="view_sensitive_preview" in role_policies,
                     )
+                    describe_sql = build_source_preview_describe_sql(physical_name, active_db_type)
+                    if describe_sql:
+                        try:
+                            describe_df = await asyncio.to_thread(
+                                execute_sql_with_timeout,
+                                tenant_vn,
+                                describe_sql,
+                                min(float(tenant_settings.get("timeout", 30)), 5.0),
+                                SOURCE_PREVIEW_EXECUTOR,
+                                request.analysis_run_id,
+                                lambda: is_run_interrupted(request.analysis_run_id, tenant_id, username),
+                            )
+                            preview_rows = label_source_preview_rows(
+                                preview_rows,
+                                source_preview_column_labels(
+                                    dataframe_to_json_records(describe_df), spec.selected_columns
+                                ),
+                            )
+                        except Exception as describe_error:
+                            logger.info(
+                                "source_preview_labels_unavailable",
+                                source_id=source_id,
+                                error_type=type(describe_error).__name__,
+                            )
                     artifact = record_artifact(
                         request.analysis_run_id,
                         tenant_id,
@@ -2894,21 +2974,23 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         query_sql=spec.sql,
                         source_snapshot={"source_id": source_id, "preview": True},
                     )
-                    if not artifact:
-                        return
-                    mark_source_preview(
-                        request.analysis_run_id,
-                        tenant_id,
-                        username,
-                        source_id,
-                        status="ready",
-                        artifact_id=artifact["id"],
-                        message="关联数据预览已就绪。",
-                    )
+                    if artifact:
+                        mark_source_preview(
+                            request.analysis_run_id,
+                            tenant_id,
+                            username,
+                            source_id,
+                            status="ready",
+                            artifact_id=artifact["id"],
+                            message="关联数据预览已就绪。",
+                        )
                     await emit_analysis_event("source_preview_ready", {
                         "source_id": source_id,
                         "preview_status": "ready",
                         "artifact": artifact,
+                        # Compatibility mode has no durable artifact.  Keep a
+                        # bounded inline preview so it remains usable there.
+                        "preview": preview_rows if not artifact else None,
                     })
                     query_trace.add("source_preview_ready", {
                         "source_id": source_id,
@@ -3234,6 +3316,13 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
             # ====== 调用共享 SQL 生成管线 ======
             await emit_progress("generating_sql", "正在生成并审查 SQL…")
+            source_names = [str(item.get("display_name") or item.get("source_key") or "相关来源") for item in source_candidates[:3]]
+            await emit_agent_trajectory(
+                "形成可执行的取数方案",
+                f"问题要求：{actual_search_query[:120]}；当前优先参考：{'、'.join(source_names) or '已召回的相关来源'}。",
+                "先生成只读查询，并在执行前自动补齐租户隔离、行数限制和数据库方言校验；字段映射会在校验通过后确认。",
+                "生成候选 SQL 并进行真实数据库校验。",
+            )
             pipeline_start = time.time()
             pipeline_result = await asyncio.to_thread(
                 run_sql_generation_pipeline,
@@ -3254,6 +3343,8 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
                 ddl=related_ddl,
                 matched_rules=prompt_rule_docs,
+                enable_llm_review=bool(tenant_settings.get("analysis_llm_sql_review_enabled", False)),
+                can_stream_sql_draft=can_view_sql_payload,
                 on_progress=emit_threadsafe,
                 cancellation_scope=request.analysis_run_id,
                 cancellation_probe=lambda: is_run_interrupted(
@@ -3370,6 +3461,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 username,
                 confirmed_candidates,
             )
+            await emit_agent_trajectory(
+                "核对候选来源是否实际参与取数",
+                f"安全审查后的 SQL 引用了 {len(confirmed_public_sources)} 个来源。",
+                "将 SQL 已确认来源与仅用于语义验证的候选来源区分开，最终结果只基于已确认来源。",
+                "先向用户交付可查看的查询结果，再决定是否需要补充核验。",
+            )
             await emit_analysis_event("sources_verified", {
                 "sources": confirmed_public_sources,
                 "message": f"SQL 生成与安全审查已确认 {len(confirmed_public_sources)} 个实际取数来源。",
@@ -3414,6 +3511,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 ),
                 "artifact_ref": ready_artifact,
             })
+            await emit_agent_trajectory(
+                "判断首批结果是否足以回答问题",
+                f"主查询已返回 {len(json_data)} 行，并已生成可追溯的数据结果。",
+                "根据结果规模、字段画像和问题意图判断是否需要额外的统计或异常核验。",
+                "生成结论；如发现信息不足则执行一项有明确目的的补充分析。",
+            )
 
             if (
                 tenant_settings.get("analysis_adaptive_followup_enabled", True)
@@ -3435,6 +3538,12 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                         else f"首批数据已就绪。{decision.get('reason')}，系统将自动补充一步。"
                     ),
                 })
+                await emit_agent_trajectory(
+                    "决定是否追加分析步骤",
+                    decision.get("reason") or "已评估首批结果的完整性与可解释性。",
+                    "停止补充分析。" if decision.get("action") == "stop" else f"执行补充步骤：{decision.get('title') or '补充分析'}。",
+                    "生成面向用户的结果解读。" if decision.get("action") == "stop" else "执行补充查询或对已返回数据进行派生核验。",
+                )
                 if decision.get("action") != "stop" and int(decision.get("max_steps") or 0) > 0:
                     persist_adaptive_step(
                         request.analysis_run_id, tenant_id, username,
@@ -3656,6 +3765,11 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             "actual_model": actual_model,
             "real_usage": final_token_usage.get("prompt", 0),
             "thought_process": thought_process,
+            "standalone_question": actual_search_query,
+            "query_summary": build_business_logic_plan(
+                actual_search_query, safe_sql, active_db_type
+            ).get("summary", ""),
+            "context_resolution": context_resolution_public,
             "logic_plan": build_business_logic_plan(actual_search_query, safe_sql, active_db_type),
             "verification": build_result_verification(
                 json_data, safe_sql, tenant_settings.get("max_limit", 500)

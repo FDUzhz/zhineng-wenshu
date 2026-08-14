@@ -131,6 +131,8 @@ def build_run_snapshot(
     reports = db.query(InsightReport).filter(InsightReport.run_id == run.id).order_by(
         InsightReport.version.asc()
     ).all()
+    trajectory_events = [event for event in list_events(db, run.id, limit=100)
+                         if event.event_type == "agent_trajectory"]
 
     return {
         "id": run.id,
@@ -144,6 +146,11 @@ def build_run_snapshot(
         "parent_run_id": run.parent_run_id,
         "created_at": run.created_at,
         "updated_at": run.updated_at,
+        "events": [{
+            "seq": event.seq,
+            "event_type": event.event_type,
+            "payload": event.payload or {},
+        } for event in trajectory_events],
         "sources": [{
             "id": source.id,
             "display_name": source.display_name,

@@ -22,7 +22,8 @@ import {
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
   LikeOutlined, DislikeOutlined, LikeFilled, DislikeFilled, CopyOutlined,
-  CheckCircleOutlined, RightOutlined, ClockCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
+  CheckCircleOutlined, RightOutlined, ClockCircleOutlined, CloseCircleOutlined,
+  DatabaseOutlined, ExpandOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import ArtifactFilterButton from './analysis/ArtifactFilterButton';
 import SaveAnalysisTemplateButton from './analysis/SaveAnalysisTemplateButton';
@@ -295,8 +296,8 @@ const LogicPlanCard = ({ logicPlan }) => {
   );
 };
 
-const DataPreview = ({ rows = [] }) => {
-  if (!rows.length) return <div style={{ fontSize: 12, color: '#999', marginTop: 8 }}>本步骤未返回数据。</div>;
+const DataPreview = ({ rows = [], emptyText = '本步骤未返回数据。' }) => {
+  if (!rows.length) return <div style={{ fontSize: 12, color: '#999', marginTop: 8 }}>{emptyText}</div>;
   const columns = Object.keys(rows[0]).slice(0, 8);
   return (
     <div style={{ overflowX: 'auto', marginTop: 8 }}>
@@ -308,14 +309,88 @@ const DataPreview = ({ rows = [] }) => {
   );
 };
 
+const SourceValidationSummary = ({ sources = [], onOpen, onOpenSource }) => {
+  if (!sources.length) return null;
+  const readyCount = sources.filter(source => source.preview_status === 'ready').length;
+  const confirmedCount = sources.filter(source => source.status === 'confirmed').length;
+  return <div style={{ width: '100%', marginTop: 12, padding: '11px 13px', border: '1px solid #d6e4ff', background: '#f7fbff', borderRadius: 10 }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+      <div>
+        <div style={{ fontSize: 13, fontWeight: 650, color: '#175cd3' }}><DatabaseOutlined style={{ marginRight: 7 }} />关联数据已准备</div>
+        <div style={{ marginTop: 3, fontSize: 12, color: '#667085' }}>
+          {confirmedCount ? `已确认 ${confirmedCount} 个实际取数来源；` : '正在核对实际取数来源；'} {readyCount}/{sources.length} 个验证样本已就绪。
+        </div>
+      </div>
+      <Button size="small" type="primary" ghost icon={<ExpandOutlined />} onClick={() => onOpen?.()}>查看全部来源</Button>
+    </div>
+    <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
+      {sources.map((source, index) => <div key={source.id || source.source_key || index} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 10px', background: '#fff', border: '1px solid #e6f4ff', borderRadius: 8 }}>
+        <div style={{ minWidth: 0 }}><b style={{ fontSize: 13 }}>{source.display_name || `相关业务数据 ${index + 1}`}</b><div style={{ marginTop: 3 }}><Tag color={source.status === 'confirmed' ? 'green' : 'blue'}>{source.status === 'confirmed' ? 'SQL 实际取数' : '候选来源'}</Tag><Tag color={source.preview_status === 'ready' ? 'green' : source.preview_status === 'failed' ? 'default' : 'processing'}>{source.preview_status === 'ready' ? '样本已就绪' : source.preview_status === 'failed' ? '样本暂不可用' : source.preview_status === 'restricted' ? '无预览权限' : '样本准备中'}</Tag></div></div>
+        <Button size="small" onClick={() => onOpenSource?.(source.id || source.source_key || String(index))}>查看此数据</Button>
+      </div>)}
+    </div>
+  </div>;
+};
+
+const DataValidationWorkspace = ({ open, onClose, sources = [], activityFeed = [], sqlDraft = null, runId, active = false, onInterrupt, interrupting = false, focusSourceId = null }) => {
+  const [activeTab, setActiveTab] = useState('sources');
+  const [filters, setFilters] = useState({});
+  const [previewOverrides, setPreviewOverrides] = useState({});
+  const [selectedSourceId, setSelectedSourceId] = useState(focusSourceId);
+  const [focusDismissed, setFocusDismissed] = useState(false);
+  const effectiveSelectedSourceId = focusDismissed ? selectedSourceId : (focusSourceId ?? selectedSourceId);
+  const readyCount = sources.filter(source => source.preview_status === 'ready').length;
+  const confirmedCount = sources.filter(source => source.status === 'confirmed').length;
+  const visibleSources = effectiveSelectedSourceId === null ? sources : sources.filter((source, index) => (source.id || source.source_key || String(index)) === effectiveSelectedSourceId);
+  return <Modal open={open} onCancel={onClose} footer={null} width="min(1180px, calc(100vw - 32px))" style={{ top: 16 }} styles={{ body: { maxHeight: 'calc(100vh - 130px)', overflowY: 'auto', padding: '8px 2px 4px' } }} title={<span><DatabaseOutlined style={{ color: '#1677ff', marginRight: 8 }} />数据验证工作区</span>}>
+    <div style={{ padding: '0 14px 14px' }}>
+      <div style={{ color: '#667085', fontSize: 13, lineHeight: 1.65 }}>在这里核对 Agent 的候选来源、实际取数来源与脱敏验证样本。所有搜索只作用于已加载的样本，不会改变最终查询结果。</div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '12px 0' }}>
+        <Tag color="blue">候选/确认来源 {sources.length}</Tag>
+        <Tag color={confirmedCount ? 'green' : 'gold'}>SQL 已确认 {confirmedCount}</Tag>
+        <Tag color={readyCount === sources.length ? 'green' : 'processing'}>样本就绪 {readyCount}/{sources.length}</Tag>
+        {runId && <Tag>任务可恢复</Tag>}
+        {onInterrupt && <Button size="small" danger icon={<StopOutlined />} loading={interrupting} onClick={onInterrupt}>中断后续分析</Button>}
+      </div>
+      <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
+        {
+          key: 'sources', label: `来源与样本 (${sources.length})`, children: <div style={{ display: 'grid', gap: 10 }}>
+            {effectiveSelectedSourceId !== null && <Button size="small" style={{ justifySelf: 'start' }} onClick={() => { setFocusDismissed(true); setSelectedSourceId(null); }}>返回全部来源</Button>}
+            {visibleSources.map((source) => {
+              const index = sources.indexOf(source);
+              const query = filters[source.id || index] || '';
+              const sample = previewOverrides[source.preview_artifact?.id] || source.preview_artifact?.preview || [];
+              const rows = sample.filter(row => !query || Object.values(row).some(value => String(value ?? '').toLowerCase().includes(query.toLowerCase())));
+              return <section key={source.id || source.source_key || index} style={{ border: '1px solid #e4e7ec', borderRadius: 10, padding: '12px 14px', background: '#fff' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div><b>{source.display_name || `相关业务数据 ${index + 1}`}</b>{source.physical_name && <span style={{ marginLeft: 7, color: '#98a2b3', fontSize: 12 }}>({source.physical_name})</span>}</div>
+                  <Space size={4}><Tag color={source.status === 'confirmed' ? 'green' : 'blue'}>{source.status === 'confirmed' ? 'SQL 实际取数' : '待核对候选'}</Tag><Tag color={source.preview_status === 'ready' ? 'green' : source.preview_status === 'failed' ? 'default' : 'processing'}>{source.preview_status === 'ready' ? `样本已就绪（${sample.length} 行）` : source.preview_status === 'failed' ? '样本暂不可用' : source.preview_status === 'restricted' ? '无预览权限' : '正在准备样本'}</Tag></Space>
+                </div>
+                <div style={{ marginTop: 5, fontSize: 12, color: '#667085' }}>{source.reason || '正在根据问题和数据口径核对该来源的实际用途。'}</div>
+                {sample.length > 0 && <div style={{ marginTop: 10 }}><Input size="small" value={query} onChange={event => setFilters(current => ({ ...current, [source.id || index]: event.target.value }))} placeholder="搜索当前验证样本（不影响最终查询结果）" allowClear /><DataPreview rows={rows} emptyText="当前样本中没有匹配的数据。" />
+                  {source.preview_artifact?.id && <div style={{ marginTop: 8 }}><ArtifactFilterButton artifactId={source.preview_artifact.id} allowRerun={false} label="筛选验证样本" onApplied={result => setPreviewOverrides(current => ({ ...current, [source.preview_artifact.id]: result.rows || [] }))} /></div>}
+                </div>}
+              </section>;
+            })}
+          </div>
+        },
+        {
+          key: 'trajectory', label: '执行轨迹', children: <LiveActivityFeed entries={activityFeed} active={active} expanded sqlDraft={sqlDraft} />
+        }
+      ]} />
+    </div>
+  </Modal>;
+};
+
 const SourceDiscoveryPanel = ({ sources = [], onInterrupt, interrupting = false }) => {
+  const [filters, setFilters] = useState({});
   if (!sources.length) return null;
   return (
-    <div style={{ marginBottom: 12 }}>
+    <section style={{ marginBottom: 14, padding: '14px 16px', border: '1px solid #d6e4ff', background: 'linear-gradient(135deg, #f7fbff 0%, #fff 55%)', borderRadius: 12 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
         <div>
-          <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>本次关联的数据</div>
-          <div style={{ fontSize: 12, color: '#667085', marginTop: 2 }}>Agent 已从 RAG 候选中排除无关表；SQL 生成后还会再次核对实际取数来源。如果业务理解仍不正确，可立即中断。</div>
+          <div style={{ fontSize: 14, fontWeight: 650, color: '#0958d9' }}>① 关联来源与验证样本</div>
+          <div style={{ fontSize: 12, color: '#667085', marginTop: 3 }}>先查看 Agent 正在依据哪些业务表推理。样本仅用于核对数据口径与合理性，不参与最终结果筛选。</div>
         </div>
         {onInterrupt && (
           <Button size="small" danger icon={<StopOutlined />} loading={interrupting} onClick={onInterrupt}>
@@ -325,7 +400,7 @@ const SourceDiscoveryPanel = ({ sources = [], onInterrupt, interrupting = false 
       </div>
       <div style={{ display: 'grid', gap: 7, marginTop: 8 }}>
         {sources.map((source, index) => (
-          <div key={source.id || source.source_key || index} style={{ background: '#fff', border: '1px solid #d9f0ff', borderRadius: 8, padding: '8px 10px' }}>
+          <div key={source.id || source.source_key || index} style={{ background: '#fff', border: '1px solid #e6f4ff', borderRadius: 9, padding: '10px 12px' }}>
             <div style={{ fontSize: 13, fontWeight: 500 }}>
               {source.display_name || `相关业务数据 ${index + 1}`}
               {source.physical_name && <span style={{ marginLeft: 6, color: '#8c8c8c', fontWeight: 400 }}>({source.physical_name})</span>}
@@ -334,19 +409,58 @@ const SourceDiscoveryPanel = ({ sources = [], onInterrupt, interrupting = false 
               </Tag>
             </div>
             <div style={{ marginTop: 3, fontSize: 12, color: '#667085' }}>{source.reason || '与当前问题相关，正在验证实际用途。'}</div>
-            <div style={{ marginTop: 4, fontSize: 11, color: '#8c8c8c' }}>
-              数据预览：{source.preview_status === 'ready'
-                ? (source.preview_artifact?.preview?.length ? '已就绪' : '已就绪，当前权限/租户范围内无样本行')
+            <div style={{ marginTop: 7, fontSize: 12, color: source.preview_status === 'ready' ? '#237804' : '#8c8c8c' }}>
+              验证样本：{source.preview_status === 'ready'
+                ? (source.preview_artifact?.preview?.length ? '已就绪（前 20 行）' : '已就绪，当前租户范围内无样本行')
                 : source.preview_status === 'failed' ? '暂不可用'
                   : source.preview_status === 'restricted' ? '当前角色无预览权限'
-                    : '正在准备，不影响主分析'}
+                    : '正在准备…'}
             </div>
-            {source.preview_artifact?.preview?.length > 0 && <DataPreview rows={source.preview_artifact.preview} />}
+            {source.preview_artifact?.preview?.length > 0 && (() => {
+              const query = filters[source.id || index] || '';
+              const rows = source.preview_artifact.preview.filter(row => !query || Object.values(row).some(value => String(value ?? '').toLowerCase().includes(query.toLowerCase())));
+              return <div style={{ marginTop: 8 }}>
+                <Input size="small" value={query} onChange={event => setFilters(current => ({ ...current, [source.id || index]: event.target.value }))} placeholder="仅筛选本表验证样本，不影响最终结果" allowClear />
+                <DataPreview rows={rows} emptyText="没有匹配的验证样本。" />
+              </div>;
+            })()}
           </div>
         ))}
       </div>
-    </div>
+    </section>
   );
+};
+
+const AnalysisDetails = ({ logicPlan, verification, tasks, onRetry, onSkip }) => {
+  if (!logicPlan?.steps?.length && !verification?.checks?.length && !tasks?.length) return null;
+  return <details style={{ marginTop: 14, border: '1px solid #e5e7eb', borderRadius: 10, background: '#fff' }}>
+    <summary style={{ cursor: 'pointer', padding: '10px 12px', fontSize: 13, color: '#475467', fontWeight: 600 }}>查看取数逻辑、核验状态与处理过程</summary>
+    <div style={{ padding: '0 12px 12px' }}>
+      <LogicPlanCard logicPlan={logicPlan} />
+      <VerificationCard verification={verification} />
+      {tasks?.length > 0 && <div style={{ marginTop: 12 }}><QueryTaskList tasks={tasks} compact onRetry={onRetry} onSkip={onSkip} /></div>}
+    </div>
+  </details>;
+};
+
+const LiveActivityFeed = ({ entries = [], active = false, expanded = false, sqlDraft = null }) => {
+  if (!entries.length) return null;
+  const visibleEntries = expanded ? entries : entries.slice(-4);
+  return <div style={{ width: '100%', marginTop: 10, padding: '10px 12px', borderLeft: '3px solid #69b1ff', background: '#f6faff', borderRadius: '0 8px 8px 0' }}>
+    <div style={{ fontSize: 12, fontWeight: 650, color: '#175cd3' }}>{active ? 'Agent 正在推进分析' : '本次 Agent 执行轨迹'}</div>
+    <div style={{ marginTop: 5, display: 'grid', gap: 4 }}>
+      {visibleEntries.map((entry, index) => {
+        const parts = String(entry).split(' · ').filter(Boolean);
+        return <div key={`${entry}-${index}`} style={{ color: '#475467', fontSize: 12, lineHeight: 1.55, display: 'flex', gap: 7, alignItems: 'flex-start' }}>
+          <span style={{ paddingTop: 2 }}>{index === visibleEntries.length - 1 && active ? <Spin size="small" /> : <CheckCircleOutlined style={{ color: '#52c41a' }} />}</span>
+          <span>{parts.map((part, partIndex) => <React.Fragment key={`${part}-${partIndex}`}>
+            {partIndex > 0 && <br />}{part}
+          </React.Fragment>)}</span>
+        </div>;
+      })}
+    </div>
+    
+  </div>;
 };
 
 const AgentReportCard = ({ status, report, artifactRefs = [], verification, claims = [] }) => {
@@ -435,6 +549,19 @@ const TERMINAL_ANALYSIS_STATUSES = new Set([
   'COMPLETED', 'COMPLETED_DATA_ONLY', 'FAILED', 'CANCELLED', 'INTERRUPTED', 'RECOVERY_REQUIRED'
 ]);
 
+const formatAgentTrajectory = (trajectory = {}) => {
+  const target = trajectory.target || '推进分析';
+  const evidence = trajectory.evidence || '';
+  const decision = trajectory.decision || '';
+  const nextStep = trajectory.next_step || '';
+  return [
+    `目标：${target}`,
+    evidence && `证据：${evidence}`,
+    decision && `决策：${decision}`,
+    nextStep && `下一步：${nextStep}`,
+  ].filter(Boolean).join(' · ');
+};
+
 const mergeRunSnapshot = (item, snapshot) => {
   const artifacts = snapshot.artifacts || [];
   const resultArtifacts = artifacts.filter(artifact => artifact.artifact_type !== 'source_preview');
@@ -444,6 +571,9 @@ const mergeRunSnapshot = (item, snapshot) => {
     ...source,
     preview_artifact: artifacts.find(artifact => artifact.id === source.preview_artifact_id) || null
   }));
+  const trajectory = (snapshot.events || [])
+    .filter(event => event.event_type === 'agent_trajectory')
+    .map(event => formatAgentTrajectory(event.payload || {}));
   const latestReport = (snapshot.reports || []).slice(-1)[0];
   const stepTasks = snapshot.steps?.length ? snapshot.steps.map(step => ({
     id: step.id,
@@ -451,7 +581,7 @@ const mergeRunSnapshot = (item, snapshot) => {
     status: step.status === 'COMPLETED' ? 'done' : step.status === 'FAILED' ? 'error' : step.status === 'STALE' ? 'stale' : step.status === 'SKIPPED' ? 'skipped' : step.status === 'CANCELLED_BY_USER' ? 'cancelled' : step.status === 'RUNNING' ? 'running' : 'pending',
     details: [step.status === 'COMPLETED'
       ? `已完成${step.row_count === undefined || step.row_count === null ? '' : `，返回 ${step.row_count} 条`}`
-      : step.safe_error_message || (step.status === 'RUNNING' ? '正在执行并等待结果…' : step.status === 'CANCELLED_BY_USER' ? '用户已中断，该步骤未执行' : '等待上游步骤完成')]
+      : step.safe_error_message || (step.status === 'RUNNING' ? '正在执行此步骤…' : step.status === 'CANCELLED_BY_USER' ? '用户已中断，该步骤未执行' : '待上游步骤完成')]
   })) : item.query_tasks;
   return {
     ...item,
@@ -508,32 +638,27 @@ const mergeRunSnapshot = (item, snapshot) => {
       : item.agent_report,
     report_verification: latestReport?.verification || item.report_verification,
     report_claims: latestReport?.claims || item.report_claims,
-    query_tasks: stepTasks
+    query_tasks: stepTasks,
+    activity_feed: trajectory.length ? trajectory : item.activity_feed
   };
 };
 
-const InFlightAnalysis = ({ stream, onInterrupt }) => {
+const InFlightAnalysis = ({ stream, onOpenValidation }) => {
   if (!stream) return null;
   const steps = stream.analysisPlan?.steps || [];
   const results = Object.values(stream.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
   const adaptiveResults = stream.adaptiveResults || [];
+  const dataIsAlreadyStable = Boolean(stream.dataReady);
   return (
     <div style={{ width: 'min(760px, 100%)', border: '1px solid #bae0ff', background: '#f0f7ff', borderRadius: 10, padding: '12px 14px' }}>
-      <SourceDiscoveryPanel sources={stream.sources || []} onInterrupt={stream.runId ? onInterrupt : null} interrupting={stream.interrupting} />
+      {!dataIsAlreadyStable && <SourceValidationSummary sources={stream.sources || []} onOpen={onOpenValidation} />}
       {steps.length > 0 && <div>
         <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>分析计划</div>
         <div style={{ display: 'grid', gap: 5, marginTop: 7 }}>
           {steps.map((step, index) => <div key={step.id ?? index} style={{ fontSize: 12, color: '#4b5563' }}>{index + 1}. <b>{step.title || step.label}</b>{step.detail ? `：${step.detail}` : ''}</div>)}
         </div>
       </div>}
-      {stream.dataReady && <div style={{ marginTop: steps.length ? 12 : 0 }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>数据已就绪（{stream.dataReady.verification?.row_count ?? stream.dataReady.data?.length ?? 0} 条）</div>
-        {stream.dataReady.artifact_ref
-          ? <div style={{ marginTop: 6, fontSize: 12, color: '#667085' }}>稳定数据卡已显示在上方，可在 Agent 总结期间直接操作。</div>
-          : <DataPreview rows={stream.dataReady.data || []} />}
-        <LogicPlanCard logicPlan={stream.dataReady.logic_plan} />
-        <VerificationCard verification={stream.dataReady.verification} />
-      </div>}
+      {dataIsAlreadyStable && <div style={{ marginTop: steps.length ? 12 : 0, fontSize: 12, color: '#667085' }}>数据已显示在上方，Agent 正在继续总结。</div>}
       {stream.adaptiveDecision && <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 7, background: '#fffbe6', color: '#8c6d1f', fontSize: 12 }}>
         <b>观察后的下一步：</b>{stream.adaptiveDecision.message || stream.adaptiveDecision.decision?.reason}
       </div>}
@@ -727,7 +852,14 @@ export default function MainWorkspace({
   const [loadingMap, setLoadingMap] = useState({});
   const [queryTaskMap, setQueryTaskMap] = useState({});
   const [streamAnalysisMap, setStreamAnalysisMap] = useState({});
+  const [validationWorkspaceMessageId, setValidationWorkspaceMessageId] = useState(null);
+  const [validationWorkspaceSourceId, setValidationWorkspaceSourceId] = useState(null);
   const currentLoading = loadingMap[activeSessionId] || false;
+  const activeStream = streamAnalysisMap[activeSessionId];
+  const hasDurableInFlightCard = Boolean(
+    activeStream?.runId
+    && messages.some(item => item.id === `analysis-${activeStream.runId}`)
+  );
   const messagesEndRef = useRef(null);
   const abortControllerRef = useRef(null);
   const recoveredRunIdsRef = useRef(new Set());
@@ -1073,10 +1205,12 @@ export default function MainWorkspace({
     // SSE 动态进度文本
     setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: "正在连接 AI 引擎…" }));
     let currentQueryTasks = createInitialQueryTasks();
-    let currentAnalysis = { runId: precreatedRunId, sources: [], analysisPlan: null, subtasks: {}, dataReady: null, adaptiveDecision: null, adaptiveResults: [], interrupting: false };
+    let currentAnalysis = { runId: precreatedRunId, sources: [], analysisPlan: null, subtasks: {}, dataReady: null, adaptiveDecision: null, adaptiveResults: [], interrupting: false, sqlDraft: null };
     let durableMessageId = precreatedRunId ? `analysis-${precreatedRunId}` : null;
+    let streamMessageId = durableMessageId || `analysis-stream-${now}`;
     const persistRunPlaceholder = runId => {
       durableMessageId = `analysis-${runId}`;
+      streamMessageId = durableMessageId;
       setMessages(current => {
         if (current.some(item => item.analysis_run_id === runId)) return current;
         return [...current, {
@@ -1087,22 +1221,22 @@ export default function MainWorkspace({
           analysis_status: 'CREATED',
           run_snapshot_loaded: false,
           message: '分析任务已创建，正在识别关联数据。刷新页面不会中断执行。',
+          activity_feed: ['已创建可恢复任务，正在连接数据源。'],
           query_tasks: currentQueryTasks,
           createdAt: Date.now()
         }];
       });
     };
-    let lastFeedbackAt = Date.now();
-    const feedbackTimer = window.setInterval(() => {
-      if (!currentAnalysis.interrupting && Date.now() - lastFeedbackAt >= 12000) {
-        const elapsedSeconds = Math.max(1, Math.round((Date.now() - now) / 1000));
-        setLoadingTextMap(prev => ({
-          ...prev,
-          [reqSessionId]: `系统仍在处理，已等待 ${elapsedSeconds} 秒；可继续查看已返回的中间结果。`
-        }));
-        lastFeedbackAt = Date.now();
-      }
-    }, 3000);
+    const appendActivity = activity => {
+      if (!activity) return;
+      setMessages(current => current.map(item => item.id === streamMessageId
+        ? {
+          ...item,
+          activity_feed: [...(item.activity_feed || []).filter(entry => entry !== activity), activity].slice(-8),
+          query_tasks: currentQueryTasks
+        }
+        : item));
+    };
     setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
     setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
 
@@ -1209,18 +1343,27 @@ export default function MainWorkspace({
           if (!line.startsWith('data: ')) continue;
           try {
             const event = JSON.parse(line.slice(6));
-            lastFeedbackAt = Date.now();
-
             if (event.type === 'progress') {
+              if (event.stage === 'sql_draft' && event.detail?.sql) {
+                currentAnalysis = { ...currentAnalysis, sqlDraft: event.detail.sql };
+                setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+                setMessages(current => current.map(item => item.id === streamMessageId ? { ...item, sql_draft: event.detail.sql } : item));
+              }
               setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
               currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
+              appendActivity(event.msg);
             } else if (event.type === 'task') {
               currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
               if (event.msg) {
                 setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
+                appendActivity(event.msg);
               }
+            } else if (event.type === 'agent_trajectory') {
+              const summary = formatAgentTrajectory(event.data || {});
+              setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: (event.data || {}).next_step || (event.data || {}).target || 'Agent 正在根据当前证据决定下一步…' }));
+              appendActivity(summary);
             } else if (event.type === 'analysis_plan') {
               const payload = event.data || {};
               const steps = payload.steps || payload.logic_plan?.steps || [];
@@ -1241,15 +1384,34 @@ export default function MainWorkspace({
                 [reqSessionId]: payload.message || '已找到相关数据，系统正在继续分析…'
               }));
               setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+              setMessages(current => current.map(item => item.id === streamMessageId
+                ? {
+                  ...item,
+                  message: payload.message || item.message,
+                  analysis_sources: currentAnalysis.sources,
+                  analysis_status: 'DISCOVERING_SOURCES',
+                  query_tasks: currentQueryTasks
+                }
+                : item));
             } else if (event.type === 'source_preview_ready') {
               const payload = event.data || {};
               const updatedSources = (currentAnalysis.sources || []).map(source =>
                 source.id === payload.source_id
-                  ? { ...source, preview_status: payload.preview_status, preview_artifact: payload.artifact || null }
+                  ? {
+                    ...source,
+                    preview_status: payload.preview_status,
+                    preview_artifact: payload.artifact || (payload.preview ? { preview: payload.preview } : null)
+                  }
                   : source
               );
               currentAnalysis = { ...currentAnalysis, sources: updatedSources };
               setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+              // A stable result card may already have been rendered while the
+              // preview query was finishing. Keep that card's source snapshot
+              // in sync, otherwise the delivered preview remains invisible.
+              setMessages(current => current.map(item => item.id === streamMessageId
+                ? { ...item, analysis_sources: updatedSources }
+                : item));
             } else if (event.type === 'sources_verified') {
               const payload = event.data || {};
               const previousById = Object.fromEntries((currentAnalysis.sources || []).map(source => [source.id, source]));
@@ -1264,6 +1426,14 @@ export default function MainWorkspace({
                 [reqSessionId]: payload.message || '已核对实际取数来源，正在整理结果…'
               }));
               setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+              setMessages(current => current.map(item => item.id === streamMessageId
+                ? {
+                  ...item,
+                  message: payload.message || item.message,
+                  analysis_sources: verifiedSources,
+                  query_tasks: currentQueryTasks
+                }
+                : item));
             } else if (event.type === 'subtask_result') {
               const payload = event.data || {};
               const stableSubtask = {
@@ -1282,7 +1452,7 @@ export default function MainWorkspace({
               }));
               const subtaskItems = Object.values(currentAnalysis.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
               const stableComplexMessage = {
-                id: durableMessageId || `analysis-stream-${now}`,
+                id: streamMessageId,
                 role: 'system',
                 type: 'analysis_run',
                 title: '多维度分析结果',
@@ -1292,6 +1462,7 @@ export default function MainWorkspace({
                 artifact_refs: subtaskItems.map(item => item.artifact_ref).filter(Boolean),
                 analysis_run_id: currentAnalysis.runId,
                 analysis_sources: currentAnalysis.sources,
+                sql_draft: currentAnalysis.sqlDraft,
                 analysis_plan: currentAnalysis.analysisPlan,
                 analysis_status: 'DATA_READY',
                 run_snapshot_loaded: true,
@@ -1314,7 +1485,7 @@ export default function MainWorkspace({
                 [reqSessionId]: { ...(prev[reqSessionId] || {}), dataReady: stableData }
               }));
               const stableDataMessage = {
-                id: durableMessageId || `analysis-stream-${now}`,
+                id: streamMessageId,
                 role: 'system',
                 type: 'analysis_run',
                 title: payload.title || '查询结果',
@@ -1327,6 +1498,7 @@ export default function MainWorkspace({
                 artifact_refs: payload.artifact_ref ? [payload.artifact_ref] : [],
                 analysis_run_id: currentAnalysis.runId,
                 analysis_sources: currentAnalysis.sources,
+                sql_draft: currentAnalysis.sqlDraft,
                 analysis_status: 'DATA_READY',
                 run_snapshot_loaded: true,
                 query_tasks: currentQueryTasks
@@ -1379,7 +1551,10 @@ export default function MainWorkspace({
                 logic_plan,
                 verification,
                 adaptive_results,
-                artifact_refs
+                artifact_refs,
+                standalone_question,
+                query_summary,
+                context_resolution
               } = data;
 
               // 自动校准 Token 估算系数：真实用量减去文本估算值 = RAG 隐藏开销
@@ -1390,7 +1565,7 @@ export default function MainWorkspace({
               }
 
               const finalSystemMessage = {
-                id: durableMessageId || Date.now() + 1,
+                id: streamMessageId,
                 role: 'system',
                 title: title,
                 message: replyMsg,
@@ -1404,6 +1579,9 @@ export default function MainWorkspace({
                 matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
                 sql_generation_prompt: sql_generation_prompt || '',
                 thought_process: thought_process,
+                standalone_question: standalone_question || query,
+                query_summary: query_summary || logic_plan?.summary || '',
+                context_resolution: context_resolution || null,
                 tokens: token_usage?.ai,
                 sub_results: (sub_results || []).map((sub) => ({
                   ...sub,
@@ -1421,6 +1599,7 @@ export default function MainWorkspace({
                 analysis_plan: currentAnalysis.analysisPlan,
                 analysis_run_id: currentAnalysis.runId,
                 analysis_sources: currentAnalysis.sources,
+                sql_draft: currentAnalysis.sqlDraft,
                 artifact_refs: artifact_refs || [],
                 query_tasks: currentQueryTasks,
                 analysis_status: data.interrupted ? 'INTERRUPTED' : 'COMPLETED',
@@ -1430,7 +1609,7 @@ export default function MainWorkspace({
                 const withUsage = current.map(messageItem => messageItem.id === now
                   ? { ...messageItem, tokens: token_usage?.user }
                   : messageItem);
-                const existingIndex = withUsage.findIndex(messageItem => messageItem.id === durableMessageId);
+                const existingIndex = withUsage.findIndex(messageItem => messageItem.id === streamMessageId);
                 if (existingIndex < 0) return [...withUsage, finalSystemMessage];
                 return withUsage.map((messageItem, index) => index === existingIndex
                   ? { ...messageItem, ...finalSystemMessage }
@@ -1459,7 +1638,7 @@ export default function MainWorkspace({
       if (error.name === 'AbortError' || axios.isCancel(error)) {
         currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
         const interruptedMessage = {
-          id: durableMessageId || Date.now() + 1,
+          id: streamMessageId,
           role: 'system',
           title: '分析已中断',
           message: `已停止后续分析，停止前完成的数据仍保留在下方。`,
@@ -1471,13 +1650,13 @@ export default function MainWorkspace({
           query_tasks: currentQueryTasks,
           analysis_status: 'INTERRUPTED'
         };
-        setMessages(current => current.some(item => item.id === durableMessageId)
-          ? current.map(item => item.id === durableMessageId ? { ...item, ...interruptedMessage } : item)
+        setMessages(current => current.some(item => item.id === streamMessageId)
+          ? current.map(item => item.id === streamMessageId ? { ...item, ...interruptedMessage } : item)
           : [...current, interruptedMessage]);
       } else {
         currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
         const failedMessage = {
-          id: durableMessageId || Date.now() + 1,
+          id: streamMessageId,
           role: 'system',
           message: `请求失败: ${error.message}`,
           analysis_run_id: currentAnalysis.runId,
@@ -1485,12 +1664,11 @@ export default function MainWorkspace({
           recovery_connection_state: currentAnalysis.runId ? 'retrying' : undefined,
           query_tasks: currentQueryTasks
         };
-        setMessages(current => current.some(item => item.id === durableMessageId)
-          ? current.map(item => item.id === durableMessageId ? { ...item, ...failedMessage } : item)
+        setMessages(current => current.some(item => item.id === streamMessageId)
+          ? current.map(item => item.id === streamMessageId ? { ...item, ...failedMessage } : item)
           : [...current, failedMessage]);
       }
     } finally {
-      window.clearInterval(feedbackTimer);
       setLoadingMap(prev => ({ ...prev, [reqSessionId]: false }));
       setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: '' }));
       setStreamAnalysisMap(prev => {
@@ -2148,6 +2326,8 @@ export default function MainWorkspace({
           messages.map((item, index) => {
             const isTextOnly = item.chart_suggestion === 'text_only' || item.chart_suggestion === 'table';
             const questionTime = item.role === 'user' ? formatQuestionTime(item) : '';
+            const isAnalysisMessage = item.role === 'system' && (item.type === 'analysis_run' || item.analysis_run_id);
+            const analysisIsTerminal = TERMINAL_ANALYSIS_STATUSES.has(item.analysis_status);
             return (
               <div key={item.id || index} id={`msg-${item.id}`} className={`message-wrapper ${item.role}`} style={{ display: 'flex', marginBottom: '24px', flexDirection: item.role === 'user' ? 'row-reverse' : 'row' }}>
                 <div className="avatar" style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: item.role === 'user' ? '#1677ff' : '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0' }}>
@@ -2189,38 +2369,7 @@ export default function MainWorkspace({
                       )
                     ) : (
                       <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
-                        <ReactMarkdown>
-                          {item.message || item.content}
-                        </ReactMarkdown>
-                        {item.analysis_sources?.length > 0 && (
-                          <div style={{ marginTop: 12 }}>
-                            <SourceDiscoveryPanel sources={item.analysis_sources} />
-                          </div>
-                        )}
-                        {item.mode === 'complex' && <LogicPlanCard logicPlan={item.analysis_plan} />}
-                        <LogicPlanCard logicPlan={item.logic_plan} />
-                        <VerificationCard verification={item.verification} />
-                        {item.query_tasks?.length > 0 && (
-                          <div style={{ marginTop: 12 }}>
-                            <QueryTaskList
-                              tasks={item.query_tasks}
-                              compact
-                              onRetry={item.run_snapshot_loaded && item.analysis_run_id
-                                ? task => handleRetryAnalysisStep(item.analysis_run_id, task)
-                                : null}
-                              onSkip={item.run_snapshot_loaded && item.analysis_run_id
-                                ? task => handleSkipAnalysisStep(item.analysis_run_id, task)
-                                : null}
-                            />
-                          </div>
-                        )}
-                        <AgentReportCard
-                          status={item.report_status}
-                          report={item.agent_report}
-                          artifactRefs={item.artifact_refs || []}
-                          verification={item.report_verification}
-                          claims={item.report_claims || []}
-                        />
+                        {!isAnalysisMessage || !analysisIsTerminal ? <ReactMarkdown>{item.message || item.content}</ReactMarkdown> : <div style={{ fontWeight: 600, color: '#1d2939' }}>{item.title || '分析已完成'}</div>}
                         {item.analysis_status === 'RECOVERY_REQUIRED' && (
                           <RecoveryRequiredCard
                             loading={item.resume_loading}
@@ -2279,8 +2428,20 @@ export default function MainWorkspace({
                     </div>
                   )}
 
+                  {item.role === 'system' && item.analysis_sources?.length > 0 && (
+                    <div style={{ marginTop: 12, width: '100%' }}>
+                      <LiveActivityFeed entries={item.activity_feed} active={!TERMINAL_ANALYSIS_STATUSES.has(item.analysis_status)} sqlDraft={canViewSql ? item.sql_draft : null} />
+                      <SourceValidationSummary sources={item.analysis_sources} onOpen={() => { setValidationWorkspaceSourceId(null); setValidationWorkspaceMessageId(item.id); }} onOpenSource={sourceId => { setValidationWorkspaceSourceId(sourceId); setValidationWorkspaceMessageId(item.id); }} />
+                    </div>
+                  )}
+
+                  {item.role === 'system' && !item.analysis_sources?.length && (
+                    <LiveActivityFeed entries={item.activity_feed} active={!TERMINAL_ANALYSIS_STATUSES.has(item.analysis_status)} sqlDraft={canViewSql ? item.sql_draft : null} />
+                  )}
+
                   {(item.sql || Array.isArray(item.data)) && (
-                    <div id={item.artifact_refs?.[0]?.id ? `artifact-${item.artifact_refs[0].id}` : undefined} style={{ marginTop: '12px', width: '100%', minWidth: '600px', scrollMarginTop: 20 }}>
+                    <section id={item.artifact_refs?.[0]?.id ? `artifact-${item.artifact_refs[0].id}` : undefined} style={{ marginTop: '12px', width: '100%', scrollMarginTop: 20, border: '1px solid #d9e2f2', borderRadius: 12, padding: 12, background: '#fff' }}>
+                      <div style={{ marginBottom: 10, fontSize: 14, fontWeight: 650, color: '#1d2939' }}>② 查询结果</div>
                       <ResultPanel
                         artifactId={item.artifact_refs?.[0]?.id}
                         artifactRowCount={item.artifact_refs?.[0]?.row_count}
@@ -2308,7 +2469,38 @@ export default function MainWorkspace({
                               : messageItem.artifact_refs
                           } : messageItem))}
                         />
+                        <div style={{ marginTop: 5, color: '#98a2b3', fontSize: 11 }}>此操作会重新计算最终查询结果；数据验证工作区内的样本搜索不会改变这里的数据。</div>
                       </div>
+                    </section>
+                  )}
+
+                  {isAnalysisMessage && analysisIsTerminal && item.message && (
+                    <section style={{ marginTop: 12, width: '100%', padding: '14px 16px', border: '1px solid #b7eb8f', background: '#f6ffed', borderRadius: 12 }}>
+                      <div style={{ color: '#237804', fontSize: 14, fontWeight: 650, marginBottom: 6 }}>③ 结论与解读</div>
+                      <div className="markdown-body" style={{ color: '#1d2939', fontSize: 14, lineHeight: 1.7 }}><ReactMarkdown>{item.message}</ReactMarkdown></div>
+                    </section>
+                  )}
+
+                  {item.role === 'system' && (
+                    <div style={{ width: '100%' }}>
+                      <AnalysisDetails
+                        logicPlan={item.mode === 'complex' ? item.analysis_plan : item.logic_plan}
+                        verification={item.verification}
+                        tasks={item.query_tasks}
+                        onRetry={item.run_snapshot_loaded && item.analysis_run_id
+                          ? task => handleRetryAnalysisStep(item.analysis_run_id, task)
+                          : null}
+                        onSkip={item.run_snapshot_loaded && item.analysis_run_id
+                          ? task => handleSkipAnalysisStep(item.analysis_run_id, task)
+                          : null}
+                      />
+                      <AgentReportCard
+                        status={item.report_status}
+                        report={item.agent_report}
+                        artifactRefs={item.artifact_refs || []}
+                        verification={item.report_verification}
+                        claims={item.report_claims || []}
+                      />
                     </div>
                   )}
 
@@ -2626,7 +2818,24 @@ export default function MainWorkspace({
             );
           })
         )}
-        {currentLoading && (
+        {validationWorkspaceMessageId && (() => {
+          const selectedMessage = messages.find(item => item.id === validationWorkspaceMessageId);
+          if (!selectedMessage) return null;
+          const isActiveRun = activeStream?.runId && activeStream.runId === selectedMessage.analysis_run_id;
+          return <DataValidationWorkspace
+            open
+            onClose={() => { setValidationWorkspaceMessageId(null); setValidationWorkspaceSourceId(null); }}
+            sources={selectedMessage.analysis_sources || []}
+            activityFeed={selectedMessage.activity_feed || []}
+            sqlDraft={canViewSql ? selectedMessage.sql_draft : null}
+            runId={selectedMessage.analysis_run_id}
+            active={Boolean(isActiveRun && !TERMINAL_ANALYSIS_STATUSES.has(selectedMessage.analysis_status))}
+            onInterrupt={isActiveRun ? handleInterruptAnalysis : null}
+            interrupting={Boolean(isActiveRun && activeStream?.interrupting)}
+            focusSourceId={validationWorkspaceSourceId}
+          />;
+        })()}
+        {currentLoading && !hasDurableInFlightCard && (
           <div style={{ display: 'flex', marginBottom: '24px' }}>
              <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, marginRight: '16px' }}>
                 <RobotOutlined />
@@ -2636,7 +2845,9 @@ export default function MainWorkspace({
                  <Spin size="small" style={{ marginRight: 8 }} />
                  <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
                </div>
-               <InFlightAnalysis stream={streamAnalysisMap[activeSessionId]} onInterrupt={handleInterruptAnalysis} />
+               <InFlightAnalysis stream={streamAnalysisMap[activeSessionId]} onInterrupt={handleInterruptAnalysis} onOpenValidation={streamAnalysisMap[activeSessionId]?.runId ? () => {
+                 setValidationWorkspaceMessageId(`analysis-${streamAnalysisMap[activeSessionId].runId}`);
+               } : null} />
                <QueryTaskList tasks={queryTaskMap[activeSessionId] || []} />
              </div>
           </div>

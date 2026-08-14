@@ -1,10 +1,17 @@
-from services.analysis.source_preview import build_source_preview_spec, mask_source_preview_rows
+from services.analysis.source_preview import (
+    build_source_preview_describe_sql,
+    build_source_preview_metadata_sql,
+    build_source_preview_spec_from_columns,
+    label_source_preview_rows,
+    mask_source_preview_rows,
+    source_preview_column_labels,
+)
 
 
 def test_source_preview_selects_bounded_columns_and_injects_tenant():
-    ddl = "CREATE TABLE orders (id INT, CustomerId TEXT, amount REAL, created_at TEXT);"
-
-    spec = build_source_preview_spec(ddl, "orders", "sqlite", "tenant_a", max_columns=2, max_rows=20)
+    spec = build_source_preview_spec_from_columns(
+        "orders", ["id", "CustomerId", "amount", "created_at"], "sqlite", "tenant_a", max_columns=2, max_rows=20
+    )
 
     assert spec is not None
     assert spec.selected_columns == ["id", "amount"]
@@ -12,35 +19,31 @@ def test_source_preview_selects_bounded_columns_and_injects_tenant():
     assert "LIMIT 20" in spec.sql
 
 
-def test_source_preview_refuses_table_not_present_in_ddl():
-    assert build_source_preview_spec("CREATE TABLE orders (id INT);", "users", "sqlite", None) is None
+def test_source_preview_refuses_tenant_scoped_source_without_customer_id():
+    assert build_source_preview_spec_from_columns("orders", ["id", "CustomerId", "amount"], "sqlite", None) is None
 
 
-def test_source_preview_supports_view_projection_and_injects_tenant():
-    ddl = "CREATE VIEW order_summary AS SELECT id, CustomerId, amount AS total FROM orders;"
-
-    spec = build_source_preview_spec(ddl, "order_summary", "mysql", "tenant_a", max_rows=20)
+def test_source_preview_is_built_from_database_schema_metadata():
+    spec = build_source_preview_spec_from_columns(
+        "order_summary", ["store_name", "CustomerId", "first_purchase_members"], "mysql", "tenant_a"
+    )
 
     assert spec is not None
-    assert spec.selected_columns == ["id", "total"]
-    assert "FROM order_summary" in spec.sql
+    assert spec.selected_columns == ["store_name", "first_purchase_members"]
     assert "`CustomerId` = 'tenant_a'" in spec.sql
-    assert "LIMIT 20" in spec.sql
+    assert "LIMIT 0" in build_source_preview_metadata_sql("order_summary", "mysql")
 
 
-def test_source_preview_supports_explicit_view_column_list():
-    ddl = "CREATE VIEW order_summary (id, CustomerId, total) AS SELECT a, b, c FROM orders;"
+def test_source_preview_uses_clickhouse_column_comments_as_display_labels():
+    labels = source_preview_column_labels(
+        [{"name": "ChannelSource", "comment": "渠道来源"}, {"name": "CreatedTime", "comment": "创建时间"}],
+        ["ChannelSource", "CreatedTime"],
+    )
 
-    spec = build_source_preview_spec(ddl, "order_summary", "mysql", "tenant_a")
-
-    assert spec is not None
-    assert spec.selected_columns == ["id", "total"]
-
-
-def test_source_preview_refuses_view_with_unknown_star_schema():
-    ddl = "CREATE VIEW order_summary AS SELECT orders.* FROM orders;"
-
-    assert build_source_preview_spec(ddl, "order_summary", "mysql", "tenant_a") is None
+    assert build_source_preview_describe_sql("mka_memberses", "clickhouse") == "DESCRIBE TABLE mka_memberses"
+    assert label_source_preview_rows([{"ChannelSource": "线上", "CreatedTime": "2026-01-01"}], labels) == [
+        {"渠道来源": "线上", "创建时间": "2026-01-01"}
+    ]
 
 
 def test_sensitive_source_preview_values_are_masked():

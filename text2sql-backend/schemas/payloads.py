@@ -176,6 +176,7 @@ class SystemSettingsRequest(BaseModel):
     analysis_adaptive_followup_enabled: Optional[bool] = None
     analysis_auto_report_enabled: Optional[bool] = None
     analysis_templates_enabled: Optional[bool] = None
+    analysis_llm_sql_review_enabled: Optional[bool] = None
 
 
 # =============================================================================

@@ -4,15 +4,14 @@ import json
 import re
 
 
-DEPENDENCY_MARKERS = [
-    "这个", "那个", "它", "他们", "这些", "上述", "上面", "刚才", "前面",
-    "继续", "再看", "换成", "改成", "只看", "那如果", "如果是", "呢",
-    "按这个", "基于上面", "对这些",
-]
+def compact_history_for_context_gate(history: list, max_turns: int = 4, include_sql: bool = True) -> str:
+    """Build bounded, business-facing context for query rewriting.
 
-
-def compact_history_for_context_gate(history: list, max_turns: int = 2, include_sql: bool = True) -> str:
-    """Build a tiny history string for context-dependency classification or rewrite."""
+    Keep the original user wording, the previously resolved standalone
+    question and a business summary of executed SQL.  Raw SQL is deliberately
+    excluded: it adds tokens and can bias a follow-up toward implementation
+    details instead of the user's intended business question.
+    """
     if not history:
         return ""
 
@@ -28,12 +27,28 @@ def compact_history_for_context_gate(history: list, max_turns: int = 2, include_
             if content:
                 current_turn.append(f"用户: {content[:160]}")
         elif role == "system":
-            content = str(m.get("content", "")).strip()
-            sql = str(m.get("sql", "")).strip()
-            if content:
-                current_turn.append(f"AI: {content[:160]}")
-            elif include_sql and sql:
-                current_turn.append(f"AI SQL: {sql[:160]}")
+            standalone_question = str(m.get("standalone_question", "")).strip()
+            query_summary = str(m.get("query_summary", "")).strip()
+            logic_plan = m.get("logic_plan") if isinstance(m.get("logic_plan"), dict) else {}
+            if not standalone_question:
+                standalone_question = str(logic_plan.get("question", "")).strip()
+            if not query_summary:
+                query_summary = str(logic_plan.get("summary", "")).strip()
+                steps = logic_plan.get("steps") if isinstance(logic_plan.get("steps"), list) else []
+                if steps:
+                    step_text = "；".join(
+                        f"{item.get('label', '')}：{item.get('detail', '')}"
+                        for item in steps[:4] if isinstance(item, dict)
+                    )
+                    query_summary = f"{query_summary}；{step_text}".strip("；")
+            if not query_summary:
+                # Sessions created before structured summaries were added can
+                # still contribute a short answer-level business description.
+                query_summary = str(m.get("message") or m.get("content") or "").strip()
+            if standalone_question:
+                current_turn.append(f"独立化问题: {standalone_question[:240]}")
+            if query_summary:
+                current_turn.append(f"已执行查询的业务摘要: {query_summary[:320]}")
     if current_turn:
         turn_items.append(current_turn)
 
@@ -43,60 +58,77 @@ def compact_history_for_context_gate(history: list, max_turns: int = 2, include_
     return "\n".join(items)
 
 
-def has_obvious_context_dependency(query: str) -> bool:
-    """Fast hard rule for explicit follow-up wording."""
-    q = (query or "").strip()
-    if not q:
-        return False
-    return any(marker in q for marker in DEPENDENCY_MARKERS)
+def resolve_conversational_query(client, model: str, query: str, context: str) -> dict:
+    """Resolve a turn against structured history without keyword routing.
 
-
-def classify_context_need_with_llm(client, model: str, query: str, history: list) -> tuple[bool, str, str]:
+    The result is deliberately limited to a small, auditable contract.  It is
+    a query-planning aid, never an authorization or SQL-safety control.
     """
-    Use a small/fast LLM call to decide whether the latest query needs history.
-
-    Returns: (use_context, reason, source)
-    """
-    history_text = compact_history_for_context_gate(history, max_turns=2)
-    if not history_text:
-        return False, "no_history", "rule"
-
     prompt = f"""
-你是对话上下文依赖判断器。判断【最新问题】是否必须依赖历史对话才能完整理解。
-只输出 JSON，不要输出解释性文字：
-{{"use_context": true/false, "reason": "简短原因"}}
+你是企业数据问答的上下文消解器。请只依据给定的历史摘要，处理最新问题。
 
-判断标准：
-- 如果最新问题省略了业务主体、指标、筛选对象，且需要历史补全，则 use_context=true。
-- 如果最新问题本身已经是完整独立的数据查询问题，则 use_context=false。
-- 不要判断能否生成 SQL，只判断是否需要历史上下文。
+你必须选择一种 action：
+- independent：最新问题可独立查询；standalone_question 保留完整问题。
+- follow_up：最新问题承接历史；将继承后的完整、可独立检索的问题写入 standalone_question。
+- clarify：历史不足、存在多个可能承接的结果，或用户意图仍不完整；提出一个简短澄清问题。
 
-历史对话：
-{history_text}
+不要生成 SQL；不要杜撰业务字段、指标或筛选条件；不要输出思考过程。
+只输出 JSON：
+{{
+  "action": "independent|follow_up|clarify",
+  "standalone_question": "",
+  "inherited": ["仅列出实际继承的业务条件"],
+  "overridden": ["仅列出本轮覆盖的业务条件"],
+  "clarification": ""
+}}
 
-最新问题：
+【最近有效对话摘要】
+{context or '（无）'}
+
+【当前轮问题】
 {query}
 """
     try:
-        resp = client.chat.completions.create(
+        response = client.chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
         )
-        content = (resp.choices[0].message.content or "").strip()
+        content = (response.choices[0].message.content or "").strip()
         json_match = re.search(r"\{.*\}", content, re.DOTALL)
         if not json_match:
-            return False, "classifier_returned_non_json", "llm_fallback"
+            raise ValueError("resolver_returned_non_json")
         payload = json.loads(json_match.group())
-        return bool(payload.get("use_context")), str(payload.get("reason") or ""), "llm"
-    except Exception as e:
-        return False, f"classifier_failed: {str(e)}", "llm_fallback"
-
-
-def should_use_conversation_context(client, model: str, query: str, history: list) -> tuple[bool, str, str]:
-    """Decide whether to load history and run query rewrite."""
-    if not history:
-        return False, "no_history", "rule"
-    if has_obvious_context_dependency(query):
-        return True, "obvious_follow_up_marker", "rule"
-    return classify_context_need_with_llm(client, model, query, history)
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in {"independent", "follow_up", "clarify"}:
+            raise ValueError("resolver_returned_invalid_action")
+        standalone_question = str(payload.get("standalone_question") or "").strip()
+        clarification = str(payload.get("clarification") or "").strip()
+        if action != "clarify" and not standalone_question:
+            raise ValueError("resolver_returned_empty_question")
+        if action == "clarify" and not clarification:
+            clarification = "为了准确查询，您希望基于哪一项上轮结果继续分析？"
+        return {
+            "action": action,
+            "standalone_question": standalone_question,
+            "inherited": [str(item)[:160] for item in payload.get("inherited", []) if str(item).strip()][:8],
+            "overridden": [str(item)[:160] for item in payload.get("overridden", []) if str(item).strip()][:8],
+            "clarification": clarification,
+            "prompt": prompt,
+            "content": content,
+            "response": response,
+            "fallback": False,
+        }
+    except Exception as exc:
+        return {
+            "action": "independent",
+            "standalone_question": query,
+            "inherited": [],
+            "overridden": [],
+            "clarification": "",
+            "prompt": prompt,
+            "content": "",
+            "response": None,
+            "fallback": True,
+            "error": str(exc),
+        }

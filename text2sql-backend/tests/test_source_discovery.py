@@ -18,5 +18,27 @@ def test_source_discovery_shows_names_with_permission_and_deduplicates():
     sources = discover_sources_from_ddl(ddl, can_view_physical=True)
 
     assert len(sources) == 1
-    assert sources[0]["display_name"] == "orders"
+    assert sources[0]["display_name"] == "相关业务数据 1"
     assert sources[0]["physical_name"] == "orders"
+
+
+def test_source_discovery_prefers_table_comment_as_business_name():
+    ddl = "-- 会员档案\nCREATE TABLE `mka_memberses` (Id Int32) COMMENT '会员主数据表';"
+
+    sources = discover_sources_from_ddl(ddl, can_view_physical=True, dialect="clickhouse")
+
+    assert sources[0]["display_name"] == "会员主数据表"
+    assert sources[0]["physical_name"] == "mka_memberses"
+
+
+def test_source_discovery_tokenizes_incomplete_clickhouse_comment_ddl():
+    ddl = """
+        CREATE TABLE `mka_memberses` (
+          Id Int32 -- 会员ID,
+          CustomerId Nullable(Int32) -- 客户ID
+        ) ENGINE = MergeTree ORDER BY Id;
+    """
+
+    sources = discover_sources_from_ddl(ddl, can_view_physical=True, dialect="clickhouse")
+
+    assert [(source["source_key"], source["source_type"]) for source in sources] == [("mka_memberses", "table")]

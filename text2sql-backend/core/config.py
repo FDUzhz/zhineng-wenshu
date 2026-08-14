@@ -62,6 +62,10 @@ def get_default_tenant_settings():
         "analysis_adaptive_followup_enabled": True,
         "analysis_auto_report_enabled": True,
         "analysis_templates_enabled": True,
+        # The database validator and AST safety gate remain mandatory.  This
+        # optional second LLM pass is useful for diagnostic environments but
+        # adds a full model round-trip to every ordinary query.
+        "analysis_llm_sql_review_enabled": False,
         "analysis_event_persistence": True,
         "analysis_source_preview_for_analysts": True,
         "analysis_artifact_retention_days": 30,

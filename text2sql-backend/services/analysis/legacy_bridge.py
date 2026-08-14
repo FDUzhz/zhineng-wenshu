@@ -51,7 +51,15 @@ def record_sources(
 ) -> list[dict]:
     db, run = _with_run(run_id, tenant_id, username)
     if not run:
-        return sources
+        # Compatibility requests do not have a durable run, but their source
+        # previews still need a stable in-stream identity.
+        return [
+            {
+                **source,
+                "id": source.get("id") or f"compat-src-{index}",
+            }
+            for index, source in enumerate(sources)
+        ]
     public_sources = []
     try:
         for source in sources:

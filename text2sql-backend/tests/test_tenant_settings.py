@@ -7,6 +7,7 @@ def test_legacy_tenant_settings_inherit_current_analysis_defaults():
     assert settings["temperature"] == 0.7
     assert settings["analysis_run_enabled"] is True
     assert settings["analysis_auto_report_enabled"] is True
+    assert settings["analysis_llm_sql_review_enabled"] is False
 
 
 def test_explicit_tenant_feature_override_wins():

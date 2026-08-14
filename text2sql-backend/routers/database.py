@@ -446,24 +446,40 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         host, port, username, password, database = source.get("host"), source.get("port") or 8123, source.get("username") or "default", source.get("password") or "", source.get("database") or "default"
         safe_db_name = f"clickhouse_{database}".replace(".", "_").replace("-", "_")
         vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}")
-        client = clickhouse_connect.get_client(host=host, port=port, username=username, password=password, database=database)
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'clickhouse', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-        # ClickHouse 使用显式 query_id，超时后可精准 KILL，不影响同租户并发查询。
-        cancel_client = clickhouse_connect.get_client(
-            host=host,
-            port=port,
-            username=username,
-            password=password,
-            database=database,
-        )
+
+        def new_clickhouse_client():
+            """One HTTP session per query; clickhouse-connect clients are not thread-safe."""
+            return clickhouse_connect.get_client(
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                database=database,
+            )
 
         def clickhouse_execute(sql: str, query_id: str, register_cancel):
+            query_client = new_clickhouse_client()
+
             def cancel():
-                cancel_client.command(f"KILL QUERY WHERE query_id = '{query_id}' SYNC")
+                # KILL must use a different session from the running query.
+                cancel_client = new_clickhouse_client()
+                try:
+                    cancel_client.command(f"KILL QUERY WHERE query_id = '{query_id}' SYNC")
+                finally:
+                    cancel_client.close()
 
             register_cancel(cancel)
-            return client.query_df(sql, transport_settings={"query_id": query_id})
+            try:
+                # clickhouse-connect 1.0.x has a broken ``query_df`` path
+                # (it expects QueryResult.df_result, which does not exist).
+                # ``query`` plus explicit DataFrame construction is supported
+                # across driver versions and preserves the server column names.
+                result = query_client.query(sql, transport_settings={"query_id": query_id})
+                return pd.DataFrame(result.result_rows, columns=result.column_names)
+            finally:
+                query_client.close()
 
         install_cancellable_runner(tenant_vn, clickhouse_execute)
         app_state.vn_instances[tenant_id] = tenant_vn
@@ -1014,6 +1030,7 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             "analysis_adaptive_followup_enabled",
             "analysis_auto_report_enabled",
             "analysis_templates_enabled",
+            "analysis_llm_sql_review_enabled",
         )
         provided_analysis_flags = {
             field: getattr(req, field)

@@ -110,6 +110,21 @@ def test_pipeline_syntax_review_passed(mock_llm_client, mock_vanna):
     assert len(result["data"]) == 1
 
 
+def test_pipeline_fast_path_skips_optional_llm_review(mock_llm_client, mock_vanna):
+    """快速路径只跳过额外模型复审，仍会生成、校验并执行只读 SQL。"""
+    mock_llm_client.chat.completions.create.return_value = _make_generation_response(
+        "```sql\nSELECT 1 AS val\n```"
+    )
+    mock_vanna.run_sql.return_value = pd.DataFrame([{"val": 1}])
+
+    result = _call_pipeline(mock_llm_client, mock_vanna, "测试查询", enable_llm_review=False)
+
+    assert result["error"] is None
+    assert result["data"] == [{"val": 1}]
+    assert mock_llm_client.chat.completions.create.call_count == 1
+    assert not any(item["stage"] == "pipeline.llm_review_sql" for item in result["timings"])
+
+
 def test_strip_sql_fence_removes_markdown_newline():
     from routers.chat import strip_sql_fence
 
@@ -502,7 +517,7 @@ def test_rule_table_constraints_distinguish_required_and_forbidden_tables():
     assert forbidden == {"mka_memberses"}
 
 
-def _call_pipeline(mock_llm_client, mock_vanna, question, max_rounds=1):
+def _call_pipeline(mock_llm_client, mock_vanna, question, max_rounds=1, **kwargs):
     """便捷包装：调用 SQL 生成管线。"""
     from routers.chat import run_sql_generation_pipeline
     return run_sql_generation_pipeline(
@@ -513,4 +528,5 @@ def _call_pipeline(mock_llm_client, mock_vanna, question, max_rounds=1):
         llm_model="gpt-4o-mini",
         dialect="sqlite",
         max_rounds=max_rounds,
+        **kwargs,
     )

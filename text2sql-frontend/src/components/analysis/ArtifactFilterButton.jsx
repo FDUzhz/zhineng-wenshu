@@ -12,7 +12,7 @@ const OPERATOR_LABELS = {
 
 const emptyCondition = () => ({ field_id: undefined, operator: undefined, value: '' });
 
-export default function ArtifactFilterButton({ artifactId, onApplied, onRecompute }) {
+export default function ArtifactFilterButton({ artifactId, onApplied, onRecompute, allowRerun = true, label = '筛选结果' }) {
   const [open, setOpen] = useState(false);
   const [schema, setSchema] = useState([]);
   const [conditions, setConditions] = useState([emptyCondition()]);
@@ -117,7 +117,7 @@ export default function ArtifactFilterButton({ artifactId, onApplied, onRecomput
 
   if (!artifactId) return null;
   return <>
-    <Button size="small" icon={<FilterOutlined />} onClick={() => setOpen(true)}>筛选结果</Button>
+    <Button size="small" icon={<FilterOutlined />} onClick={() => setOpen(true)}>{label}</Button>
     <Modal
       title="筛选这个数据结果"
       open={open}
@@ -129,11 +129,11 @@ export default function ArtifactFilterButton({ artifactId, onApplied, onRecomput
       destroyOnClose={false}
     >
       <div style={{ color: '#667085', fontSize: 13, marginBottom: 12 }}>
-        每个结果独立筛选，不会改动原始结果。重新查询会保存为一个可追溯的新版本。
+        每个结果独立筛选，不会改动原始结果。{allowRerun ? '重新查询会保存为一个可追溯的新版本。' : '当前仅筛选已加载的脱敏样本，不会重新访问数据源。'}
       </div>
       <Space style={{ marginBottom: 14 }}>
         <Button type={mode === 'view' ? 'primary' : 'default'} onClick={() => setMode('view')}>当前结果筛选</Button>
-        <Button type={mode === 'rerun' ? 'primary' : 'default'} onClick={() => setMode('rerun')}>按条件重新查询</Button>
+        {allowRerun && <Button type={mode === 'rerun' ? 'primary' : 'default'} onClick={() => setMode('rerun')}>按条件重新查询</Button>}
         <Tag color={mode === 'view' ? 'green' : 'blue'}>{mode === 'view' ? '即时完成' : '覆盖完整数据'}</Tag>
       </Space>
       {mode === 'rerun' && (

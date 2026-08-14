@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-import sqlglot
 from sqlglot import exp
 
 
@@ -14,6 +13,75 @@ class SourcePreviewSpec:
     table_name: str
     selected_columns: list[str]
     sql: str
+
+
+def build_source_preview_spec_from_columns(
+    table_name: str,
+    column_names: list[str],
+    dialect: str,
+    customer_id: str | None,
+    *,
+    max_columns: int = 8,
+    max_rows: int = 20,
+) -> SourcePreviewSpec | None:
+    """Build a bounded preview from trusted, zero-row schema metadata."""
+    isolation_column = next((name for name in column_names if name.lower() == "customerid"), None)
+    if isolation_column and not customer_id:
+        return None
+    visible_columns = [name for name in column_names if name != isolation_column][:max_columns]
+    if not visible_columns:
+        return None
+    table = exp.to_table(table_name, dialect=dialect or None)
+    query = exp.select(*[exp.column(name, quoted=True) for name in visible_columns]).from_(table)
+    if isolation_column:
+        query = query.where(
+            exp.column(isolation_column, quoted=True).eq(exp.Literal.string(str(customer_id)))
+        )
+    return SourcePreviewSpec(
+        table_name=table_name,
+        selected_columns=visible_columns,
+        sql=query.limit(max_rows).sql(dialect=dialect or None),
+    )
+
+
+def build_source_preview_metadata_sql(table_name: str, dialect: str) -> str:
+    """Return a zero-row query used only to learn a view's output columns."""
+    return exp.select("*").from_(exp.to_table(table_name, dialect=dialect or None)).limit(0).sql(
+        dialect=dialect or None
+    )
+
+
+def build_source_preview_describe_sql(table_name: str, dialect: str) -> str | None:
+    """Return a database metadata statement for display labels, when supported."""
+    if (dialect or "").lower() != "clickhouse":
+        return None
+    table = exp.to_table(table_name, dialect=dialect)
+    return f"DESCRIBE TABLE {table.sql(dialect=dialect)}"
+
+
+def source_preview_column_labels(describe_rows: list[dict], selected_columns: list[str]) -> dict[str, str]:
+    """Map physical fields to unique ClickHouse column comments for display."""
+    comments = {
+        str(row.get("name")): str(row.get("comment") or "").strip()
+        for row in describe_rows or []
+        if row.get("name")
+    }
+    labels = {}
+    used = set()
+    for column in selected_columns:
+        comment = comments.get(column, "")
+        label = comment if comment and comment not in used else column
+        labels[column] = label
+        used.add(label)
+    return labels
+
+
+def label_source_preview_rows(rows: list[dict], labels: dict[str, str]) -> list[dict]:
+    """Apply metadata labels only after masking physical fields."""
+    return [
+        {labels.get(field, field): value for field, value in row.items()}
+        for row in rows or []
+    ]
 
 
 SENSITIVE_FIELD_PATTERN = re.compile(
@@ -42,69 +110,3 @@ def mask_source_preview_rows(rows: list[dict], can_view_sensitive: bool = False)
                 safe_row[field] = f"{text[:1]}{'*' * min(6, len(text) - 2)}{text[-1:]}"
         masked.append(safe_row)
     return masked
-
-
-def build_source_preview_spec(
-    ddl: str,
-    table_name: str,
-    dialect: str,
-    customer_id: str | None,
-    *,
-    max_columns: int = 8,
-    max_rows: int = 20,
-) -> SourcePreviewSpec | None:
-    """Build a bounded SELECT for a table or view present in retrieved DDL.
-
-    ``CREATE VIEW ... AS SELECT ...`` does not contain ``ColumnDef`` nodes, so
-    view output names must be read from the optional view column list or from
-    the top-level SELECT projections.  Keeping an explicit projection lets the
-    caller mask sensitive values and avoids turning source preview into an
-    unbounded ``SELECT *``.
-    """
-    target = table_name.lower().split(".")[-1]
-    for statement in sqlglot.parse(ddl or "", read=dialect or None, error_level="ignore"):
-        if not isinstance(statement, exp.Create):
-            continue
-        schema = statement.this
-        table = schema.this if isinstance(schema, exp.Schema) else schema
-        parsed_name = getattr(table, "name", "")
-        if not parsed_name or parsed_name.lower() != target:
-            continue
-        column_names = [column.name for column in statement.find_all(exp.ColumnDef) if column.name]
-        if not column_names and str(statement.args.get("kind") or "").upper() == "VIEW":
-            if isinstance(schema, exp.Schema):
-                column_names = [
-                    str(identifier.name)
-                    for identifier in schema.expressions
-                    if getattr(identifier, "name", "")
-                ]
-            if not column_names:
-                view_query = statement.args.get("expression")
-                if isinstance(view_query, exp.Select):
-                    # A star has no stable output schema in the retrieved DDL.
-                    # Refuse it instead of guessing columns or bypassing tenant
-                    # isolation; explicit view projections remain previewable.
-                    column_names = [
-                        str(projection.output_name)
-                        for projection in view_query.expressions
-                        if projection.output_name
-                        and projection.output_name != "*"
-                        and not isinstance(projection, exp.Star)
-                    ]
-        isolation_column = next((name for name in column_names if name.lower() == "customerid"), None)
-        visible_columns = [name for name in column_names if name != isolation_column][:max_columns]
-        if not visible_columns:
-            return None
-
-        query = exp.select(*[exp.column(name, quoted=True) for name in visible_columns]).from_(table.copy())
-        if isolation_column and customer_id:
-            query = query.where(
-                exp.column(isolation_column, quoted=True).eq(exp.Literal.string(str(customer_id)))
-            )
-        query = query.limit(max_rows)
-        return SourcePreviewSpec(
-            table_name=table_name,
-            selected_columns=visible_columns,
-            sql=query.sql(dialect=dialect or None),
-        )
-    return None
