@@ -24,6 +24,7 @@ from schemas.payloads import SubTaskResult
 from routers.chat import (
     run_sql_generation_pipeline,
     ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
+    extract_rule_referenced_tables,
     add_token_usage, extract_llm_token_usage, new_token_usage,
     build_business_logic_plan, build_result_verification,
     create_chat_completion_with_wall_timeout,
@@ -781,6 +782,28 @@ class ComplexQueryEngine:
             )
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
+
+        # Rules are retrieved after the initial DDL call.  Re-run the local
+        # fusion with their explicit table references so complex subtasks do
+        # not lose the same business-term -> physical-table bridge used by the
+        # normal chat path.
+        rule_supplemental_tables = extract_rule_referenced_tables(top_rules, max_docs=3)
+        rule_supplemental_tables.update(forced_table_candidates)
+        if rule_supplemental_tables:
+            related_ddl = hybrid_retrieve_ddl(
+                query=query,
+                vector_ddl=vector_ddl,
+                ddl_corpus=self._ddl_corpus_cache,
+                max_items=self.rag_ddl_top_k,
+                supplemental_table_names=rule_supplemental_tables,
+            )
+
+        if not related_ddl:
+            return self._failed_sub_task_result(
+                sub_task,
+                "RAG 未召回可用表结构，已停止生成 SQL，避免猜表或猜字段。",
+                elapsed_time=time.time() - start_time,
+            )
 
         if active_probe and active_probe():
             raise ExecutionCancelledError("子任务已取消或超时")

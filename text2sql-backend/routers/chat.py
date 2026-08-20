@@ -2731,7 +2731,10 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             query_context.to_trace(),
         )
 
-        feedback_instruction = build_feedback_instruction(username)
+        # SQL Generator 只负责生成 SQL，不注入自然语言回答风格偏好。
+        # 点赞/点踩偏好属于结果展示层；放进 SQL Prompt 会增加 token、制造输出目标冲突。
+        # 保留 build_feedback_instruction() 供其它展示链路复用，但这里不再读取反馈文件。
+        feedback_instruction = ""
 
         # ====== 语义上下文消解 ======
         # 有历史时统一交给规划模型消解指代、继承和歧义，不再以关键词
@@ -2932,38 +2935,21 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             - 【MySQL 5.7 限制】：你当前连接的是 MySQL 低版本，【绝对禁止】使用 CTE (WITH 语句) 以及 LAG、LEAD、OVER、PARTITION BY、RANK 等任何窗口函数！请务必使用传统的 LEFT JOIN 或子查询来实现。
                 """
             elif active_db_type == "clickhouse":
+                # 常见 MySQL -> ClickHouse 函数误写、中文别名引用、JOIN SETTINGS 等，
+                # 已由 fix_clickhouse_sql() + EXPLAIN SYNTAX 做确定性修正/校验。
+                # Prompt 仅保留会影响模型业务结构选择的高价值约束，减少重复 token。
                 dialect_rule = """
-            - 【ClickHouse 语法红线】：你当前连接的是 ClickHouse 分析型数据库，必须严格遵守以下语法。ClickHouse 与 MySQL 有本质差异，绝不可照搬 MySQL 写法。
-            - 【函数名映射（常见错误，必须对照替换）】：
-              a. `IFNULL(a, b)` 必须写成 `ifNull(a, b)`
-              b. `DATE_SUB(date, INTERVAL n DAY)` 必须写成 `subtractDays(date, n)`；按月用 `subtractMonths(date, n)`
-              c. `DATEDIFF(date1, date2)` 必须写成 `dateDiff('day', date2, date1)`，注意参数顺序与 MySQL 相反
-              d. `GROUP_CONCAT(col SEPARATOR ',')` 必须写成 `arrayStringConcat(groupArray(col), ',')`
-              e. `REPLACE(str, old, new)`（字符串替换）必须写成 `replaceAll(str, old, new)` 或 `replaceRegexpAll(str, pattern, replacement)`
-              f. `NOW()` 返回 DateTime，如需日期比较请用 `today()` 或 `toDate(now())`；`CURDATE()` 必须写成 `today()`
-              g. `CONCAT(a, b)` 要求参数均为 String 类型，非字符串列需用 `toString()` 包裹，如 `CONCAT(toString(id), name)`
-              h. `CAST(x AS SIGNED)` 必须写成 `toInt64(x)`；`CAST(x AS CHAR)` 必须写成 `toString(x)`；`CAST(x AS DECIMAL)` 必须写成 `toDecimal64(x, scale)`
-              i. `YEAR(date_col)` 必须写成 `toYear(date_col)`；`MONTH(date_col)` 必须写成 `toMonth(date_col)`
-            - 【多表 JOIN 强制规则】：如果查询涉及两张及以上表，必须在 SQL 末尾追加 `SETTINGS distributed_product_mode = 'allow'`，否则分布式 JOIN 会直接报错。
-            - 【列别名不可用于 WHERE】：SELECT 中定义的别名不能在 WHERE 子句中引用，只能在 ORDER BY 和 HAVING 中使用。WHERE 中必须使用原始表达式或子查询。
-            - 【中文别名必须引用】：如果最终输出中文或包含特殊字符的列别名，必须使用反引号包裹，例如 AS `本月注册会员总数`。内部子查询可使用英文别名辅助计算，但最外层 SELECT 必须转为中文展示别名。
-            - 【GROUP BY 严格模式】：SELECT 中的所有非聚合字段必须出现在 GROUP BY 中。
-            - 【大小写敏感】：ClickHouse 默认大小写敏感。表名、列名必须与数据库中的实际名称完全一致。如不确定，优先使用原始 DDL 中出现的拼写。
-            - 【字符串比较】：ClickHouse 默认大小写敏感，`WHERE name = 'abc'` 不会匹配 'ABC'。如需忽略大小写，使用 `lower(name) = lower('abc')`。
-            - 【UNION ALL 替代 UNION】：使用 `UNION ALL` 代替 `UNION`。
-            - 【窗口函数】：支持 `ROW_NUMBER()`、`RANK()` 等窗口函数，可自由使用。
-            - 【子查询关联限制】：ClickHouse 对关联子查询支持有限，优先使用 JOIN 代替 WHERE 中的子查询关联。
+            - 数据库为 ClickHouse，只生成 ClickHouse 可执行 SQL，不要照搬 MySQL 专属语法。
+            - 表名、列名严格使用 DDL 中的真实拼写；SELECT 非聚合字段必须满足 GROUP BY 要求。
+            - SELECT 展示别名不要在 WHERE/JOIN/GROUP BY 中引用；这些位置使用原始表达式或内层英文别名。
+            - 优先使用 JOIN，避免依赖复杂关联子查询；需要集合合并时优先使用 UNION ALL。
                 """
 
             # ---- 最终展示列别名规则（按数据库方言区分）----
             output_alias_quote = '"' if active_db_type in {"postgresql", "sqlite"} else "`"
             final_output_alias_rule = f"""
-            - 【最终展示列中文别名铁律】：最终返回给前端展示的最外层 SELECT 字段必须使用清晰的中文别名，禁止把 `Id`、`Name`、`CreatedAt`、`Mobile`、`CustomerId`、`registered_member_count` 等物理字段名或英文下划线别名直接暴露给用户。
-              · 明细/名单类查询示例：`m.Id AS {output_alias_quote}会员ID{output_alias_quote}, m.Name AS {output_alias_quote}会员姓名{output_alias_quote}, m.CreatedAt AS {output_alias_quote}注册时间{output_alias_quote}`
-              · 统计/指标类查询示例：`COUNT(*) AS {output_alias_quote}本年注册会员数{output_alias_quote}`
-              · 如果使用子查询或派生表，内层可使用稳定的英文别名方便计算，但最外层 SELECT 必须再次转成中文别名。
-              · 中文别名或包含特殊字符的别名必须使用当前数据库支持的引用符包裹，本数据库示例引用符为 {output_alias_quote}中文列名{output_alias_quote}。
-              · WHERE / JOIN / GROUP BY / HAVING 中不要引用中文展示别名，应使用原始字段、表达式或内层英文别名。
+            - 最外层 SELECT 的用户展示字段必须使用清晰中文别名，并用 {output_alias_quote}中文列名{output_alias_quote} 引用；内部计算可用英文别名。
+            - WHERE / JOIN / GROUP BY / HAVING 不使用中文展示别名，使用原始字段、表达式或内层英文别名。
             """
 
             # ---- 时间函数示例（按数据库方言区分）----
@@ -3010,14 +2996,9 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
 
             # 数据物理隔离红线
             isolation_prompt = f"""
-            【数据物理隔离红线（最高优先级）】
-            当前提问的用户属于企业租户标识：'{normalized_customer_id}'。
-            为了防止数据越权泄露，你生成的 SQL 中，只要查询的主体业务表中包含企业区分字段（通常为 CustomerId），你【必须强制】加入过滤条件：
-            `CustomerId = '{normalized_customer_id}'`
-
-            致命错误规避指南（子查询与 OR 逻辑）：
-            1. 子查询防丢列：如果执行多表 JOIN 或子查询，请务必将租户隔离条件（`CustomerId = '{normalized_customer_id}'`）直接写在该实体表【最内层的子查询 WHERE 条件中】，而不是最外层！否则会引发 Unknown column 报错。
-            2. 逻辑优先级陷阱：如果你的 WHERE 语句中包含 `OR` 逻辑，【必须】使用括号 `( )` 将业务条件严格包裹，防止 `OR` 击穿 `AND CustomerId = ...` 的安全隔离防线！
+            【租户隔离（P0）】
+            当前租户 CustomerId = '{normalized_customer_id}'。涉及带 CustomerId 的业务表时必须按该租户过滤；
+            子查询中的实体表也要保持隔离，OR 业务条件必须加括号。系统执行前还会通过 AST 自动注入并复核该条件。
             """
 
             # 智能意图路由与反脑补指令
@@ -3026,16 +3007,15 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             {isolation_prompt}
             {domain_prompt}
 
-            【当前时间基准（极度重要）】
-            当前系统时间是：{current_time_str}（仅供你判断"本月"、"今年"等词对应哪段时间，禁止将此时间戳硬编码进 SQL）。
+            【时间规则】
+            当前系统时间：{current_time_str}。仅用于理解相对时间，禁止把该时间戳硬编码进 SQL。
 
-            时间写法规则（必须严格遵守）：
             - 【相对时间词 → 必须用 SQL 动态函数】：当用户使用"今天"、"本月"、"今年"、"昨天"、"近N天"、"最近N个月"、"近一年"等相对时间词时，
               必须使用当前数据库（{active_db_type}）的原生动态时间函数，范例如下：{time_func_examples}
             - 【用户明确指定日期 → 可以使用固定值】：当用户在问题中说了具体日期（如"查询2024年1月的数据"、"统计3月15日到4月20日"），直接使用该具体日期即可。
             绝不能用你训练知识中的旧时间（如2024年）代替用户未指定的时间范围！
 
-            【智能意图路由与反脑补指令 - 极度重要】
+            【SQL / 澄清路由】
             1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
             2. 拒绝无数据的小作文：【仅当】用户明确使用诸如"根据上方数据写报告"、"总结一下刚才的结果"、"深度分析上面表格文字"等词汇时，你才允许输出伪 SQL 进行引导：
                SELECT 'CHAT: 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
@@ -3053,8 +3033,7 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
             除非需要按上述规则发起 CLARIFY/CHAT，否则只输出一条可执行的 SELECT/WITH SQL。
             用户可见的取数计划由系统根据已确认来源、校验结果和执行轨迹生成，不能把未校验草稿当成结论。
 
-            【SQL 语法与图表渲染极度严格限制（防崩溃）】
-            无论用户问什么，当你生成真实 SQL 时必须遵守：
+            【SQL 输出约束】
             {dialect_rule}
             {final_output_alias_rule}
             - 【用户指标完整性】：用户明确要求的指标必须全部返回。如果用户同时询问次数、数量、人数、金额等多个指标，可以在同一条 SQL 中返回多个数值列；前端不适合画图时使用表格展示，不得为了图表渲染删除用户要求的指标。
@@ -3489,13 +3468,15 @@ async def ask_database(request: AskRequest, current_user: dict = Depends(get_cur
                 return
             ddl_reminder = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
-            # 组装最终 prompt
+            # 组装最终 prompt。历史对话已经由 context gate 重写成 standalone question；
+            # 正常情况下不再把历史全文重复送给 SQL Generator。仅 resolver fallback 时保留，
+            # 作为兼容兜底，避免异常情况下丢失追问语义。
+            sql_context_str = context_str if context_resolution.get("fallback") else ""
             final_query = (
                 f"{ddl_reminder}\n"
                 f"{matched_rules_prompt}\n"
                 f"{template_guidance}\n"
                 f"{clarify_instruction}\n"
-                f"{feedback_instruction}\n\n"
                 f"{context_str}\n"
                 f"基于上述信息，请回答当前最新问题: {actual_search_query}"
             )

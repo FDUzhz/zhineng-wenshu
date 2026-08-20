@@ -15,6 +15,7 @@ from services.rag_retriever import (
     hybrid_retrieve_ddl,
     hybrid_retrieve_rule_docs,
     merge_sql_search_items,
+    rank_ddl_candidates,
 )
 
 
@@ -61,6 +62,28 @@ def test_hybrid_retrieve_ddl_includes_rule_supplemental_tables():
     assert "mka_memberses" in ddl
     assert "afe_scanqrcode_record" in ddl
     assert "unrelated_orders" not in ddl
+
+
+def test_ddl_ranking_keeps_keyword_matched_table_ahead_of_noisy_vector_results():
+    vector_ddl = "\n".join(
+        f"CREATE TABLE noise_{index} (Id String);" for index in range(10)
+    )
+    corpus = [
+        "CREATE TABLE orders (Id String, Amount Decimal COMMENT '订单金额');",
+        *[f"CREATE TABLE noise_{index} (Id String);" for index in range(10)],
+    ]
+
+    ranked = rank_ddl_candidates("本月订单金额", vector_ddl, corpus)
+
+    assert ranked[0]["tables"] == {"orders"}
+    selected = hybrid_retrieve_ddl("本月订单金额", vector_ddl, corpus, max_items=3)
+    assert selected.count("CREATE TABLE orders") == 1
+
+
+def test_vector_only_ddl_does_not_create_artificial_high_quality():
+    selected = "CREATE TABLE unrelated (Id String);"
+
+    assert estimate_ddl_retrieval_quality("订单金额", selected, selected) < 0.5
 
 
 def test_extract_table_names_from_ddl_handles_quoted_names():

@@ -126,8 +126,11 @@ def estimate_ddl_retrieval_quality(
         return 0.0
 
     lexical = _normalized_query_coverage(query, selected_ddl)
-    vector_tables = extract_table_names_from_ddl(_coerce_text(vector_ddl))
-    vector_overlap = len(selected_tables & vector_tables) / max(len(vector_tables), 1)
+    # ``selected_ddl`` is assembled from ``vector_ddl`` below.  Measuring their
+    # overlap would therefore be circular evidence: an unrelated vector result
+    # would always make itself look reliable.  Only use how well the raw vector
+    # result addresses the query as a weak, single-source signal.
+    vector_lexical = _normalized_query_coverage(query, _coerce_text(vector_ddl))
     supplemental = {name.lower() for name in supplemental_table_names or set() if name}
     supplemental_coverage = (
         len(selected_tables & supplemental)
@@ -136,8 +139,11 @@ def estimate_ddl_retrieval_quality(
     )
 
     # Source agreement is stronger evidence than the number of returned tables.
-    quality = max(lexical * 0.7, vector_overlap * 0.65, supplemental_coverage * 0.8)
-    agreeing_sources = sum(value > 0 for value in (lexical, vector_overlap, supplemental_coverage))
+    # A vector hit alone is deliberately capped below the confidence at which
+    # callers should treat a table as well-supported.
+    vector_quality = 0.25 + vector_lexical * 0.7 if vector_lexical > 0 else 0.0
+    quality = max(lexical * 0.7, vector_quality, supplemental_coverage * 0.8)
+    agreeing_sources = sum(value > 0 for value in (lexical, supplemental_coverage))
     if agreeing_sources >= 2:
         quality += 0.15
     return round(min(quality, 1.0), 3)
@@ -340,6 +346,95 @@ def extract_table_names_from_ddl(ddl_text: str) -> set[str]:
     return names
 
 
+def _split_ddl_statements(ddl_text: str) -> list[str]:
+    """Split a retrieval payload into individual CREATE TABLE statements."""
+    text = normalize_legacy_ddl_comments(_coerce_text(ddl_text)).strip()
+    if not text:
+        return []
+    chunks = re.split(r"(?=^\s*CREATE\s+TABLE\b)", text, flags=re.IGNORECASE | re.MULTILINE)
+    return [chunk.strip() for chunk in chunks if extract_table_names_from_ddl(chunk)]
+
+
+def rank_ddl_candidates(
+    query: str,
+    vector_ddl: str,
+    ddl_corpus: list[str],
+    supplemental_table_names: set[str] | None = None,
+) -> list[dict]:
+    """Fuse DDL candidates by table and rank them using independent evidence.
+
+    Vanna's DDL API intentionally returns semantic *candidates*, not verified
+    table choices.  Ranking at table granularity prevents a long, noisy vector
+    result from consuming the whole prompt before rule- or SQL-derived tables
+    can be considered.
+    """
+    terms = _build_query_match_terms(query)
+    supplemental = {str(name).lower() for name in supplemental_table_names or set() if name}
+    by_key: dict[tuple[str, ...], dict] = {}
+
+    def add(ddl_text: str, source: str, rank: int):
+        for statement in _split_ddl_statements(ddl_text):
+            table_names = extract_table_names_from_ddl(statement)
+            key = tuple(sorted(table_names))
+            if not key:
+                continue
+            item = by_key.setdefault(key, {
+                "ddl": statement,
+                "tables": table_names,
+                "sources": set(),
+                "vector_rank": None,
+            })
+            item["sources"].add(source)
+            if source == "vector":
+                prior = item["vector_rank"]
+                item["vector_rank"] = rank if prior is None else min(prior, rank)
+
+    for index, ddl in enumerate(_split_ddl_statements(vector_ddl)):
+        add(ddl, "vector", index)
+    for ddl in ddl_corpus or []:
+        add(ddl, "corpus", 0)
+
+    ranked = []
+    for item in by_key.values():
+        text = item["ddl"]
+        lexical_score = _keyword_score_doc(terms, text)
+        table_score = 0
+        for table_name in item["tables"]:
+            for token in table_name.split("_"):
+                if token and token in terms:
+                    table_score += len(token) * 2
+        supplemental_hit = bool(item["tables"] & supplemental)
+        # The vector rank is a tie-breaker rather than the dominant signal.
+        # Rule/SQL-derived supplemental tables remain first-class evidence.
+        vector_bonus = (
+            max(0, 3 - (item["vector_rank"] or 0))
+            if "vector" in item["sources"] else 0
+        )
+        source_bonus = 8 if supplemental_hit else 0
+        score = lexical_score + table_score + vector_bonus + source_bonus
+        ranked.append({
+            **item,
+            "score": score,
+            "lexical_score": lexical_score + table_score,
+            "supplemental": supplemental_hit,
+        })
+
+    ranked = [
+        item for item in ranked
+        if item["lexical_score"] > 0 or item["supplemental"] or "vector" in item["sources"]
+    ]
+    ranked.sort(
+        key=lambda item: (
+            -item["score"],
+            -item["lexical_score"],
+            -int(item["supplemental"]),
+            item["vector_rank"] if item["vector_rank"] is not None else 10**6,
+            sorted(item["tables"]),
+        )
+    )
+    return ranked
+
+
 def hybrid_retrieve_ddl(
     query: str,
     vector_ddl: str,
@@ -354,54 +449,13 @@ def hybrid_retrieve_ddl(
     This closes the semantic gap where a table's DDL contains no business-domain
     keywords (e.g. "活跃" never appears in afe_scanqrcode_record's DDL).
     """
-    merged = []
-    seen_tables = set()
-    vector_ddl = normalize_legacy_ddl_comments(_coerce_text(vector_ddl))
-
-    def add_ddl(ddl: str):
-        raw = normalize_legacy_ddl_comments(ddl or "").strip()
-        if not raw:
-            return
-        table_names = extract_table_names_from_ddl(raw)
-        dedupe_key = tuple(sorted(table_names)) or (raw[:120],)
-        if dedupe_key in seen_tables:
-            return
-        seen_tables.add(dedupe_key)
-        merged.append(raw)
-
-    # 1. Supplemental tables from matched rule docs (inserted first so they are
-    #    never crowded out by the max_items cap).  Vector retrieval may return
-    #    more than max_items candidates, so we reserve slots for these before
-    #    any other tables are added.
-    if supplemental_table_names:
-        normalized = {t.lower() for t in supplemental_table_names if t}
-        for ddl in ddl_corpus or []:
-            ddl_text = _coerce_text(ddl)
-            if extract_table_names_from_ddl(ddl_text) & normalized:
-                add_ddl(ddl_text)
-
-    # 2. Vector-retrieved DDL
-    for chunk in re.split(r"\n(?=CREATE\s+TABLE\b)", vector_ddl or "", flags=re.IGNORECASE):
-        add_ddl(chunk)
-
-    # 3. Keyword-scored DDL from full corpus
-    terms = _build_query_match_terms(query)
-    scored = []
-    for ddl in ddl_corpus or []:
-        ddl = _coerce_text(ddl)
-        score = _keyword_score_doc(terms, ddl)
-        for table_name in extract_table_names_from_ddl(ddl):
-            for token in table_name.split("_"):
-                if token and token in terms:
-                    score += len(token) * 2
-        if score > 0:
-            scored.append((score, ddl))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    for _, ddl in scored[:max_items]:
-        add_ddl(ddl)
-
-    return "\n\n".join(merged[:max_items]).strip()
+    ranked = rank_ddl_candidates(
+        query=query,
+        vector_ddl=vector_ddl,
+        ddl_corpus=ddl_corpus,
+        supplemental_table_names=supplemental_table_names,
+    )
+    return "\n\n".join(item["ddl"] for item in ranked[:max_items]).strip()
 
 
 def hybrid_retrieve_rule_docs(
