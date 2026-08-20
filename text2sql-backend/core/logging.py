@@ -12,7 +12,10 @@
 """
 
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import sys
+import threading
 import uuid
 
 import structlog
@@ -20,40 +23,85 @@ import structlog
 from core.settings import get_settings
 
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_SETUP_LOCK = threading.Lock()
+_managed_handlers: list[logging.Handler] = []
+
+
+def _resolve_log_file(raw_path: str) -> Path:
+    path = Path(raw_path).expanduser()
+    return path if path.is_absolute() else _PROJECT_ROOT / path
+
+
 def setup_logging():
     """
     初始化全局日志配置。
 
-    在 main.py 启动时调用一次，设置 structlog 的处理链：
+    在 main.py 导入和应用启动阶段调用，设置 structlog 的处理链：
     - 按日志级别过滤
     - 添加 ISO 时间戳
     - 格式化异常堆栈
     - 控制台输出（无 ANSI 颜色，便于容器环境采集）
+    - 可配置的滚动文件输出，并接管 uvicorn 访问日志
     """
-    settings = get_settings()
-    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    global _managed_handlers
 
-    # 标准库 logging 桥接到 stdout，structlog 通过 LoggerFactory 使用此配置
-    root = logging.getLogger()
-    root.setLevel(level)
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    root.handlers = [handler]
+    with _SETUP_LOCK:
+        settings = get_settings()
+        level = getattr(logging, settings.log_level.upper(), logging.INFO)
+        formatter = logging.Formatter("%(message)s")
 
-    structlog.configure(
-        processors=[
-            structlog.stdlib.filter_by_level,
-            structlog.stdlib.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso"),
-            structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
-            structlog.dev.ConsoleRenderer(colors=False),
-        ],
-        wrapper_class=structlog.stdlib.BoundLogger,
-        context_class=dict,
-        logger_factory=structlog.stdlib.LoggerFactory(),
-        cache_logger_on_first_use=True,
-    )
+        handlers: list[logging.Handler] = []
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(formatter)
+        handlers.append(console_handler)
+
+        raw_log_file = str(settings.log_file or "").strip()
+        if raw_log_file:
+            log_path = _resolve_log_file(raw_log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                log_path,
+                maxBytes=max(1, int(settings.log_max_bytes)),
+                backupCount=max(1, int(settings.log_backup_count)),
+                encoding="utf-8",
+                delay=True,
+            )
+            file_handler.setFormatter(formatter)
+            handlers.append(file_handler)
+
+        root = logging.getLogger()
+        root.setLevel(level)
+        root.handlers = handlers.copy()
+
+        # uvicorn 使用独立 logger 且默认不向 root 传播，需要显式共用处理器，
+        # 才能让启动信息和访问日志一并进入滚动文件。
+        for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            target_logger = logging.getLogger(logger_name)
+            target_logger.setLevel(level)
+            target_logger.handlers = handlers.copy()
+            target_logger.propagate = False
+
+        old_handlers = _managed_handlers
+        _managed_handlers = handlers
+        for old_handler in old_handlers:
+            if old_handler not in handlers:
+                old_handler.close()
+
+        structlog.configure(
+            processors=[
+                structlog.stdlib.filter_by_level,
+                structlog.stdlib.add_log_level,
+                structlog.processors.TimeStamper(fmt="iso"),
+                structlog.processors.StackInfoRenderer(),
+                structlog.processors.format_exc_info,
+                structlog.dev.ConsoleRenderer(colors=False),
+            ],
+            wrapper_class=structlog.stdlib.BoundLogger,
+            context_class=dict,
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=True,
+        )
 
 
 def get_logger(**kwargs) -> structlog.stdlib.BoundLogger:

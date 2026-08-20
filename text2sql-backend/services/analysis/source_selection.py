@@ -8,11 +8,14 @@ import re
 import sqlglot
 from sqlglot import exp
 
+from services.ddl_utils import normalize_legacy_ddl_comments
+
 
 def enrich_source_candidates(ddl: str, candidates: list[dict], dialect: str = "") -> list[dict]:
     """Attach bounded column context for selection without exposing it publicly."""
     columns_by_table: dict[str, list[str]] = {}
-    for statement in sqlglot.parse(ddl or "", read=dialect or None, error_level="ignore"):
+    parse_ddl = normalize_legacy_ddl_comments(ddl or "")
+    for statement in sqlglot.parse(parse_ddl, read=dialect or None, error_level="ignore"):
         if not isinstance(statement, exp.Create):
             continue
         schema = statement.this
@@ -108,7 +111,15 @@ def select_relevant_sources(
     forbidden_tables: set[str] | None = None,
     max_sources: int = 3,
 ) -> tuple[list[dict], object | None]:
-    """Select only tables needed to answer the question, then validate output."""
+    """Use the LLM to filter RAG candidates down to the minimal useful set.
+
+    The output is strictly a subset of ``candidates``: the LLM can only pick
+    ``source_key`` values that already exist in the RAG recall, so the selected
+    set is by construction the *intersection* of RAG recall and LLM selection.
+    Callers then verify the final generated SQL against this intersection to
+    produce the triple intersection (RAG ∩ LLM ∩ SQL). When the LLM call fails,
+    a deterministic fallback still stays inside the RAG candidate set.
+    """
     if not candidates:
         return [], None
     forced_tables = forced_tables or set()
@@ -117,12 +128,8 @@ def select_relevant_sources(
         item for item in candidates
         if str(item.get("source_key", "")).lower().split(".")[-1] not in forbidden_lower
     ]
-    if len(allowed) <= 1:
-        return [{
-            **item, "status": "selected", "confidence": 1.0,
-            "reason": "当前问题只召回一个可用业务数据来源，生成 SQL 后仍会再次核对。",
-            "usage": {"selection": "single_candidate", "required_for": "回答当前问题"},
-        } for item in allowed], None
+    if not allowed:
+        return [], None
 
     candidate_payload = [{
         "source_key": item.get("source_key"),
@@ -144,7 +151,7 @@ def select_relevant_sources(
 2. 必需的关联桥表必须保留；与问题无直接关系的表必须排除。
 3. required_by_rule=true 的表必须保留。
 4. 最多选择 {max_sources} 张；如仅一张即可回答，只选一张。
-5. 只能使用候选中的 source_key，禁止创造表名。
+5. 只能使用候选中的 source_key，禁止创造表名；你的输出就是“RAG 召回 ∩ LLM 精选”的交集，绝不允许输出候选中不存在的表。
 6. reason 使用业务人员能理解的一句话，不写 SQL。
 
 只输出 JSON：

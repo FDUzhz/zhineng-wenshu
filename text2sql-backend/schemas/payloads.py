@@ -349,6 +349,18 @@ class SessionSyncRequest(BaseModel):
     messages: Optional[list] = []
 
 
+class SessionTitleRequest(BaseModel):
+    """会话标题异步生成请求。
+
+    在回答完成后由前端 fire-and-forget 触发，
+    用 LLM 将用户问题概括为简短会话标题，不占用问答主链路耗时。
+
+    Attributes:
+        question: 触发本次会话的用户问题原文
+    """
+    question: str
+
+
 class DashboardSyncRequest(BaseModel):
     """仪表板同步请求。
 

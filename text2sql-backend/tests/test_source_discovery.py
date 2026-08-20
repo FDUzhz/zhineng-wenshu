@@ -31,6 +31,21 @@ def test_source_discovery_prefers_table_comment_as_business_name():
     assert sources[0]["physical_name"] == "mka_memberses"
 
 
+def test_source_discovery_never_uses_column_comment_as_table_name():
+    ddl = """
+        CREATE TABLE `lgs_clientstock` (
+          CustomerId Nullable(Int32) COMMENT '企业ID',
+          MonthEndStock Int32 COMMENT '期末库存'
+        ) ENGINE = MergeTree;
+    """
+
+    sources = discover_sources_from_ddl(ddl, can_view_physical=True, dialect="clickhouse")
+
+    assert sources[0]["source_key"] == "lgs_clientstock"
+    assert sources[0]["display_name"] == "相关业务数据 1"
+    assert sources[0]["physical_name"] == "lgs_clientstock"
+
+
 def test_source_discovery_tokenizes_incomplete_clickhouse_comment_ddl():
     ddl = """
         CREATE TABLE `mka_memberses` (

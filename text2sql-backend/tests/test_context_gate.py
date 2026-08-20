@@ -3,6 +3,8 @@
 from unittest.mock import MagicMock
 
 from services.context_gate import (
+    build_resolver_context,
+    classify_result_answerable,
     compact_history_for_context_gate,
     resolve_conversational_query,
 )
@@ -54,3 +56,51 @@ def test_resolver_returns_auditable_follow_up_plan():
     assert result["action"] == "follow_up"
     assert result["standalone_question"] == "统计 2026 年上海市支付金额"
     assert result["inherited"] == ["指标：支付金额"]
+
+
+def test_classify_result_answerable_true_with_operation():
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content='''
+        {"answerable": true, "operation": {"type": "sum", "field": "金额"}, "reason": "可直接对结果求和"}
+    '''))]
+    client = MagicMock()
+    client.chat.completions.create.return_value = response
+
+    result = classify_result_answerable(
+        client, "test-model", "对上面的结果求个合计",
+        "已返回结果: 500 行，字段: 会员ID、金额；示例行: [{\"会员ID\": 1, \"金额\": 100}]",
+    )
+
+    assert result["answerable"] is True
+    assert result["operation"]["type"] == "sum"
+    assert result["operation"]["field"] == "金额"
+
+
+def test_classify_result_answerable_false_when_needs_new_data():
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content='''
+        {"answerable": false, "operation": null, "reason": "需要新的时间范围"}
+    '''))]
+    client = MagicMock()
+    client.chat.completions.create.return_value = response
+
+    result = classify_result_answerable(
+        client, "test-model", "看下个月的数据",
+        "已返回结果: 500 行，字段: 会员ID、金额；示例行: [{\"会员ID\": 1, \"金额\": 100}]",
+    )
+
+    assert result["answerable"] is False
+    assert result["operation"] is None
+
+
+def test_classify_result_answerable_falls_back_on_non_json():
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content="抱歉，无法解析为 JSON"))]
+    client = MagicMock()
+    client.chat.completions.create.return_value = response
+
+    result = classify_result_answerable(client, "test-model", "分析一下", "已返回结果: 500 行，字段: 金额")
+
+    assert result["answerable"] is False
+    assert result["operation"] is None
+    assert result["fallback"] is True

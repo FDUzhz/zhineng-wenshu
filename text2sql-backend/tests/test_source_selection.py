@@ -1,3 +1,5 @@
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -38,6 +40,40 @@ def test_llm_narrows_rag_candidates_to_minimum_relevant_set():
     assert all(item["status"] == "selected" for item in selected)
 
 
+def test_single_rag_candidate_is_still_judged_by_llm():
+    candidates = [
+        {"source_key": "orders", "display_name": "订单", "selection_columns": ["amount"]},
+    ]
+    client = _client('''{"sources":[
+      {"source_key":"orders","reason":"提供销售金额","required_for":"销售额","confidence":0.95}
+    ]}''')
+
+    selected, response = select_relevant_sources(
+        client=client, model="test", question="统计销售额",
+        candidates=candidates, max_sources=3,
+    )
+
+    assert response is not None
+    assert selected[0]["usage"]["selection"] == "llm"
+    client.chat.completions.create.assert_called_once()
+
+
+def test_main_ask_pipeline_uses_llm_source_selection_not_fast_path():
+    """Regression guard: unit-tested selector must also be wired into /api/ask."""
+    chat_path = Path(__file__).parents[1] / "routers" / "chat.py"
+    tree = ast.parse(chat_path.read_text(encoding="utf-8"))
+    ask_node = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "ask_database"
+    )
+    referenced_names = {
+        node.id for node in ast.walk(ask_node) if isinstance(node, ast.Name)
+    }
+
+    assert "select_relevant_sources" in referenced_names
+    assert "select_relevant_sources_fast" not in referenced_names
+
+
 def test_sql_cross_validation_replaces_semantic_guess_with_actual_tables():
     candidates = [
         {"source_key": "orders", "display_name": "订单"},
@@ -48,6 +84,14 @@ def test_sql_cross_validation_replaces_semantic_guess_with_actual_tables():
 
     assert tables_used_by_sql(sql, "sqlite") == {"orders", "members"}
     assert [item["source_key"] for item in sources_for_sql(candidates, sql, "sqlite")] == ["orders", "members"]
+
+
+def test_sql_cross_validation_does_not_confirm_selected_table_when_sql_uses_another_table():
+    selected = [{"source_key": "wrong_orders", "display_name": "错误订单表", "status": "selected"}]
+
+    confirmed = sources_for_sql(selected, "SELECT count(*) FROM member_events", "sqlite")
+
+    assert confirmed == []
 
 
 def test_candidate_enrichment_supplies_columns_to_selector_only():

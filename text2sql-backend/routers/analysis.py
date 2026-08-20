@@ -219,6 +219,7 @@ def get_analysis_capabilities(
         "analysis_run_enabled": bool(settings.get("analysis_run_enabled", False)),
         "auto_reasoning": bool(settings.get("analysis_auto_reasoning", True)),
         "adaptive_followup": bool(settings.get("analysis_adaptive_followup_enabled", True)),
+        "result_followup": bool(settings.get("analysis_result_followup_enabled", True)),
         "auto_report": bool(settings.get("analysis_auto_report_enabled", True)),
         "templates": bool(settings.get("analysis_templates_enabled", True)),
         "legacy_fallback": True,

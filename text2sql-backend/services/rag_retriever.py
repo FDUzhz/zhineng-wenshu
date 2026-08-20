@@ -5,6 +5,8 @@ import re
 import sqlglot
 from sqlglot import exp
 
+from services.ddl_utils import normalize_legacy_ddl_comments
+
 from services.query_context import RetrievedContext
 
 
@@ -312,7 +314,11 @@ def _load_ddl_docs_from_training_data(tenant_vn) -> list[str]:
         if td is None or td.empty or 'content' not in td.columns:
             return []
 
-        return [str(x).strip() for x in td['content'].tolist() if str(x).strip()]
+        return [
+            normalize_legacy_ddl_comments(str(x).strip())
+            for x in td['content'].tolist()
+            if str(x).strip()
+        ]
     except Exception:
         return []
 
@@ -350,10 +356,10 @@ def hybrid_retrieve_ddl(
     """
     merged = []
     seen_tables = set()
-    vector_ddl = _coerce_text(vector_ddl)
+    vector_ddl = normalize_legacy_ddl_comments(_coerce_text(vector_ddl))
 
     def add_ddl(ddl: str):
-        raw = (ddl or "").strip()
+        raw = normalize_legacy_ddl_comments(ddl or "").strip()
         if not raw:
             return
         table_names = extract_table_names_from_ddl(raw)

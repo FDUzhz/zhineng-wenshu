@@ -203,6 +203,8 @@ export default function ResultPanel({
         title: key,
         dataIndex: key,
         key,
+        width: Math.min(Math.max((key.length + 4) * 12, 120), 260),
+        ellipsis: true,
         onCell: record => {
           const rowMatches = focusedEvidence?.rowIndex === null || focusedEvidence?.rowIndex === record.__analysisRowIndex;
           const fieldMatches = !focusedEvidence?.fieldId || focusedEvidence.fieldId === key;
@@ -497,6 +499,8 @@ export default function ResultPanel({
            size="small"
            rowClassName={record => focusedEvidence?.rowIndex === record.__analysisRowIndex ? 'analysis-evidence-row' : ''}
            pagination={false}
+           scroll={{ x: 'max-content' }}
+           sticky={{ offsetHeader: 0 }}
            rowKey={record => record.__analysisRowIndex} />
          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
            <Pagination

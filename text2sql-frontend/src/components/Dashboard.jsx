@@ -462,8 +462,14 @@ export default function Dashboard({ dashboards, setDashboards, sessions, onJumpT
           </div>
         );
       }
-      const columns = Object.keys(widget.data[0]).map(k => ({ title: k, dataIndex: k, key: k }));
-      return <Table dataSource={widget.data} columns={columns} size="small" pagination={false} rowKey={(_, i) => i} scroll={{ y: 220 }} />;
+      const columns = Object.keys(widget.data[0]).map(k => ({
+        title: k,
+        dataIndex: k,
+        key: k,
+        width: Math.min(Math.max((k.length + 4) * 12, 100), 240),
+        ellipsis: true,
+      }));
+      return <Table dataSource={widget.data} columns={columns} size="small" pagination={false} rowKey={(_, i) => i} scroll={{ x: 'max-content', y: 220 }} />;
     }
 
     const backupCacheKey = `widget_${widget.id}`;

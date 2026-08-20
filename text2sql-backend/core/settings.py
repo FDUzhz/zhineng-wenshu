@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     # ---- 日志 ----
     # 全局日志级别：DEBUG / INFO / WARNING / ERROR
     log_level: str = "INFO"
+    # 滚动日志文件。相对路径以仓库根目录为基准，设为空字符串可禁用文件输出。
+    log_file: str = "backend.log"
+    # 单个日志文件上限与历史文件保留数。
+    log_max_bytes: int = 20 * 1024 * 1024
+    log_backup_count: int = 5
 
     # ---- 速率限制 ----
     # 每个客户端 IP 每分钟最大请求数（仅对 /api/chat/ask 和 /api/chat/run_sql 生效）

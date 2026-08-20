@@ -86,6 +86,9 @@ async def startup_event():
     2. 若 default_tenant 体验租户不存在则创建，并初始化 admin / workspace_admin / user
        三个示例账号，使用默认租户设置（含演示 LLM 配置和 RBAC 策略）
     """
+    # python main.py 时 uvicorn 会在导入应用后重置自身 logger；
+    # 启动阶段再绑定一次，确保访问日志也写入滚动文件。
+    setup_logging()
     upgraded_columns = ensure_analysis_runtime_schema(engine)
     if upgraded_columns:
         logger.info("已自动补齐分析运行所需数据库字段", columns=upgraded_columns)

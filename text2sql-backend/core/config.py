@@ -50,9 +50,21 @@ def get_default_tenant_settings():
         "context_len": 4,                      # RAG 检索上下文窗口大小（历史问答轮数）
         "max_limit": 500,                      # 单次 SQL 查询最大返回行数
         "timeout": 30,                          # SQL 执行超时（秒）
+        "llm_timeout_sec": 100,                  # 单次 LLM HTTP 请求上限
+        "context_llm_timeout_sec": 30,          # 追问判定/上下文消解单次请求上限
+        "formatting_llm_timeout_sec": 20,       # 结果摘要单次请求上限
+        "llm_max_retries": 0,                   # 禁用 SDK 隐式重试，避免单次调用耗时成倍放大
+        "sql_pipeline_timeout_sec": 150,        # SQL 生成、校验与执行总预算
+        "sql_execution_max_attempts": 2,        # 单次问答最多执行几条候选 SQL
+        "analysis_max_parallel_sql": 3,          # 复杂分析同批 SQL 子任务最大并发数
+        "complex_planner_timeout_sec": 75,       # 复杂度规划阶段独立预算
+        "complex_decompose_timeout_sec": 90,     # 子任务拆解阶段独立预算
+        "analysis_max_runtime_sec": 180,         # 拆解完成后的 SQL 执行阶段预算
+        "complex_subtask_timeout_sec": 120,      # 单个复杂分析子任务总预算
+        "complex_batch_timeout_sec": 150,        # 同一拓扑批次等待预算
         "saved_llms": env_llm_config["saved_llms"],
         "default_llm_id": env_llm_config["default_llm_id"],
-        "planner_llm_id": "",                  # 复杂查询规划器模型（空值时复用当前问答模型）
+        "planner_llm_id": "",                  # 复杂查询规划/拆解模型（空值时复用当前问答模型）
         "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
@@ -60,6 +72,7 @@ def get_default_tenant_settings():
         "analysis_auto_reasoning": True,
         "analysis_adaptive_replan": False,
         "analysis_adaptive_followup_enabled": True,
+        "analysis_result_followup_enabled": True,  # 追问可直接处理上一轮结果，跳过重新取数
         "analysis_auto_report_enabled": True,
         "analysis_templates_enabled": True,
         # The database validator and AST safety gate remain mandatory.  This

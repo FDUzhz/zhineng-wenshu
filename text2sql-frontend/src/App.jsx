@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Layout, Menu, Button, Typography, Space, Popover, Radio, 
   Tooltip, Dropdown, Modal, Input, message, Form, Checkbox,
   Select, Spin, Switch, Table, Popconfirm, Card, Row, Col, Tag, Divider, Tabs } from 'antd';
@@ -20,6 +20,28 @@ const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
 
 import API_BASE from './config';
+
+const SESSION_SYNC_DEBOUNCE_MS = 1200;
+const SESSION_SYNC_RETRY_MS = 3000;
+const getSessionSyncKey = (dbName, sessionId) => `${dbName}\u0000${sessionId}`;
+
+const buildSessionSyncPayload = (session, dbName) => ({
+  id: session.id,
+  title: session.title || '新探索',
+  db_name: dbName,
+  messages: session.messages || []
+});
+
+// 进度文案更新很频繁，不应触发整段会话持久化。关键中间产物和最终结果仍参与签名。
+const getSessionSyncSignature = (payload) => JSON.stringify({
+  ...payload,
+  messages: payload.messages.map(messageItem => {
+    const durableMessage = { ...messageItem };
+    delete durableMessage.activity_feed;
+    delete durableMessage.query_tasks;
+    return durableMessage;
+  })
+});
 
 // Axios 拦截器设置
 axios.interceptors.request.use((config) => {
@@ -115,6 +137,13 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState(sessions[0]?.id);
   const [dashboards, setDashboards] = useState([{ id: `db_${Date.now()}`, name: '全局大盘', items: [] }]);
   const [targetMsgId, setTargetMsgId] = useState(null);
+  const sessionSyncStateRef = useRef({
+    timers: new Map(),
+    pending: new Map(),
+    inFlight: new Map(),
+    lastSynced: new Map(),
+    suppressed: new Set()
+  });
 
   const [savedLlms, setSavedLlms] = useState([]);
   const [defaultLlmId, setDefaultLlmId] = useState('');
@@ -293,6 +322,98 @@ export default function App() {
   // 💡 云端数据同步架构 (彻底抛弃 localStorage)
   // =====================================================================
 
+  const flushSessionSync = useCallback(async (syncKey) => {
+    const syncState = sessionSyncStateRef.current;
+    const activeTimer = syncState.timers.get(syncKey);
+    if (activeTimer) clearTimeout(activeTimer);
+    syncState.timers.delete(syncKey);
+    if (syncState.suppressed.has(syncKey)) {
+      syncState.pending.delete(syncKey);
+      return;
+    }
+
+    // 同一会话只允许一个在途请求；期间的变更由 pending 合并为最新版本。
+    if (syncState.inFlight.has(syncKey)) return;
+    const queued = syncState.pending.get(syncKey);
+    if (!queued) return;
+    syncState.pending.delete(syncKey);
+
+    if (syncState.lastSynced.get(syncKey) === queued.signature) return;
+    const request = axios.post(`${API_BASE}/api/sessions/sync`, queued.payload);
+    syncState.inFlight.set(syncKey, { ...queued, promise: request });
+
+    try {
+      await request;
+      syncState.lastSynced.set(syncKey, queued.signature);
+    } catch (error) {
+      console.error("同步对话失败", error);
+      // 只自动重试一次，避免后端不可用时形成新的请求风暴。
+      if ((queued.retryCount || 0) < 1
+        && !syncState.suppressed.has(syncKey)
+        && !syncState.pending.has(syncKey)) {
+        syncState.pending.set(syncKey, { ...queued, retryCount: (queued.retryCount || 0) + 1 });
+        syncState.timers.set(syncKey, setTimeout(() => flushSessionSync(syncKey), SESSION_SYNC_RETRY_MS));
+      }
+    } finally {
+      syncState.inFlight.delete(syncKey);
+      // 如果在请求期间又有新版本，立即发送最新版，不发送中间版本。
+      if (syncState.pending.has(syncKey) && !syncState.timers.has(syncKey)) {
+        void flushSessionSync(syncKey);
+      }
+    }
+  }, []);
+
+  const queueSessionSync = useCallback((sessionToSync, dbName = currentDb) => {
+    if (!dbName || !currentUser || currentUser.role === 'platform_admin' || !sessionToSync?.id) return;
+    const syncState = sessionSyncStateRef.current;
+    const syncKey = getSessionSyncKey(dbName, sessionToSync.id);
+    const payload = buildSessionSyncPayload(sessionToSync, dbName);
+    const signature = getSessionSyncSignature(payload);
+    if (syncState.suppressed.has(syncKey)) return;
+
+    if (syncState.lastSynced.get(syncKey) === signature
+      || syncState.pending.get(syncKey)?.signature === signature
+      || syncState.inFlight.get(syncKey)?.signature === signature) return;
+
+    syncState.pending.set(syncKey, { payload, signature, retryCount: 0 });
+    const activeTimer = syncState.timers.get(syncKey);
+    if (activeTimer) clearTimeout(activeTimer);
+    syncState.timers.set(syncKey, setTimeout(() => flushSessionSync(syncKey), SESSION_SYNC_DEBOUNCE_MS));
+  }, [currentDb, currentUser, flushSessionSync]);
+
+  const stopSessionSyncBeforeDelete = useCallback(async (sessionId, dbName = currentDb) => {
+    if (!dbName || !sessionId) return;
+    const syncState = sessionSyncStateRef.current;
+    const syncKey = getSessionSyncKey(dbName, sessionId);
+    syncState.suppressed.add(syncKey);
+
+    const activeTimer = syncState.timers.get(syncKey);
+    if (activeTimer) clearTimeout(activeTimer);
+    syncState.timers.delete(syncKey);
+    syncState.pending.delete(syncKey);
+
+    const activeRequest = syncState.inFlight.get(syncKey)?.promise;
+    if (activeRequest) {
+      try {
+        await activeRequest;
+      } catch {
+        // 同步失败不影响后续删除；suppressed 会阻止自动重试。
+      }
+    }
+    syncState.pending.delete(syncKey);
+  }, [currentDb]);
+
+  const markCloudSessionsSynced = useCallback((cloudSessions, dbName) => {
+    const syncState = sessionSyncStateRef.current;
+    cloudSessions.forEach(sessionItem => {
+      const payload = buildSessionSyncPayload(sessionItem, dbName);
+      syncState.lastSynced.set(
+        getSessionSyncKey(dbName, sessionItem.id),
+        getSessionSyncSignature(payload)
+      );
+    });
+  }, []);
+
   // 1. 初次连接数据库时，从云端拉取该库的会话与看板
   useEffect(() => {
     const fetchCloudData = async () => {
@@ -302,7 +423,9 @@ export default function App() {
           // 拉取对话
           const resSessions = await axios.get(`${API_BASE}/api/sessions?db_name=${encodeURIComponent(currentDb)}`);
           let loadedSessions = resSessions.data;
-          if (!loadedSessions || loadedSessions.length === 0) {
+          if (loadedSessions && loadedSessions.length > 0) {
+            markCloudSessionsSynced(loadedSessions, currentDb);
+          } else {
             loadedSessions = [{ id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }];
           }
           setSessions(loadedSessions);
@@ -325,7 +448,21 @@ export default function App() {
       }
     };
     fetchCloudData();
-  }, [currentDb, currentUser]);
+  }, [currentDb, currentUser, markCloudSessionsSynced]);
+
+  // 会话变更统一进入防抖队列。状态 updater 内不再执行网络副作用，
+  // 避免 React StrictMode 重复调用 updater 时放大请求。
+  useEffect(() => {
+    if (isCloudLoading || !currentDb || !currentUser || currentUser.role === 'platform_admin') return;
+    sessions.forEach(sessionItem => queueSessionSync(sessionItem, currentDb));
+  }, [sessions, currentDb, currentUser, isCloudLoading, queueSessionSync]);
+
+  useEffect(() => () => {
+    const syncState = sessionSyncStateRef.current;
+    syncState.timers.forEach(timer => clearTimeout(timer));
+    syncState.timers.clear();
+    syncState.pending.clear();
+  }, []);
 
   // 2. 看板防抖同步：当看板数据发生变化时，延迟 1 秒同步到云端
   useEffect(() => {
@@ -344,20 +481,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [dashboards, currentDb, currentUser, isCloudLoading]);
 
-  // 3. 对话精准同步封装函数
-  const syncSessionToCloud = async (sessionToSync) => {
-    if (!currentDb || !currentUser || currentUser.role === 'platform_admin') return;
-    try {
-      await axios.post(`${API_BASE}/api/sessions/sync`, {
-        id: sessionToSync.id,
-        title: sessionToSync.title || '新探索',
-        db_name: currentDb,
-        messages: sessionToSync.messages || []
-      });
-    } catch(e) { console.error("同步对话失败", e); }
-  };
-
-  // 4. 当对话框发生跨会话关联变化时，处理图表孤儿状态
+  // 3. 当对话框发生跨会话关联变化时，处理图表孤儿状态
   useEffect(() => {
     setDashboards(prevDashboards => {
       let hasChanges = false;
@@ -1288,28 +1412,50 @@ export default function App() {
     setSessions([newSession, ...sessions]); 
     setActiveSessionId(newSession.id); 
     setCurrentView('chat'); 
-    syncSessionToCloud(newSession); // 同步到云端
   };
 
   const updateActiveSession = (messagesOrUpdater) => {
-    setSessions(prev => prev.map(s => { 
-      if (s.id === activeSessionId) { 
+    setSessions(prev => prev.map(s => {
+      if (s.id === activeSessionId) {
         const previousMessages = Array.isArray(s.messages) ? s.messages : [];
         const resolvedMessages = typeof messagesOrUpdater === 'function'
           ? messagesOrUpdater(previousMessages)
           : messagesOrUpdater;
         const newMessages = Array.isArray(resolvedMessages) ? resolvedMessages : previousMessages;
-        let newTitle = s.title; 
-        if ((s.title === '新对话' || s.title === '新探索') && newMessages.length >= 2) { 
-          const firstSys = newMessages.find(m => m.role === 'system' && m.title); 
-          if (firstSys) newTitle = firstSys.title; 
+        let newTitle = s.title;
+        if ((s.title === '新对话' || s.title === '新探索') && newMessages.length >= 2) {
+          // 优先用第一条用户问题作为即时占位标题，避免出现“查询结果”等无意义标题；
+          // 回答完成后再由异步端点生成精炼概述覆盖。
+          const firstUser = newMessages.find(m => m.role === 'user');
+          const firstSys = newMessages.find(m => m.role === 'system' && m.title);
+          const genericSystemTitle = !firstSys?.title || ['查询结果', '分析已完成', 'AI 深度分析报告'].includes(firstSys.title);
+          const questionText = String(firstUser?.content || firstUser?.message || '').trim();
+          if (questionText) {
+            newTitle = questionText.length > 24 ? `${questionText.slice(0, 24)}…` : questionText;
+          } else if (firstSys && !genericSystemTitle) {
+            newTitle = firstSys.title;
+          }
         }
         const updatedSession = { ...s, messages: newMessages, title: newTitle, timestamp: Date.now() };
-        syncSessionToCloud(updatedSession); // 同步到云端
-        return updatedSession; 
-      } 
-      return s; 
-    })); 
+        return updatedSession;
+      }
+      return s;
+    }));
+  };
+
+  /**
+   * 异步更新指定会话标题（回答完成后由 MainWorkspace 触发，携带 sessionId 精确定位）。
+   */
+  const updateSessionTitle = (sessionId, title) => {
+    const clean = String(title || '').trim();
+    if (!sessionId || !clean) return;
+    setSessions(prev => prev.map(s => {
+      if (s.id === sessionId) {
+        const updated = { ...s, title: clean, timestamp: Date.now() };
+        return updated;
+      }
+      return s;
+    }));
   };
 
   const handleJumpToChat = (sessionId, msgId) => { 
@@ -1382,16 +1528,14 @@ export default function App() {
       title: '确认清空？', 
       content: '这将在云端永久删除当前数据源的所有对话记录！',
       okType: 'danger', 
-      onOk: () => { 
-        // 删云端历史
-        sessions.forEach(s => {
-          axios.delete(`${API_BASE}/api/sessions/${s.id}`).catch(()=>{});
-        });
+      onOk: async () => {
+        // 先结束在途同步，再删除，避免旧 POST 在 DELETE 之后将会话重新创建。
+        await Promise.all(sessions.map(s => stopSessionSyncBeforeDelete(s.id)));
+        await Promise.all(sessions.map(s => axios.delete(`${API_BASE}/api/sessions/${s.id}`).catch(() => {})));
         const newSession = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() }; 
         setSessions([newSession]); 
         setActiveSessionId(newSession.id); 
         setCurrentView('chat'); 
-        syncSessionToCloud(newSession);
       }
     }); 
   };
@@ -1400,12 +1544,12 @@ export default function App() {
     Modal.confirm({ 
       title: '确认删除？', 
       onOk: async () => { 
+        await stopSessionSyncBeforeDelete(sessionId);
         try { await axios.delete(`${API_BASE}/api/sessions/${sessionId}`); } catch { /* 本地会话仍需移除 */ }
         const newSessions = sessions.filter(s => s.id !== sessionId); 
         if (newSessions.length === 0) {
           const newS = { id: `session_${Date.now()}`, title: '新探索', messages: [], timestamp: Date.now() };
           newSessions.push(newS);
-          syncSessionToCloud(newS);
         }
         setSessions(newSessions); 
         if (activeSessionId === sessionId) setActiveSessionId(newSessions[0].id); 
@@ -1423,7 +1567,6 @@ export default function App() {
           setSessions(prev => prev.map(s => {
             if (s.id === session.id) {
               const updated = { ...s, title: newName.trim() };
-              syncSessionToCloud(updated);
               return updated;
             }
             return s;
@@ -1466,7 +1609,6 @@ export default function App() {
       ]
     };
     setSessions([newSession, ...sessions]);
-    syncSessionToCloud(newSession); // 同步到云端
 
     setDashboards(prev => prev.map(db => ({
       ...db,
@@ -1589,11 +1731,16 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <div style={{ height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f0f2f5' }}>
-        <Card style={{ width: 400, boxShadow: '0 8px 24px rgba(0,0,0,0.05)', borderRadius: 12 }} bodyStyle={{ padding: '32px 24px' }}>
+      <div style={{
+        minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
+        background: 'radial-gradient(1200px 600px at 50% -10%, #e8f1ff 0%, #f5f7fa 55%, #eef2f7 100%)',
+        position: 'relative', overflow: 'hidden', padding: '20px'
+      }}>
+        <Card style={{ width: 400, boxShadow: '0 16px 40px rgba(22,119,255,0.14)', borderRadius: 16, border: '1px solid #eef2f7' }} bodyStyle={{ padding: '32px 24px' }}>
           <div style={{ textAlign: 'center', marginBottom: 32 }}>
+            <div style={{ width: 56, height: 56, margin: '0 auto 16px', borderRadius: 14, background: 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 26, boxShadow: '0 6px 16px rgba(22,119,255,0.3)' }}>🐝</div>
             <Title level={3} style={{ color: '#1677ff', margin: 0 }}>小蜂助手</Title>
-            <div style={{ color: '#888', marginTop: 8 }}>自然语言驱动的新一代商业智能</div>
+            <div style={{ color: '#98a2b3', marginTop: 8, fontSize: 13 }}>自然语言驱动的新一代商业智能</div>
           </div>
           <Form form={loginForm} layout="vertical" onFinish={handleLogin}>
             <Form.Item name="tenant_id">
@@ -1623,9 +1770,12 @@ export default function App() {
   
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
-      <Header style={{ background: '#fff', padding: '0 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #f0f0f0', zIndex: 10 }}>
+      <Header style={{ background: '#fff', padding: '0 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #f0f0f0', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', zIndex: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '24px' }}>
-          <Title level={4} style={{ margin: 0, color: '#1677ff', fontWeight: 700, letterSpacing: '-0.5px' }}>小蜂助手</Title>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ width: 30, height: 30, borderRadius: 8, background: 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 16, boxShadow: '0 3px 8px rgba(22,119,255,0.25)' }}>🐝</div>
+            <Title level={4} style={{ margin: 0, color: '#1677ff', fontWeight: 700, letterSpacing: '-0.5px' }}>小蜂助手</Title>
+          </div>
           <Space size="middle">
             <Button type={currentView === 'chat' ? 'primary' : 'text'} icon={<MessageOutlined />} onClick={() => setCurrentView('chat')} style={{ borderRadius: '6px' }}>数据探索</Button>
             <Button type={currentView === 'dashboard' ? 'primary' : 'text'} icon={<DashboardOutlined />} onClick={() => setCurrentView('dashboard')} style={{ borderRadius: '6px' }}>全局看板</Button>
@@ -1701,7 +1851,7 @@ export default function App() {
         <Content style={{ padding: '24px', display: 'flex', flexDirection: 'column', background: '#f5f7fa', position: 'relative' }}>
           {currentView === 'chat' ? (
             <WorkspaceErrorBoundary resetKey={activeSessionId}><MainWorkspace
-              currentDb={currentDb || "未连接数据库"} 
+              currentDb={currentDb || "未连接数据库"}
               activeSessionId={activeSessionId}
               messages={Array.isArray(activeSession?.messages) ? activeSession.messages : []} setMessages={updateActiveSession}
               dashboards={dashboards} setDashboards={setDashboards}
@@ -1711,6 +1861,7 @@ export default function App() {
               canEditSql={checkPermission('edit_sql')}
               myLlmId={effectiveLlmId}
               currentUser={currentUser}
+              onUpdateSessionTitle={updateSessionTitle}
             /></WorkspaceErrorBoundary>
           ) : (
             <React.Suspense fallback={<div style={{ flex: 1, display: 'grid', placeItems: 'center' }}><Spin tip="正在加载全局看板…" /></div>}>

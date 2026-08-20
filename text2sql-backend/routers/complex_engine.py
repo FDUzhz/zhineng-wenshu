@@ -26,6 +26,7 @@ from routers.chat import (
     ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
     add_token_usage, extract_llm_token_usage, new_token_usage,
     build_business_logic_plan, build_result_verification,
+    create_chat_completion_with_wall_timeout,
 )
 from services.rag_retriever import (
     hybrid_retrieve_ddl,
@@ -35,6 +36,7 @@ from services.rag_retriever import (
     hybrid_retrieve_rule_docs,
 )
 from core.logging import get_logger
+from core.config import get_default_tenant_settings
 from services.sql_execution import ExecutionCancelledError
 
 logger = get_logger()
@@ -150,7 +152,8 @@ class ComplexQueryEngine:
 
     属性总览：
     - tenant_vn: 租户专属的 Vanna 实例（含向量检索和 SQL 执行能力）
-    - client/model: LLM 客户端及模型名，用于所有 LLM 调用
+    - client/model: 主 LLM 客户端及模型名，用于 SQL 生成与汇总
+    - planner_client/planner_model: 轻量规划模型，用于复杂度判断和子任务拆解
     - settings: 租户配置（温度、超时、max_limit 等）
     - dialect: 数据库方言（sqlite/mysql/pg 等）
     - isolation_customer_id: 数据隔离所需的 CustomerId 值
@@ -184,6 +187,13 @@ class ComplexQueryEngine:
         self._ddl_corpus_cache: list[str] | None = None
         self._keyword_docs_cache: list[str] | None = None
         self._cache_lock = threading.Lock()
+        self._runtime_deadline: float | None = None
+        self._subtask_runtime_state: dict[int, dict] = {}
+        self._subtask_runtime_lock = threading.Lock()
+        default_ddl_top_k = get_default_tenant_settings()["rag_ddl_top_k"]
+        self.rag_ddl_top_k = max(1, min(
+            int(self.settings.get("rag_ddl_top_k", default_ddl_top_k)), 20
+        ))
 
     # =========================================================
     #  LLM 调用辅助
@@ -207,10 +217,46 @@ class ComplexQueryEngine:
         try:
             active_client = client or self.client
             active_model = model or self.model
-            resp = active_client.chat.completions.create(
+            request_timeout = max(1.0, float(self.settings.get("llm_timeout_sec", 100)))
+            if self._runtime_deadline is not None:
+                remaining = self._runtime_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("复杂分析已达到总运行时限")
+                request_timeout = min(request_timeout, remaining)
+            llm_started = time.monotonic()
+            logger.info(
+                "complex_phase_llm_started",
+                analysis_run_id=self.analysis_run_id,
                 model=active_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=temperature,
+                prompt_chars=len(prompt or ""),
+                request_timeout_sec=round(request_timeout, 3),
+            )
+            try:
+                resp = create_chat_completion_with_wall_timeout(
+                    active_client,
+                    {
+                        "model": active_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": temperature,
+                        "timeout": request_timeout,
+                    },
+                    request_timeout,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "complex_phase_llm_failed",
+                    analysis_run_id=self.analysis_run_id,
+                    model=active_model,
+                    elapsed_ms=round((time.monotonic() - llm_started) * 1000),
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:500],
+                )
+                raise
+            logger.info(
+                "complex_phase_llm_finished",
+                analysis_run_id=self.analysis_run_id,
+                model=active_model,
+                elapsed_ms=round((time.monotonic() - llm_started) * 1000),
             )
             content = resp.choices[0].message.content.strip()
             add_token_usage(
@@ -462,7 +508,12 @@ class ComplexQueryEngine:
             matched_rules=matched_rules_text or "无预召回业务规则",
         )
         try:
-            raw = self._call_llm(prompt, 0.0)
+            raw = self._call_llm(
+                prompt,
+                0.0,
+                client=self.planner_client,
+                model=self.planner_model,
+            )
             raw = raw.replace("```json", "").replace("```", "").strip()
             # 从响应中提取 JSON 数组
             array_match = re.search(r'\[.*\]', raw, re.DOTALL)
@@ -552,7 +603,9 @@ class ComplexQueryEngine:
     #  Phase 4: 执行 (Execute) — 单子任务处理
     # =========================================================
 
-    def execute_single_sub_task(self, sub_task: dict, dependency_context: str = "") -> dict:
+    def execute_single_sub_task(self, sub_task: dict, dependency_context: str = "",
+                                on_progress=None, cancellation_probe=None,
+                                deadline_monotonic: float | None = None) -> dict:
         """
         执行单个子任务：独立召回 → SQL 生成 → 审查 → 执行。
 
@@ -570,18 +623,103 @@ class ComplexQueryEngine:
         query = sub_task["query"]
         title = sub_task.get("title", "")
         start_time = time.time()
+        started_monotonic = time.monotonic()
+
+        def mark_phase(phase: str, **detail):
+            now = time.monotonic()
+            safe_detail = {
+                key: value for key, value in detail.items()
+                if key not in {"sql", "prompt", "query", "data"}
+            }
+            with self._subtask_runtime_lock:
+                previous = self._subtask_runtime_state.get(sub_task["id"]) or {}
+                phase_started = (
+                    previous.get("phase_started_monotonic", now)
+                    if previous.get("phase") == phase else now
+                )
+                state = {
+                    **previous,
+                    "phase": phase,
+                    "phase_started_monotonic": phase_started,
+                    "last_update_monotonic": now,
+                    "task_started_monotonic": started_monotonic,
+                    **safe_detail,
+                }
+                self._subtask_runtime_state[sub_task["id"]] = state
+            logger.info(
+                "complex_subtask_stage",
+                analysis_run_id=self.analysis_run_id,
+                subtask_id=sub_task["id"],
+                subtask_title=title,
+                phase=phase,
+                total_elapsed_ms=round((now - started_monotonic) * 1000),
+                phase_elapsed_ms=round((now - phase_started) * 1000),
+                remaining_ms=(
+                    round(max(0.0, deadline_monotonic - now) * 1000)
+                    if deadline_monotonic is not None else None
+                ),
+                **safe_detail,
+            )
+
+        def task_progress(stage: str, message: str, detail=None):
+            mark_phase(
+                f"pipeline.{stage}",
+                message=str(message or "")[:500],
+                **(detail or {}),
+            )
+            if on_progress:
+                on_progress(stage, f"子任务「{title or sub_task['id']}」：{message}", {
+                    "subtask_id": sub_task["id"],
+                    "subtask_title": title,
+                    **(detail or {}),
+                })
+
+        active_probe = cancellation_probe or getattr(self, "_cancellation_probe", None)
+        mark_phase("subtask.started", configured_ddl_top_k=self.rag_ddl_top_k)
+        if active_probe and active_probe():
+            raise ExecutionCancelledError("子任务已取消或超时")
+        task_progress("generating_sql", "正在检索相关表结构与业务规则…")
 
         # 为该子任务独立召回 DDL（混合检索，与主流程保持一致）
+        ddl_corpus_started = time.monotonic()
+        mark_phase("rag.ddl_corpus")
         if self._ddl_corpus_cache is None:
             with self._cache_lock:
                 if self._ddl_corpus_cache is None:
                     self._ddl_corpus_cache = _load_ddl_docs_from_training_data(self.tenant_vn)
+        logger.info(
+            "complex_subtask_rag_ddl_corpus_finished",
+            analysis_run_id=self.analysis_run_id,
+            subtask_id=sub_task["id"],
+            elapsed_ms=round((time.monotonic() - ddl_corpus_started) * 1000),
+            corpus_items=len(self._ddl_corpus_cache or []),
+        )
+        vector_ddl_started = time.monotonic()
+        mark_phase("rag.ddl_vector")
         vector_ddl = self.tenant_vn.get_related_ddl(query) or ""
+        logger.info(
+            "complex_subtask_rag_ddl_vector_finished",
+            analysis_run_id=self.analysis_run_id,
+            subtask_id=sub_task["id"],
+            elapsed_ms=round((time.monotonic() - vector_ddl_started) * 1000),
+            result_chars=len(str(vector_ddl or "")),
+        )
+        ddl_merge_started = time.monotonic()
+        mark_phase("rag.ddl_merge")
         related_ddl = hybrid_retrieve_ddl(
             query=query,
             vector_ddl=vector_ddl,
             ddl_corpus=self._ddl_corpus_cache,
-            max_items=max(1, min(int(self.settings.get("rag_ddl_top_k", 8)), 20)),
+            max_items=self.rag_ddl_top_k,
+        )
+        logger.info(
+            "complex_subtask_rag_ddl_merge_finished",
+            analysis_run_id=self.analysis_run_id,
+            subtask_id=sub_task["id"],
+            elapsed_ms=round((time.monotonic() - ddl_merge_started) * 1000),
+            configured_top_k=self.rag_ddl_top_k,
+            ddl_chars=len(related_ddl or ""),
+            ddl_table_count=len(re.findall(r"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\b", related_ddl or "", re.IGNORECASE)),
         )
         ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
@@ -591,13 +729,33 @@ class ComplexQueryEngine:
         forced_table_candidates: set[str] = set()
         forbidden_table_candidates: set[str] = set()
         try:
+            rule_corpus_started = time.monotonic()
+            mark_phase("rag.rule_corpus")
             if self._keyword_docs_cache is None:
                 with self._cache_lock:
                     if self._keyword_docs_cache is None:
                         self._keyword_docs_cache = _load_keyword_docs_from_training_data(
                             self.tenant_vn, self.username, self.tenant_id
                         )
+            logger.info(
+                "complex_subtask_rag_rule_corpus_finished",
+                analysis_run_id=self.analysis_run_id,
+                subtask_id=sub_task["id"],
+                elapsed_ms=round((time.monotonic() - rule_corpus_started) * 1000),
+                corpus_items=len(self._keyword_docs_cache or []),
+            )
+            vector_rule_started = time.monotonic()
+            mark_phase("rag.rule_vector")
             _raw_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            logger.info(
+                "complex_subtask_rag_rule_vector_finished",
+                analysis_run_id=self.analysis_run_id,
+                subtask_id=sub_task["id"],
+                elapsed_ms=round((time.monotonic() - vector_rule_started) * 1000),
+                result_items=len(_raw_docs or []),
+            )
+            rule_merge_started = time.monotonic()
+            mark_phase("rag.rule_merge")
             _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, self.username, self.tenant_id)
             rule_docs = hybrid_retrieve_rule_docs(
                 query=query,
@@ -614,8 +772,19 @@ class ComplexQueryEngine:
                 )
             if ENABLE_RULE_STRICT_TABLE_CHECK:
                 forced_table_candidates, forbidden_table_candidates = extract_rule_table_constraints(top_rules)
+            logger.info(
+                "complex_subtask_rag_rule_merge_finished",
+                analysis_run_id=self.analysis_run_id,
+                subtask_id=sub_task["id"],
+                elapsed_ms=round((time.monotonic() - rule_merge_started) * 1000),
+                matched_rule_count=len(top_rules),
+            )
         except Exception as e:
             logger.warning(f"子任务 {sub_task['id']} 规则召回失败: {e}")
+
+        if active_probe and active_probe():
+            raise ExecutionCancelledError("子任务已取消或超时")
+        task_progress("generating_sql", "检索完成，正在生成并校验 SQL…")
 
         dependency_section = ""
         if dependency_context:
@@ -630,6 +799,13 @@ class ComplexQueryEngine:
     子问题：{query}"""
 
         # 调用共享 SQL 生成管线
+        mark_phase(
+            "sql_pipeline.started",
+            prompt_chars=len(task_prompt),
+            ddl_chars=len(related_ddl or ""),
+            matched_rule_count=len(top_rules),
+        )
+        sql_pipeline_started = time.monotonic()
         pipeline_result = run_sql_generation_pipeline(
             question=query,
             full_prompt=task_prompt,
@@ -648,8 +824,22 @@ class ComplexQueryEngine:
             forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
             ddl=related_ddl,
             matched_rules=top_rules,
+            enable_llm_review=bool(self.settings.get("analysis_llm_sql_review_enabled", False)),
+            can_stream_sql_draft=True,
+            on_progress=task_progress,
             cancellation_scope=self.analysis_run_id,
-            cancellation_probe=getattr(self, "_cancellation_probe", None),
+            cancellation_probe=active_probe,
+            llm_timeout_sec=float(self.settings.get("llm_timeout_sec", 100)),
+            deadline_monotonic=deadline_monotonic,
+        )
+        logger.info(
+            "complex_subtask_sql_pipeline_finished",
+            analysis_run_id=self.analysis_run_id,
+            subtask_id=sub_task["id"],
+            elapsed_ms=round((time.monotonic() - sql_pipeline_started) * 1000),
+            has_sql=bool(pipeline_result.get("sql")),
+            has_error=bool(pipeline_result.get("error")),
+            timing_stages=[item.get("stage") for item in (pipeline_result.get("timings") or [])],
         )
 
         elapsed = time.time() - start_time
@@ -693,6 +883,28 @@ class ComplexQueryEngine:
             "timings": pipeline_result.get("timings") or [],
             "sql_generation_prompt": task_prompt,
             "matched_rules": top_rules,
+        }
+
+    @staticmethod
+    def _failed_sub_task_result(sub_task: dict, error: str, elapsed_time: float = 0.0) -> dict:
+        """Build a stable partial result when one task cannot finish in budget."""
+        return {
+            "id": sub_task["id"],
+            "query": sub_task.get("query", ""),
+            "title": sub_task.get("title", ""),
+            "dependencies": sub_task.get("dependencies") or [],
+            "execution": sub_task.get("execution") or "sql",
+            "post_process": sub_task.get("post_process"),
+            "sql": None,
+            "data": [],
+            "chart_suggestion": "text_only",
+            "error": error,
+            "elapsed_time": round(max(0.0, elapsed_time), 4),
+            "thought_process": "",
+            "token_usage": {},
+            "timings": [],
+            "sql_generation_prompt": "",
+            "matched_rules": [],
         }
 
     # =========================================================
@@ -881,7 +1093,17 @@ class ComplexQueryEngine:
             }
         """
         pipeline_start = time.time()
-        _p = on_progress or (lambda s, m: None)
+        runtime_limit_sec = max(0.05, float(self.settings.get("analysis_max_runtime_sec", 180)))
+        planner_limit_sec = max(0.05, float(
+            self.settings.get("complex_planner_timeout_sec", 75)
+        ))
+        decompose_limit_sec = max(0.05, float(
+            self.settings.get("complex_decompose_timeout_sec", 90)
+        ))
+        current_phase = "规划"
+        current_phase_limit = planner_limit_sec
+        self._runtime_deadline = time.monotonic() + planner_limit_sec
+        _p = on_progress or (lambda s, m, detail=None: None)
         _event = on_event or (lambda event_type, payload: None)
         _artifact = on_artifact or (lambda result: None)
         _should_stop = should_stop or (lambda: False)
@@ -890,6 +1112,11 @@ class ComplexQueryEngine:
         def _ensure_active():
             if _should_stop():
                 raise ExecutionCancelledError("分析已由用户中断")
+            if time.monotonic() >= self._runtime_deadline:
+                raise TimeoutError(
+                    f"复杂分析{current_phase}阶段达到运行时限"
+                    f"（{current_phase_limit:.0f}s）"
+                )
 
         # ① 规划
         logger.info("[Complex] ① 规划阶段: 分析问题复杂度")
@@ -914,6 +1141,9 @@ class ComplexQueryEngine:
         _p("planned", f"判定为复杂问题（预计拆解为 {estimated} 个子查询）")
 
         # ② 拆解
+        current_phase = "拆解"
+        current_phase_limit = decompose_limit_sec
+        self._runtime_deadline = time.monotonic() + decompose_limit_sec
         logger.info("[Complex] ② 拆解阶段: 将问题分解为子任务")
         _p("decomposing", "正在将问题拆解为独立子查询…")
         if len(template_steps) > 1:
@@ -949,6 +1179,11 @@ class ComplexQueryEngine:
             } for task in sub_tasks],
         })
 
+        # SQL 执行从拆解完成后独立计时，不再被规划/拆解阶段消耗。
+        current_phase = "SQL 执行"
+        current_phase_limit = runtime_limit_sec
+        self._runtime_deadline = time.monotonic() + runtime_limit_sec
+
         # ③ 调度
         logger.info("[Complex] ③ 调度阶段: 拓扑排序")
         batches = self.dispatch(sub_tasks)
@@ -958,9 +1193,33 @@ class ComplexQueryEngine:
         # ④ 执行（按批次，同批次并行）
         logger.info("[Complex] ④ 执行阶段")
         completed = {}
+        global_timeout_reason = None
+
+        def emit_subtask_result(result: dict):
+            completed[result["id"]] = result
+            sub_title = result.get("title", "")
+            artifact_ref = None
+            if result.get("error"):
+                _p("subtask_done", f"子任务「{sub_title}」未完成：{result['error']}", {
+                    "subtask_id": result["id"], "status": "error",
+                })
+            else:
+                _p("subtask_done", f"子任务「{sub_title}」执行完成", {
+                    "subtask_id": result["id"], "status": "done",
+                    "elapsed_time": result.get("elapsed_time"),
+                })
+                artifact_ref = _artifact(result)
+            public_result = self._build_public_subtask_event(result)
+            if artifact_ref:
+                public_result["artifact_ref"] = artifact_ref
+            _event("subtask_result", public_result)
 
         for batch_idx, batch in enumerate(batches):
-            _ensure_active()
+            if _should_stop():
+                raise ExecutionCancelledError("分析已由用户中断")
+            if time.monotonic() >= self._runtime_deadline:
+                global_timeout_reason = f"复杂分析达到总运行时限（{runtime_limit_sec:.0f}s）"
+                break
             batch_titles = [t["title"] for t in batch]
             logger.info(f"  批次 {batch_idx + 1}/{len(batches)} 开始")
             _p("executing", f"正在执行批次 {batch_idx + 1}/{len(batches)}：{', '.join(batch_titles)}")
@@ -969,55 +1228,287 @@ class ComplexQueryEngine:
             derived_tasks = [t for t in batch if t.get("execution") == "derived" or t.get("post_process")]
 
             if sql_tasks:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(sql_tasks)) as executor:
-                    fut_map = {}
-                    for t in sql_tasks:
-                        dep_context = self._build_dependency_context(t.get("dependencies") or [], completed)
+                max_parallel = max(1, min(
+                    len(sql_tasks), int(self.settings.get("analysis_max_parallel_sql", 3))
+                ))
+                subtask_timeout_sec = max(0.05, float(
+                    self.settings.get("complex_subtask_timeout_sec", 120)
+                ))
+                batch_timeout_sec = max(0.05, float(
+                    self.settings.get("complex_batch_timeout_sec", 150)
+                ))
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel)
+                fut_map = {}
+                cancel_events = {}
+                task_states = {}
+                state_lock = threading.Lock()
+                worker_occupants = set()
+                batch_started = time.monotonic()
+                batch_deadline = min(
+                    self._runtime_deadline,
+                    batch_started + batch_timeout_sec,
+                )
+
+                def task_elapsed(future, now=None):
+                    now = now or time.monotonic()
+                    with state_lock:
+                        started_at = task_states.get(future, {}).get("started_at")
+                    return max(0.0, now - (started_at or batch_started))
+
+                def submit_task(task):
+                    dep_context = self._build_dependency_context(
+                        task.get("dependencies") or [], completed
+                    )
+                    cancel_event = threading.Event()
+                    state = {"started_at": None, "deadline": None}
+
+                    def run_started_task():
+                        started_at = time.monotonic()
+                        task_deadline = min(
+                            self._runtime_deadline,
+                            batch_deadline,
+                            started_at + subtask_timeout_sec,
+                        )
+                        with state_lock:
+                            state["started_at"] = started_at
+                            state["deadline"] = task_deadline
                         _event("subtask_started", {
-                            "id": t["id"], "title": t.get("title"),
-                            "dependencies": t.get("dependencies") or [], "status": "running",
+                            "id": task["id"], "title": task.get("title"),
+                            "dependencies": task.get("dependencies") or [],
+                            "status": "running",
                         })
-                        fut_map[executor.submit(self.execute_single_sub_task, t, dep_context)] = t
-                    for future in concurrent.futures.as_completed(fut_map):
-                        _ensure_active()
-                        result = future.result()
-                        completed[result["id"]] = result
-                        sub_title = result.get("title", "")
-                        artifact_ref = None
-                        if result.get("error"):
-                            _p("subtask_done", f"子任务「{sub_title}」执行失败：{result['error']}")
-                        else:
-                            _p("subtask_done", f"子任务「{sub_title}」执行完成")
-                            artifact_ref = _artifact(result)
-                        public_result = self._build_public_subtask_event(result)
-                        if artifact_ref:
-                            public_result["artifact_ref"] = artifact_ref
-                        _event("subtask_result", public_result)
+                        probe = lambda event=cancel_event, deadline=task_deadline: (
+                            event.is_set() or _should_stop()
+                            or time.monotonic() >= deadline
+                        )
+                        return self.execute_single_sub_task(
+                            task, dep_context, _p, probe, task_deadline,
+                        )
+
+                    future = executor.submit(run_started_task)
+                    fut_map[future] = task
+                    cancel_events[future] = cancel_event
+                    task_states[future] = state
+                    worker_occupants.add(future)
+                    return future
+
+                waiting_tasks = list(sql_tasks)
+                pending = set()
+
+                def submit_available():
+                    nonlocal waiting_tasks
+                    finished_workers = {
+                        future for future in worker_occupants if future.done()
+                    }
+                    worker_occupants.difference_update(finished_workers)
+                    while (
+                        waiting_tasks
+                        and len(worker_occupants) < max_parallel
+                        and time.monotonic() < batch_deadline
+                        and time.monotonic() < self._runtime_deadline
+                    ):
+                        pending.add(submit_task(waiting_tasks.pop(0)))
+
+                def timeout_result(task, reason, elapsed):
+                    emit_subtask_result(self._failed_sub_task_result(task, reason, elapsed))
+
+                def log_timeout(future, task, reason, now):
+                    with state_lock:
+                        state = dict(task_states.get(future) or {})
+                    with self._subtask_runtime_lock:
+                        runtime_state = dict(
+                            self._subtask_runtime_state.get(task["id"]) or {}
+                        )
+                    phase_started = runtime_state.get("phase_started_monotonic")
+                    started_at = state.get("started_at")
+                    logger.error(
+                        "complex_subtask_timeout_diagnostic",
+                        analysis_run_id=self.analysis_run_id,
+                        subtask_id=task["id"],
+                        subtask_title=task.get("title"),
+                        reason=reason,
+                        task_started=started_at is not None,
+                        total_elapsed_ms=(
+                            round((now - started_at) * 1000)
+                            if started_at is not None else 0
+                        ),
+                        queue_elapsed_ms=round((now - batch_started) * 1000),
+                        last_phase=runtime_state.get("phase") or "unknown",
+                        last_message=str(runtime_state.get("message") or "")[:500],
+                        phase_elapsed_ms=(
+                            round((now - phase_started) * 1000)
+                            if isinstance(phase_started, (int, float)) else None
+                        ),
+                        configured_ddl_top_k=runtime_state.get("configured_ddl_top_k"),
+                        prompt_chars=runtime_state.get("prompt_chars"),
+                        ddl_chars=runtime_state.get("ddl_chars"),
+                        matched_rule_count=runtime_state.get("matched_rule_count"),
+                        future_running=future.running(),
+                        future_cancelled=future.cancelled(),
+                        batch_remaining_ms=round(max(0.0, batch_deadline - now) * 1000),
+                        execution_remaining_ms=round(
+                            max(0.0, self._runtime_deadline - now) * 1000
+                        ),
+                    )
+
+                try:
+                    submit_available()
+                    while pending or waiting_tasks:
+                        if _should_stop():
+                            for future in pending:
+                                cancel_events[future].set()
+                                future.cancel()
+                            raise ExecutionCancelledError("分析已由用户中断")
+
+                        now = time.monotonic()
+                        phase_deadline_reached = (
+                            now >= batch_deadline or now >= self._runtime_deadline
+                        )
+                        timed_out = {
+                            future for future in pending
+                            if not future.done()
+                            and task_states.get(future, {}).get("deadline") is not None
+                            and now >= task_states[future]["deadline"]
+                        }
+                        if phase_deadline_reached:
+                            timed_out = set(pending)
+
+                        for future in timed_out:
+                            pending.discard(future)
+                            cancel_events[future].set()
+                            future.cancel()
+                            task = fut_map[future]
+                            if now >= self._runtime_deadline:
+                                reason = f"复杂分析达到总运行时限（{runtime_limit_sec:.0f}s）"
+                                global_timeout_reason = reason
+                            elif now >= batch_deadline:
+                                reason = f"当前批次达到等待时限（{batch_timeout_sec:.0f}s）"
+                            else:
+                                reason = f"子任务达到运行时限（{subtask_timeout_sec:.0f}s）"
+                            log_timeout(future, task, reason, now)
+                            timeout_result(task, reason, task_elapsed(future, now))
+
+                        if phase_deadline_reached and waiting_tasks:
+                            if now >= self._runtime_deadline:
+                                global_timeout_reason = (
+                                    f"复杂分析达到总运行时限（{runtime_limit_sec:.0f}s）"
+                                )
+                            reason = (
+                                global_timeout_reason
+                                if global_timeout_reason
+                                else f"当前批次达到等待时限（{batch_timeout_sec:.0f}s）"
+                            )
+                            for task in waiting_tasks:
+                                logger.error(
+                                    "complex_subtask_timeout_diagnostic",
+                                    analysis_run_id=self.analysis_run_id,
+                                    subtask_id=task["id"],
+                                    subtask_title=task.get("title"),
+                                    reason=reason,
+                                    task_started=False,
+                                    total_elapsed_ms=0,
+                                    queue_elapsed_ms=round((now - batch_started) * 1000),
+                                    last_phase="waiting_for_worker",
+                                    future_running=False,
+                                    future_cancelled=False,
+                                    batch_remaining_ms=round(
+                                        max(0.0, batch_deadline - now) * 1000
+                                    ),
+                                    execution_remaining_ms=round(
+                                        max(0.0, self._runtime_deadline - now) * 1000
+                                    ),
+                                )
+                                timeout_result(task, reason, now - batch_started)
+                            waiting_tasks = []
+
+                        if not pending and not waiting_tasks:
+                            break
+
+                        active_deadlines = [
+                            task_states.get(future, {}).get("deadline")
+                            for future in pending
+                            if task_states.get(future, {}).get("deadline") is not None
+                        ]
+                        next_deadline = min([batch_deadline, self._runtime_deadline, *active_deadlines])
+                        wait_targets = pending or {
+                            future for future in worker_occupants if not future.done()
+                        }
+                        done, _ = concurrent.futures.wait(
+                            wait_targets,
+                            timeout=min(0.25, max(0.0, next_deadline - time.monotonic())),
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for future in done & pending:
+                            pending.discard(future)
+                            task = fut_map[future]
+                            try:
+                                result = future.result()
+                            except ExecutionCancelledError:
+                                if _should_stop():
+                                    raise
+                                result = self._failed_sub_task_result(
+                                    task, "子任务已取消或超时", task_elapsed(future),
+                                )
+                            except Exception as exc:
+                                logger.exception("complex_subtask_failed", subtask_id=task["id"])
+                                result = self._failed_sub_task_result(
+                                    task, f"子任务执行异常：{type(exc).__name__}",
+                                    task_elapsed(future),
+                                )
+                            emit_subtask_result(result)
+                        submit_available()
+                finally:
+                    for future, cancel_event in cancel_events.items():
+                        if not future.done():
+                            cancel_event.set()
+                            future.cancel()
+                    # Never let a stuck worker hold the request open. The LLM
+                    # client timeout and cancellation probe bound its cleanup.
+                    lingering = [future for future in fut_map if future.running()]
+                    if lingering:
+                        logger.warning(
+                            "complex_batch_workers_still_running_after_cancel",
+                            analysis_run_id=self.analysis_run_id,
+                            batch_index=batch_idx + 1,
+                            lingering_count=len(lingering),
+                            subtask_ids=[fut_map[future]["id"] for future in lingering],
+                        )
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+                if global_timeout_reason:
+                    break
 
             for t in derived_tasks:
-                _ensure_active()
+                if _should_stop():
+                    raise ExecutionCancelledError("分析已由用户中断")
+                if time.monotonic() >= self._runtime_deadline:
+                    global_timeout_reason = f"复杂分析达到总运行时限（{runtime_limit_sec:.0f}s）"
+                    break
                 _event("subtask_started", {
                     "id": t["id"], "title": t.get("title"),
                     "dependencies": t.get("dependencies") or [], "status": "running",
                 })
                 result = self._compute_derived_sub_task(t, completed)
-                completed[result["id"]] = result
-                sub_title = result.get("title", "")
-                artifact_ref = None
-                if result.get("error"):
-                    _p("subtask_done", f"子任务「{sub_title}」派生失败：{result['error']}")
-                else:
-                    _p("subtask_done", f"子任务「{sub_title}」派生完成")
-                    artifact_ref = _artifact(result)
-                public_result = self._build_public_subtask_event(result)
-                if artifact_ref:
-                    public_result["artifact_ref"] = artifact_ref
-                _event("subtask_result", public_result)
+                emit_subtask_result(result)
+
+            if global_timeout_reason:
+                break
+
+        # Preserve every completed result and explicitly close all remaining
+        # steps, so one timeout cannot prevent the batch from being delivered.
+        if global_timeout_reason:
+            for task in sub_tasks:
+                if task["id"] in completed:
+                    continue
+                emit_subtask_result(self._failed_sub_task_result(
+                    task, f"未执行：{global_timeout_reason}", time.time() - pipeline_start,
+                ))
 
         all_results = [completed[t["id"]] for t in sub_tasks if t["id"] in completed]
 
         # ⑤ 验证
-        _ensure_active()
+        if _should_stop():
+            raise ExecutionCancelledError("分析已由用户中断")
         logger.info("[Complex] ⑤ 验证阶段")
         self.verify_and_retry(all_results)
 
@@ -1040,6 +1531,8 @@ class ComplexQueryEngine:
             "thought_process": thought_process,
             "sub_results": [SubTaskResult(**r) for r in all_results],
             "total_elapsed_time": round(total_elapsed, 4),
+            "partial": any(bool(result.get("error")) for result in all_results),
+            "timeout_reason": global_timeout_reason,
             "plan_reason": plan_result["reason"],
             "token_usage": self.token_usage,
         }

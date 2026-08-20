@@ -31,6 +31,7 @@ from core.db import get_db
 from core.models import Tenant
 from core.config import get_default_tenant_settings, get_effective_tenant_settings, DATA_DIR
 from services.sql_execution import install_cancellable_runner
+from services.ddl_utils import ddl_has_columns, render_create_table_ddl
 
 router = APIRouter()
 
@@ -238,7 +239,7 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
     db_name = active_db_name.split(":")[-1].strip() if ":" in active_db_name else ""
 
     actual_tables_map = {t.lower(): t for t in table_names}
-    table_dict = {t: [] for t in table_names}
+    table_dict: dict[str, list[tuple[str, str, str]]] = {t: [] for t in table_names}
     table_comment_map = _fetch_table_comment_map(tenant_vn, table_names, tenant_id)
 
     if dialect == 'sqlite':
@@ -249,7 +250,7 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
                 col_name = str(row.iloc[1])
                 raw_type = str(row.iloc[2])
                 col_type = raw_type if raw_type and raw_type.lower() not in ["nan", "none", "null"] else "TEXT"
-                cols.append(f"{col_name} {col_type}")
+                cols.append((col_name, col_type, ""))
             if cols:
                 table_dict[table_name] = cols
     else:
@@ -285,8 +286,6 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
             c_name = str(row.iloc[1])
             c_type = str(row.iloc[2])
             c_comment = _normalize_db_comment(row.iloc[3])
-            comment_str = f" -- {c_comment}" if c_comment else ""
-
             target_t = t
             if t not in table_dict:
                 if t.lower() in actual_tables_map:
@@ -294,15 +293,15 @@ def _build_table_ddl_map(tenant_vn, table_names: list[str], tenant_id: str) -> d
                 else:
                     table_dict[target_t] = []
 
-            table_dict[target_t].append(f"{c_name} {c_type}{comment_str}")
+            table_dict[target_t].append((c_name, c_type, c_comment))
 
     ddl_map = {}
     for t_name, cols in table_dict.items():
-        if not cols:
-            cols = ["unknown_column VARCHAR -- [警报: 系统无法读取该资产的底层真实字段]"]
-        table_comment = table_comment_map.get(t_name, "")
-        ddl_suffix = f"\nCOMMENT {_sql_literal(table_comment)}" if table_comment else ""
-        ddl_map[t_name] = f"CREATE TABLE `{t_name}` (\n  " + ",\n  ".join(cols) + f"\n){ddl_suffix};"
+        ddl_map[t_name] = render_create_table_ddl(
+            table_name=t_name,
+            columns=cols,
+            table_comment=table_comment_map.get(t_name, ""),
+        )
     return ddl_map
 
 
@@ -448,7 +447,6 @@ def _connect_with_source_config(source: dict, tenant_id: str):
         vector_db_path = os.path.join(DATA_DIR, f"chroma_db_{tenant_id}_{safe_db_name}")
         tenant_vn = CustomizedVanna(client=app_state.client, config={'model': app_state.CURRENT_LLM_MODEL, 'dialect': 'clickhouse', 'path': vector_db_path})
         tenant_vn.allow_llm_to_see_data = True
-
         def new_clickhouse_client():
             """One HTTP session per query; clickhouse-connect clients are not thread-safe."""
             return clickhouse_connect.get_client(
@@ -900,6 +898,12 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         failed_tables = []
         trained_tables = []
         for t_name, ddl_str in ddl_map.items():
+            if not ddl_has_columns(ddl_str, tenant_vn.config.get('dialect', '')):
+                failed_tables.append({
+                    "table": t_name,
+                    "error": "数据源未返回可验证的字段元数据，未写入 Schema 记忆",
+                })
+                continue
             try:
                 ddl_id = _train_ddl_with_upsert(tenant_vn, ddl_str)
                 trained_count += 1

@@ -6,15 +6,27 @@ import json
 from typing import Any
 
 
-MAX_SIMPLE_ROWS = 100
+# 为控制综合报告的生成耗时，限制嵌入 prompt 的样本规模并截断超长文本。
+MAX_SIMPLE_ROWS = 30
 MAX_SUB_RESULTS = 12
-MAX_ROWS_PER_SUB_RESULT = 50
+MAX_ROWS_PER_SUB_RESULT = 20
+MAX_CELL_CHARS = 60
+
+
+def _compact_row(row: Any, cell_limit: int = MAX_CELL_CHARS) -> Any:
+    """截断行内超长文本单元格，压缩 prompt 体积、降低生成耗时。"""
+    if not isinstance(row, dict):
+        return row
+    return {
+        key: (val[:cell_limit] + "…" if isinstance(val, str) and len(val) > cell_limit else val)
+        for key, val in row.items()
+    }
 
 
 def _bounded_rows(value: Any, limit: int) -> list:
     if not isinstance(value, list):
         return []
-    return value[:limit]
+    return [_compact_row(row) for row in value[:limit]]
 
 
 def normalize_analysis_inputs(data: list | None, sub_results: list | None) -> dict:
@@ -39,7 +51,7 @@ def normalize_analysis_inputs(data: list | None, sub_results: list | None) -> di
             "status": "failed" if item.get("error") else "succeeded",
             "row_count": len(raw_rows),
             "is_sampled": len(raw_rows) > MAX_ROWS_PER_SUB_RESULT,
-            "data": raw_rows[:MAX_ROWS_PER_SUB_RESULT],
+            "data": [_compact_row(row) for row in raw_rows[:MAX_ROWS_PER_SUB_RESULT]],
         })
 
     return {
@@ -78,5 +90,6 @@ def build_analysis_prompt(query: str, data: list | None, sub_results: list | Non
 5. 如果 is_sampled=true 或 omitted_sub_result_count>0，必须说明分析基于受限样本。
 6. 不提 SQL、Prompt、模型内部过程等技术实现。
 7. 每一条包含数字或比例的核心结论、详细分析必须在句末标明数据来源，例如“销售额为 100 万元。[结果1]”；无法引用时不要输出该数字。
+8. 在保证可核验与完整的前提下尽量精炼，避免重复与冗长；“数据限制”一节不超过 2 行。
 """
     return prompt, normalized

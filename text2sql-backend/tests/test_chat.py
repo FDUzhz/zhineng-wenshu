@@ -3,6 +3,9 @@
 """
 import pytest
 import pandas as pd
+import time
+import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 
@@ -123,6 +126,103 @@ def test_pipeline_fast_path_skips_optional_llm_review(mock_llm_client, mock_vann
     assert result["data"] == [{"val": 1}]
     assert mock_llm_client.chat.completions.create.call_count == 1
     assert not any(item["stage"] == "pipeline.llm_review_sql" for item in result["timings"])
+
+
+def test_pipeline_pushes_validated_sql_before_optional_review(mock_llm_client, mock_vanna):
+    events = []
+    generation = _make_generation_response("```sql\nSELECT 1 AS val\n```")
+    call_count = {"value": 0}
+
+    def llm_response(**kwargs):
+        call_count["value"] += 1
+        if call_count["value"] == 1:
+            return generation
+        assert any(
+            stage == "sql_validation" and detail.get("passed") and detail.get("sql")
+            for stage, _message, detail in events
+        )
+        return _make_syntax_review_response(passed=True, sql="SELECT 1 AS val")
+
+    mock_llm_client.chat.completions.create.side_effect = llm_response
+    mock_vanna.run_sql.return_value = pd.DataFrame([{"val": 1}])
+
+    result = _call_pipeline(
+        mock_llm_client,
+        mock_vanna,
+        "测试查询",
+        can_stream_sql_draft=True,
+        on_progress=lambda stage, message, detail=None: events.append((stage, message, detail or {})),
+        llm_timeout_sec=100,
+        deadline_monotonic=time.monotonic() + 2,
+    )
+
+    assert result["error"] is None
+    assert all(
+        0 < call.kwargs["timeout"] <= 2
+        for call in mock_llm_client.chat.completions.create.call_args_list
+    )
+
+
+def test_pipeline_passes_remaining_stage_time_to_llm(mock_llm_client, mock_vanna):
+    mock_llm_client.chat.completions.create.return_value = _make_generation_response(
+        "```sql\nSELECT 1 AS val\n```"
+    )
+    mock_vanna.run_sql.return_value = pd.DataFrame([{"val": 1}])
+
+    result = _call_pipeline(
+        mock_llm_client,
+        mock_vanna,
+        "测试查询",
+        enable_llm_review=False,
+        llm_timeout_sec=100,
+        deadline_monotonic=time.monotonic() + 1,
+    )
+
+    assert result["error"] is None
+    request_timeout = mock_llm_client.chat.completions.create.call_args.kwargs["timeout"]
+    assert 0 < request_timeout <= 1
+
+
+def test_real_client_wall_timeout_cancels_async_request(monkeypatch):
+    from openai import OpenAI
+    from routers import chat
+
+    state = {"closed": False, "max_retries": None}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            state["max_retries"] = kwargs.get("max_retries")
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self.create)
+            )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            state["closed"] = True
+
+        async def create(self, **_kwargs):
+            await asyncio.sleep(1)
+
+    monkeypatch.setattr(chat, "AsyncOpenAI", FakeAsyncClient)
+    client = OpenAI(
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        max_retries=0,
+    )
+    started = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        chat.create_chat_completion_with_wall_timeout(
+            client,
+            {"model": "test", "messages": [{"role": "user", "content": "test"}]},
+            0.05,
+        )
+
+    assert time.monotonic() - started < 0.3
+    assert state["max_retries"] == 0
+    assert state["closed"] is True
 
 
 def test_strip_sql_fence_removes_markdown_newline():

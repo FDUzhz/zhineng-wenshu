@@ -2,6 +2,8 @@ from unittest.mock import MagicMock
 import asyncio
 
 import pandas as pd
+import sqlglot
+from sqlglot import exp
 
 from core.state import app_state
 from routers.database import _build_table_ddl_map, get_database_tables
@@ -34,9 +36,10 @@ def test_build_table_ddl_map_includes_mysql_table_comment():
         app_state.active_db_names.pop(tenant_id, None)
 
     assert ddl_map["orders"].startswith("CREATE TABLE `orders`")
-    assert "id bigint -- 主键" in ddl_map["orders"]
-    assert "amount decimal -- 订单金额" in ddl_map["orders"]
-    assert ddl_map["orders"].endswith("\nCOMMENT '订单主表';")
+    assert "`id` bigint /* 主键 */" in ddl_map["orders"]
+    assert "`amount` decimal /* 订单金额 */" in ddl_map["orders"]
+    assert ddl_map["orders"].endswith("/* table comment: 订单主表 */;")
+    assert isinstance(sqlglot.parse_one(ddl_map["orders"], read="mysql"), exp.Create)
 
 
 def test_get_database_tables_uses_clickhouse_table_comment():

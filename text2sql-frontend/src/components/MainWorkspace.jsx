@@ -29,7 +29,15 @@ import ArtifactFilterButton from './analysis/ArtifactFilterButton';
 import SaveAnalysisTemplateButton from './analysis/SaveAnalysisTemplateButton';
 import TemplateLibraryButton from './analysis/TemplateLibraryButton';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import API_BASE from '../config';
+
+/**
+ * Markdown 渲染器——内置 GFM 插件，支持表格 / 删除线 / 任务列表等扩展语法。
+ */
+const Markdown = ({ children }) => (
+  <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>
+);
 
 const LazyResultPanel = React.lazy(() => import('./ResultPanel'));
 const ResultPanel = props => (
@@ -85,8 +93,8 @@ export class WorkspaceErrorBoundary extends React.Component {
  *
  * @param {string} thoughtText - AI 思考过程的 Markdown 文本
  */
-const DeepThink = ({ thoughtText }) => {
-  const [expanded, setExpanded] = useState(false);
+const DeepThink = ({ thoughtText, defaultExpanded = false }) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const prevContent = useRef(thoughtText);
 
   // 首次收到思考内容时自动展开
@@ -115,8 +123,8 @@ const DeepThink = ({ thoughtText }) => {
         onMouseLeave={(e) => e.currentTarget.style.background = '#f9f9f9'}
       >
         <RightOutlined style={{ fontSize: '10px', transition: 'transform 0.3s', transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }} />
-        <span style={{ fontWeight: 500 }}>深度思考</span>
-        {!hasContent && <span style={{ fontSize: '12px', color: '#bbb', marginLeft: '6px', fontWeight: 400 }}>点击「AI 深度分析」生成报告</span>}
+        <span style={{ fontWeight: 500 }}>分析依据</span>
+        {!hasContent && <span style={{ fontSize: '12px', color: '#bbb', marginLeft: '6px', fontWeight: 400 }}>可在需要时生成数据解读报告</span>}
         {expanded && hasContent && <CheckCircleOutlined style={{ color: '#52c41a', marginLeft: '4px' }} />}
       </div>
 
@@ -136,7 +144,7 @@ const DeepThink = ({ thoughtText }) => {
         }}>
           {hasContent ? thoughtText : (
             <span style={{ color: '#bbb', fontStyle: 'italic' }}>
-              AI 深度分析尚未生成，请点击回答下方的「AI 深度分析」按钮生成三部分分析报告（业务意图 → 取数步骤 → 技术映射）。
+              暂无补充解读。结果卡中的数据凭证、来源和验证信息可用于核对本次结论。
             </span>
           )}
         </div>
@@ -145,48 +153,63 @@ const DeepThink = ({ thoughtText }) => {
   );
 };
 
+/**
+ * 编号步骤标题（①②③）——pill 徽章式，用于关联来源 / 查询结果 / 结论等分块标题。
+ */
+const StepHeading = ({ number, label, color = '#1d2939', gradient = 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)', style }) => (
+  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, ...style }}>
+    <span style={{
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      minWidth: 24, height: 24, padding: '0 6px', borderRadius: 7,
+      background: gradient, color: '#fff', fontSize: 13, fontWeight: 600, lineHeight: 1
+    }}>{number}</span>
+    <span style={{ fontSize: 14, fontWeight: 650, color }}>{label}</span>
+  </div>
+);
+
 const QUERY_TASK_TEMPLATE = [
-  { id: 'connecting', title: '连接会话与数据源' },
-  { id: 'understanding', title: '理解问题与上下文' },
-  { id: 'retrieving_knowledge', title: '召回表结构与业务规则' },
-  { id: 'planning', title: '判断是否需要拆解任务' },
-  { id: 'checking_cache', title: '检查缓存与相似经验' },
-  { id: 'generating_sql', title: '生成、审查并执行 SQL' },
-  { id: 'formatting', title: '整理结果与图表建议' }
+  { id: 'understanding', title: '确认问题口径' },
+  { id: 'validating', title: '核对数据来源与取数范围' },
+  { id: 'producing', title: '生成数据结果与结论' }
 ];
 
 const STAGE_TASK_MAP = {
-  data_source_restore_started: 'connecting',
-  data_source_restored: 'connecting',
-  data_source_restore_failed: 'connecting',
-  data_source_missing: 'connecting',
+  data_source_restore_started: 'understanding',
+  data_source_restored: 'understanding',
+  data_source_restore_failed: 'understanding',
+  data_source_missing: 'understanding',
   query_context_ready: 'understanding',
   context_gate: 'understanding',
   intent_rewritten: 'understanding',
-  rules_retrieved: 'retrieving_knowledge',
-  ddl_retrieved: 'retrieving_knowledge',
-  rag_quality_gate_blocked: 'retrieving_knowledge',
-  planning: 'planning',
-  planned: 'planning',
-  decomposing: 'planning',
-  decomposed: 'planning',
-  executing: 'generating_sql',
-  subtask_done: 'generating_sql',
-  summarizing: 'formatting',
-  complex_done: 'formatting',
-  checking_cache: 'checking_cache',
-  exact_sql_cache_checked: 'checking_cache',
-  similar_sql_retrieved: 'checking_cache',
-  generating_sql: 'generating_sql',
-  sql_pipeline_finished: 'generating_sql',
-  formatting: 'formatting'
+  rules_retrieved: 'validating',
+  ddl_retrieved: 'validating',
+  rag_quality_gate_blocked: 'validating',
+  planning: 'understanding',
+  planned: 'understanding',
+  decomposing: 'understanding',
+  decomposed: 'understanding',
+  checking_cache: 'validating',
+  exact_sql_cache_checked: 'validating',
+  similar_sql_retrieved: 'validating',
+  selecting_sources: 'validating',
+  executing: 'producing',
+  subtask_done: 'producing',
+  generating_sql: 'producing',
+  sql_pipeline_finished: 'producing',
+  sql_draft: 'producing',
+  sql_validation: 'producing',
+  result_analysis: 'producing',
+  adaptive_followup: 'producing',
+  summarizing: 'producing',
+  formatting: 'producing',
+  complex_done: 'producing'
 };
 
 const createInitialQueryTasks = () => QUERY_TASK_TEMPLATE.map((task, index) => ({
   ...task,
   index,
   status: index === 0 ? 'running' : 'pending',
-  details: index === 0 ? ['正在连接 AI 引擎…'] : []
+  details: index === 0 ? ['正在理解您的问题与已确认的上下文…'] : []
 }));
 
 const resolveTaskId = (stage) => STAGE_TASK_MAP[stage] || stage;
@@ -196,8 +219,14 @@ const mergeQueryTaskEvent = (tasks, event) => {
   const targetIndex = tasks.findIndex(task => task.id === taskId);
   if (targetIndex < 0) return tasks;
 
-  const status = event.status || (event.type === 'progress' ? 'running' : 'running');
+  const rawStatus = event.status || 'running';
+  // Backend stages are finer-grained than the three UI phases. A completed
+  // substage must not prematurely complete its containing UI phase.
+  const status = STAGE_TASK_MAP[event.stage] && rawStatus === 'done' ? 'running' : rawStatus;
   const msg = event.msg || event.message;
+  const eventSeq = Number(event.seq || 0);
+  const furthestStartedIndex = tasks.reduce((furthest, task, index) =>
+    task.status !== 'pending' ? Math.max(furthest, index) : furthest, -1);
 
   return tasks.map((task, index) => {
     if (index < targetIndex && task.status !== 'error') {
@@ -207,7 +236,15 @@ const mergeQueryTaskEvent = (tasks, event) => {
       const details = msg && !task.details.includes(msg)
         ? [...task.details.slice(-3), msg]
         : task.details;
-      return { ...task, status, details };
+      if (eventSeq && Number(task.last_event_seq || 0) >= eventSeq) return task;
+      const terminal = ['done', 'error', 'skipped', 'cancelled'].includes(task.status);
+      const isLateRunningEvent = status === 'running' && (terminal || targetIndex < furthestStartedIndex);
+      return {
+        ...task,
+        status: isLateRunningEvent ? task.status : status,
+        details,
+        last_event_seq: eventSeq || task.last_event_seq
+      };
     }
     return task;
   });
@@ -217,6 +254,7 @@ const finishRunningQueryTasks = (tasks, hasError = false) => tasks.map(task => {
   if (task.status === 'running') {
     return { ...task, status: hasError ? 'error' : 'done' };
   }
+  if (task.status === 'pending') return { ...task, status: 'skipped' };
   return task;
 });
 
@@ -299,24 +337,44 @@ const LogicPlanCard = ({ logicPlan }) => {
 const DataPreview = ({ rows = [], emptyText = '本步骤未返回数据。' }) => {
   if (!rows.length) return <div style={{ fontSize: 12, color: '#999', marginTop: 8 }}>{emptyText}</div>;
   const columns = Object.keys(rows[0]).slice(0, 8);
+  const cellStyle = {
+    textAlign: 'left',
+    padding: '6px 8px',
+    maxWidth: 200,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: 12
+  };
   return (
     <div style={{ overflowX: 'auto', marginTop: 8 }}>
       <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 12 }}>
-        <thead><tr>{columns.map(col => <th key={col} style={{ textAlign: 'left', padding: 6, background: '#fafafa', borderBottom: '1px solid #eee' }}>{col}</th>)}</tr></thead>
-        <tbody>{rows.slice(0, 20).map((row, index) => <tr key={index}>{columns.map(col => <td key={col} style={{ padding: 6, borderBottom: '1px solid #f3f4f6', whiteSpace: 'nowrap' }}>{String(row[col] ?? '-')}</td>)}</tr>)}</tbody>
+        <thead><tr>{columns.map(col => <th key={col} title={col} style={{ ...cellStyle, background: '#fafafa', borderBottom: '1px solid #eee', color: '#4b5563', fontWeight: 600 }}>{col}</th>)}</tr></thead>
+        <tbody>{rows.slice(0, 20).map((row, index) => <tr key={index}>{columns.map(col => <td key={col} title={String(row[col] ?? '-')} style={{ ...cellStyle, borderBottom: '1px solid #f3f4f6' }}>{String(row[col] ?? '-')}</td>)}</tr>)}</tbody>
       </table>
     </div>
   );
+};
+
+// 保留业务表注释名，只移除历史 DDL 格式可能携带的标记前缀。
+const formatSourceDisplayName = (source, index = 0) => {
+  const cleaned = String(source?.display_name || '')
+    .replace(/^\s*(?:\/\*\s*)?table\s+comment\s*:\s*/i, '')
+    .replace(/\s*\*\/\s*$/, '')
+    .trim();
+  return cleaned || `相关业务数据 ${index + 1}`;
 };
 
 const SourceValidationSummary = ({ sources = [], onOpen, onOpenSource }) => {
   if (!sources.length) return null;
   const readyCount = sources.filter(source => source.preview_status === 'ready').length;
   const confirmedCount = sources.filter(source => source.status === 'confirmed').length;
+  const fallbackOnly = !confirmedCount && sources.every(source => source.usage?.selection === 'fallback');
+  const candidatePhase = !confirmedCount && sources.every(source => source.status === 'candidate');
   return <div style={{ width: '100%', marginTop: 12, padding: '11px 13px', border: '1px solid #d6e4ff', background: '#f7fbff', borderRadius: 10 }}>
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
       <div>
-        <div style={{ fontSize: 13, fontWeight: 650, color: '#175cd3' }}><DatabaseOutlined style={{ marginRight: 7 }} />关联数据已准备</div>
+        <div style={{ fontSize: 13, fontWeight: 650, color: '#175cd3' }}><DatabaseOutlined style={{ marginRight: 7 }} />{confirmedCount ? '实际取数来源已确认' : candidatePhase ? 'RAG 候选来源' : fallbackOnly ? 'RAG 降级数据来源' : 'LLM 精选数据来源'}</div>
         <div style={{ marginTop: 3, fontSize: 12, color: '#667085' }}>
           {confirmedCount ? `已确认 ${confirmedCount} 个实际取数来源；` : '正在核对实际取数来源；'} {readyCount}/{sources.length} 个验证样本已就绪。
         </div>
@@ -325,7 +383,8 @@ const SourceValidationSummary = ({ sources = [], onOpen, onOpenSource }) => {
     </div>
     <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
       {sources.map((source, index) => <div key={source.id || source.source_key || index} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 10px', background: '#fff', border: '1px solid #e6f4ff', borderRadius: 8 }}>
-        <div style={{ minWidth: 0 }}><b style={{ fontSize: 13 }}>{source.display_name || `相关业务数据 ${index + 1}`}</b><div style={{ marginTop: 3 }}><Tag color={source.status === 'confirmed' ? 'green' : 'blue'}>{source.status === 'confirmed' ? 'SQL 实际取数' : '候选来源'}</Tag><Tag color={source.preview_status === 'ready' ? 'green' : source.preview_status === 'failed' ? 'default' : 'processing'}>{source.preview_status === 'ready' ? '样本已就绪' : source.preview_status === 'failed' ? '样本暂不可用' : source.preview_status === 'restricted' ? '无预览权限' : '样本准备中'}</Tag></div></div>
+        <div style={{ minWidth: 0 }}><b style={{ fontSize: 13 }}>{formatSourceDisplayName(source, index)}</b><div style={{ marginTop: 3 }}><Tag color={source.status === 'confirmed' ? 'green' : source.status === 'not_used' ? 'default' : 'blue'}>{source.status === 'confirmed' ? 'SQL 实际取数' : source.status === 'not_used' ? '精选但未使用' : source.usage?.selection === 'fallback' ? 'RAG 降级结果'
+                      : source.usage?.selection === 'rag_candidate' ? 'RAG 候选' : 'LLM 精选'}</Tag><Tag color={source.preview_status === 'ready' ? 'green' : source.preview_status === 'failed' ? 'default' : 'processing'}>{source.preview_status === 'ready' ? '样本已就绪' : source.preview_status === 'failed' ? '样本暂不可用' : source.preview_status === 'restricted' ? '无预览权限' : '样本准备中'}</Tag></div></div>
         <Button size="small" onClick={() => onOpenSource?.(source.id || source.source_key || String(index))}>查看此数据</Button>
       </div>)}
     </div>
@@ -336,17 +395,15 @@ const DataValidationWorkspace = ({ open, onClose, sources = [], activityFeed = [
   const [activeTab, setActiveTab] = useState('sources');
   const [filters, setFilters] = useState({});
   const [previewOverrides, setPreviewOverrides] = useState({});
-  const [selectedSourceId, setSelectedSourceId] = useState(focusSourceId);
-  const [focusDismissed, setFocusDismissed] = useState(false);
-  const effectiveSelectedSourceId = focusDismissed ? selectedSourceId : (focusSourceId ?? selectedSourceId);
+  const effectiveSelectedSourceId = focusSourceId ?? null;
   const readyCount = sources.filter(source => source.preview_status === 'ready').length;
   const confirmedCount = sources.filter(source => source.status === 'confirmed').length;
   const visibleSources = effectiveSelectedSourceId === null ? sources : sources.filter((source, index) => (source.id || source.source_key || String(index)) === effectiveSelectedSourceId);
   return <Modal open={open} onCancel={onClose} footer={null} width="min(1180px, calc(100vw - 32px))" style={{ top: 16 }} styles={{ body: { maxHeight: 'calc(100vh - 130px)', overflowY: 'auto', padding: '8px 2px 4px' } }} title={<span><DatabaseOutlined style={{ color: '#1677ff', marginRight: 8 }} />数据验证工作区</span>}>
     <div style={{ padding: '0 14px 14px' }}>
-      <div style={{ color: '#667085', fontSize: 13, lineHeight: 1.65 }}>在这里核对 Agent 的候选来源、实际取数来源与脱敏验证样本。所有搜索只作用于已加载的样本，不会改变最终查询结果。</div>
+      <div style={{ color: '#667085', fontSize: 13, lineHeight: 1.65 }}>在这里核对 LLM 精选来源、SQL 实际取数来源与脱敏验证样本。所有搜索只作用于已加载的样本，不会改变最终查询结果。</div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '12px 0' }}>
-        <Tag color="blue">候选/确认来源 {sources.length}</Tag>
+        <Tag color="blue">精选/确认来源 {sources.length}</Tag>
         <Tag color={confirmedCount ? 'green' : 'gold'}>SQL 已确认 {confirmedCount}</Tag>
         <Tag color={readyCount === sources.length ? 'green' : 'processing'}>样本就绪 {readyCount}/{sources.length}</Tag>
         {runId && <Tag>任务可恢复</Tag>}
@@ -355,21 +412,24 @@ const DataValidationWorkspace = ({ open, onClose, sources = [], activityFeed = [
       <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
         {
           key: 'sources', label: `来源与样本 (${sources.length})`, children: <div style={{ display: 'grid', gap: 10 }}>
-            {effectiveSelectedSourceId !== null && <Button size="small" style={{ justifySelf: 'start' }} onClick={() => { setFocusDismissed(true); setSelectedSourceId(null); }}>返回全部来源</Button>}
             {visibleSources.map((source) => {
               const index = sources.indexOf(source);
               const query = filters[source.id || index] || '';
               const sample = previewOverrides[source.preview_artifact?.id] || source.preview_artifact?.preview || [];
               const rows = sample.filter(row => !query || Object.values(row).some(value => String(value ?? '').toLowerCase().includes(query.toLowerCase())));
               return <section key={source.id || source.source_key || index} style={{ border: '1px solid #e4e7ec', borderRadius: 10, padding: '12px 14px', background: '#fff' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                  <div><b>{source.display_name || `相关业务数据 ${index + 1}`}</b>{source.physical_name && <span style={{ marginLeft: 7, color: '#98a2b3', fontSize: 12 }}>({source.physical_name})</span>}</div>
-                  <Space size={4}><Tag color={source.status === 'confirmed' ? 'green' : 'blue'}>{source.status === 'confirmed' ? 'SQL 实际取数' : '待核对候选'}</Tag><Tag color={source.preview_status === 'ready' ? 'green' : source.preview_status === 'failed' ? 'default' : 'processing'}>{source.preview_status === 'ready' ? `样本已就绪（${sample.length} 行）` : source.preview_status === 'failed' ? '样本暂不可用' : source.preview_status === 'restricted' ? '无预览权限' : '正在准备样本'}</Tag></Space>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <div><b>{formatSourceDisplayName(source, index)}</b></div>
+                  <Space size={4}>
+                    {source.preview_artifact?.id && <ArtifactFilterButton artifactId={source.preview_artifact.id} allowRerun={false} label="筛选验证样本" onApplied={result => setPreviewOverrides(current => ({ ...current, [source.preview_artifact.id]: result.rows || [] }))} />}
+                    <Tag color={source.status === 'confirmed' ? 'green' : source.status === 'not_used' ? 'default' : 'blue'}>{source.status === 'confirmed' ? 'SQL 实际取数' : source.status === 'not_used' ? '精选但未使用' : source.usage?.selection === 'fallback' ? 'RAG 降级结果'
+                      : source.usage?.selection === 'rag_candidate' ? 'RAG 候选' : 'LLM 精选'}</Tag>
+                    <Tag color={source.preview_status === 'ready' ? 'green' : source.preview_status === 'failed' ? 'default' : 'processing'}>{source.preview_status === 'ready' ? `样本已就绪（${sample.length} 行）` : source.preview_status === 'failed' ? '样本暂不可用' : source.preview_status === 'restricted' ? '无预览权限' : '正在准备样本'}</Tag>
+                  </Space>
                 </div>
                 <div style={{ marginTop: 5, fontSize: 12, color: '#667085' }}>{source.reason || '正在根据问题和数据口径核对该来源的实际用途。'}</div>
-                {sample.length > 0 && <div style={{ marginTop: 10 }}><Input size="small" value={query} onChange={event => setFilters(current => ({ ...current, [source.id || index]: event.target.value }))} placeholder="搜索当前验证样本（不影响最终查询结果）" allowClear /><DataPreview rows={rows} emptyText="当前样本中没有匹配的数据。" />
-                  {source.preview_artifact?.id && <div style={{ marginTop: 8 }}><ArtifactFilterButton artifactId={source.preview_artifact.id} allowRerun={false} label="筛选验证样本" onApplied={result => setPreviewOverrides(current => ({ ...current, [source.preview_artifact.id]: result.rows || [] }))} /></div>}
-                </div>}
+                {sample.length > 0 ? <div style={{ marginTop: 10 }}><Input size="small" value={query} onChange={event => setFilters(current => ({ ...current, [source.id || index]: event.target.value }))} placeholder="搜索当前验证样本（不影响最终查询结果）" allowClear /><DataPreview rows={rows} emptyText="当前样本中没有匹配的数据。" /></div>
+                  : source.preview_status === 'pending' && <div style={{ marginTop: 10, fontSize: 12, color: '#667085' }}>安全样本正在并行准备，无需等待后续 SQL 生成或总结完成。</div>}
               </section>;
             })}
           </div>
@@ -389,7 +449,7 @@ const SourceDiscoveryPanel = ({ sources = [], onInterrupt, interrupting = false 
     <section style={{ marginBottom: 14, padding: '14px 16px', border: '1px solid #d6e4ff', background: 'linear-gradient(135deg, #f7fbff 0%, #fff 55%)', borderRadius: 12 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
         <div>
-          <div style={{ fontSize: 14, fontWeight: 650, color: '#0958d9' }}>① 关联来源与验证样本</div>
+          <StepHeading number="①" label="关联来源与验证样本" color="#0958d9" style={{ marginBottom: 3 }} />
           <div style={{ fontSize: 12, color: '#667085', marginTop: 3 }}>先查看 Agent 正在依据哪些业务表推理。样本仅用于核对数据口径与合理性，不参与最终结果筛选。</div>
         </div>
         {onInterrupt && (
@@ -402,10 +462,10 @@ const SourceDiscoveryPanel = ({ sources = [], onInterrupt, interrupting = false 
         {sources.map((source, index) => (
           <div key={source.id || source.source_key || index} style={{ background: '#fff', border: '1px solid #e6f4ff', borderRadius: 9, padding: '10px 12px' }}>
             <div style={{ fontSize: 13, fontWeight: 500 }}>
-              {source.display_name || `相关业务数据 ${index + 1}`}
-              {source.physical_name && <span style={{ marginLeft: 6, color: '#8c8c8c', fontWeight: 400 }}>({source.physical_name})</span>}
-              <Tag color={source.status === 'confirmed' ? 'green' : 'blue'} style={{ marginLeft: 7, fontSize: 11 }}>
-                {source.status === 'confirmed' ? 'SQL 已确认' : 'Agent 精选'}
+              {formatSourceDisplayName(source, index)}
+              <Tag color={source.status === 'confirmed' ? 'green' : source.status === 'not_used' ? 'default' : 'blue'} style={{ marginLeft: 7, fontSize: 11 }}>
+                {source.status === 'confirmed' ? 'SQL 已确认' : source.status === 'not_used' ? '精选但未使用' : source.usage?.selection === 'fallback' ? 'RAG 降级结果'
+                      : source.usage?.selection === 'rag_candidate' ? 'RAG 候选' : 'LLM 精选'}
               </Tag>
             </div>
             <div style={{ marginTop: 3, fontSize: 12, color: '#667085' }}>{source.reason || '与当前问题相关，正在验证实际用途。'}</div>
@@ -443,7 +503,7 @@ const AnalysisDetails = ({ logicPlan, verification, tasks, onRetry, onSkip }) =>
   </details>;
 };
 
-const LiveActivityFeed = ({ entries = [], active = false, expanded = false, sqlDraft = null }) => {
+const LiveActivityFeed = ({ entries = [], active = false, expanded = false }) => {
   if (!entries.length) return null;
   const visibleEntries = expanded ? entries : entries.slice(-4);
   return <div style={{ width: '100%', marginTop: 10, padding: '10px 12px', borderLeft: '3px solid #69b1ff', background: '#f6faff', borderRadius: '0 8px 8px 0' }}>
@@ -463,13 +523,47 @@ const LiveActivityFeed = ({ entries = [], active = false, expanded = false, sqlD
   </div>;
 };
 
-const AgentReportCard = ({ status, report, artifactRefs = [], verification, claims = [] }) => {
+const AnalysisWaitingStatus = ({ startedAt, sources = [], tasks = [], sqlDraft, canViewSql = false, onInterrupt, interrupting = false }) => {
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  useEffect(() => {
+    const parsedStart = typeof startedAt === 'number' ? startedAt : Date.parse(startedAt || '');
+    const start = Number.isFinite(parsedStart) ? parsedStart : Date.now();
+    const update = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+
+  const readyCount = sources.filter(source => source.preview_status === 'ready').length;
+  return <div style={{ width: '100%', marginTop: 10, padding: '11px 12px', border: '1px solid #bae0ff', background: '#f8fbff', borderRadius: 9 }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+      <div style={{ fontSize: 12, color: '#475467' }}>
+        已处理 {elapsedSeconds} 秒{sources.length ? ` · 已筛选 ${sources.length} 个相关来源 · ${readyCount} 个样本就绪` : ' · 正在检索业务规则与相关表结构'}
+      </div>
+      {onInterrupt && <Button size="small" danger icon={<StopOutlined />} loading={interrupting} onClick={onInterrupt}>停止后续分析</Button>}
+    </div>
+    {tasks.length > 0 && <div style={{ marginTop: 9 }}><QueryTaskList tasks={tasks} compact /></div>}
+    {canViewSql && sqlDraft && <details style={{ marginTop: 9 }}>
+      <summary style={{ cursor: 'pointer', color: '#175cd3', fontSize: 12 }}>查看 SQL 草稿（安全校验中）</summary>
+      <pre style={{ margin: '7px 0 0', maxHeight: 180, overflow: 'auto', padding: 8, background: '#fff', borderRadius: 6, fontSize: 11 }}>{sqlDraft}</pre>
+    </details>}
+    {elapsedSeconds >= 20 && <div style={{ marginTop: 9, fontSize: 12, color: '#667085' }}>
+      表结构检索、来源样本准备、SQL 生成与安全校验正在并行执行；来源一旦列出即可点击查看，查询结果也会先于文字总结展示。
+    </div>}
+    {elapsedSeconds >= 50 && <div style={{ marginTop: 7, padding: '7px 9px', background: '#fffbe6', borderRadius: 6, fontSize: 12, color: '#8c6d1f' }}>
+      本次耗时较长，通常正在等待模型生成、SQL 修复重试或数据库执行。连接仍保持活跃，可继续查看已就绪样本，也可停止后续分析并保留已有结果。
+    </div>}
+  </div>;
+};
+
+const AgentReportCard = ({ status, report, artifactRefs = [], verification, claims = [], thinking = '' }) => {
   if (!status && !report) return null;
   if (status === 'generating') {
     return <div style={{ marginTop: 12, padding: '12px 14px', border: '1px solid #d9f0ff', background: '#f0f7ff', borderRadius: 8 }}>
       <Space><Spin size="small" /><b>Agent 正在综合各个数据结果…</b></Space>
       <div style={{ marginTop: 5, fontSize: 12, color: '#667085' }}>数据已经可以独立查看和筛选；报告生成不会阻塞这些操作。</div>
-      {report && <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed #91caff' }}><ReactMarkdown>{report}</ReactMarkdown></div>}
+      {thinking && <div style={{ marginTop: 10, borderTop: '1px dashed #91caff', paddingTop: 10 }}><DeepThink thoughtText={thinking} defaultExpanded /></div>}
+      {report && <div className="markdown-body" style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed #91caff' }}><Markdown>{report}</Markdown></div>}
     </div>;
   }
   if (status === 'failed') {
@@ -516,7 +610,8 @@ const AgentReportCard = ({ status, report, artifactRefs = [], verification, clai
         </div>)}
       </div>
     </details>}
-    <ReactMarkdown>{linkedReport}</ReactMarkdown>
+    {thinking && <div style={{ marginBottom: 8 }}><DeepThink thoughtText={thinking} /></div>}
+    <div className="markdown-body"><Markdown>{linkedReport}</Markdown></div>
     {claims.length > 0 && <details style={{ marginTop: 10 }}>
       <summary style={{ cursor: 'pointer', fontSize: 12, color: '#4b5563' }}>查看数字结论与证据定位</summary>
       <div style={{ display: 'grid', gap: 7, marginTop: 8 }}>
@@ -548,6 +643,29 @@ const RecoveryRequiredCard = ({ onResume, loading = false }) => (
 const TERMINAL_ANALYSIS_STATUSES = new Set([
   'COMPLETED', 'COMPLETED_DATA_ONLY', 'FAILED', 'CANCELLED', 'INTERRUPTED', 'RECOVERY_REQUIRED'
 ]);
+
+const EvidenceSummary = ({ evidence }) => {
+  if (!evidence) return null;
+  const sources = Array.isArray(evidence.sources) ? evidence.sources.filter(Boolean) : [];
+  const items = [
+    evidence.row_count !== undefined && `返回 ${evidence.row_count} 条`,
+    evidence.is_truncated && '结果可能受返回上限影响',
+    evidence.elapsed_time !== undefined && `查询耗时 ${Number(evidence.elapsed_time).toFixed(2)} 秒`,
+    sources.length && `来源：${sources.join('、')}`,
+  ].filter(Boolean);
+  if (!items.length) return null;
+  return <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: evidence.is_truncated ? '#fffbe6' : '#f6ffed', border: `1px solid ${evidence.is_truncated ? '#ffe58f' : '#b7eb8f'}`, color: evidence.is_truncated ? '#8c6d1f' : '#237804', fontSize: 12, lineHeight: 1.6 }}>
+    <b>数据凭证</b><span style={{ margin: '0 6px', color: '#98a2b3' }}>·</span>{items.join(' · ')}
+  </div>;
+};
+
+const ClarificationCard = ({ prompt, question, onPrepare }) => (
+  <div style={{ marginTop: 10, padding: '10px 12px', border: '1px solid #91caff', background: '#f0f7ff', borderRadius: 8 }}>
+    <div style={{ fontWeight: 600, color: '#0958d9' }}>需要您确认后再查询</div>
+    <div style={{ marginTop: 4, fontSize: 13, color: '#334155', lineHeight: 1.6 }}>{prompt}</div>
+    <Button size="small" type="primary" style={{ marginTop: 8 }} onClick={() => onPrepare(`${question || ''}${question ? '\n' : ''}补充条件：`)}>补充查询条件</Button>
+  </div>
+);
 
 const formatAgentTrajectory = (trajectory = {}) => {
   const target = trajectory.target || '推进分析';
@@ -643,7 +761,7 @@ const mergeRunSnapshot = (item, snapshot) => {
   };
 };
 
-const InFlightAnalysis = ({ stream, onOpenValidation }) => {
+const InFlightAnalysis = ({ stream, onOpenValidation, onOpenSource }) => {
   if (!stream) return null;
   const steps = stream.analysisPlan?.steps || [];
   const results = Object.values(stream.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
@@ -651,7 +769,7 @@ const InFlightAnalysis = ({ stream, onOpenValidation }) => {
   const dataIsAlreadyStable = Boolean(stream.dataReady);
   return (
     <div style={{ width: 'min(760px, 100%)', border: '1px solid #bae0ff', background: '#f0f7ff', borderRadius: 10, padding: '12px 14px' }}>
-      {!dataIsAlreadyStable && <SourceValidationSummary sources={stream.sources || []} onOpen={onOpenValidation} />}
+      {!dataIsAlreadyStable && <SourceValidationSummary sources={stream.sources || []} onOpen={onOpenValidation} onOpenSource={onOpenSource} />}
       {steps.length > 0 && <div>
         <div style={{ fontSize: 13, fontWeight: 600, color: '#0958d9' }}>分析计划</div>
         <div style={{ display: 'grid', gap: 5, marginTop: 7 }}>
@@ -716,7 +834,8 @@ export default function MainWorkspace({
   canViewSql,
   canEditSql,
   myLlmId,
-  currentUser
+  currentUser,
+  onUpdateSessionTitle
 }) {
   // Cloud sessions created by older clients or an interrupted functional
   // update can contain a non-array value. Keep the workspace renderable and
@@ -742,6 +861,8 @@ export default function MainWorkspace({
   };
 
   const requestAutomaticReport = async (systemMessage, question) => {
+    // 追问结果本身的 message 已包含分析，无需再叠加自动综合报告（避免多一次 LLM 往返）。
+    if (systemMessage.mode === 'result_analysis') return;
     const artifactIds = (systemMessage.artifact_refs || []).map(item => item.id).filter(Boolean);
     if (!systemMessage.analysis_run_id || !artifactIds.length || analysisCapabilities?.auto_report === false) return;
     setMessages(current => current.map(item => item.id === systemMessage.id
@@ -774,6 +895,7 @@ export default function MainWorkspace({
       const decoder = new TextDecoder();
       let buffer = '';
       let reportText = '';
+      let thinkingText = '';
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -787,6 +909,11 @@ export default function MainWorkspace({
             reportText += event.data?.delta || '';
             setMessages(current => current.map(item => item.id === systemMessage.id
               ? { ...item, report_status: 'generating', agent_report: reportText }
+              : item));
+          } else if (event.type === 'thinking_delta') {
+            thinkingText += event.data?.delta || '';
+            setMessages(current => current.map(item => item.id === systemMessage.id
+              ? { ...item, report_status: 'generating', report_thinking: thinkingText }
               : item));
           } else if (event.type === 'done') {
             reportText = event.data?.analysis || reportText;
@@ -809,6 +936,17 @@ export default function MainWorkspace({
         ? { ...item, report_status: 'failed' }
         : item));
     }
+  };
+
+  /**
+   * 回答完成后异步生成会话标题（问题概述），fire-and-forget，
+   * 不占用问答主链路耗时；失败时静默忽略，侧边栏保留即时占位标题。
+   */
+  const summarizeSessionTitle = (question, sessionId) => {
+    if (!sessionId || !question?.trim() || typeof onUpdateSessionTitle !== 'function') return;
+    axios.post(`${API_BASE}/api/sessions/${sessionId}/title`, { question })
+      .then(response => onUpdateSessionTitle(sessionId, response.data?.title))
+      .catch(() => { /* 标题生成失败不影响主流程 */ });
   };
 
   const [dynamicSuggestions, setDynamicSuggestions] = useState([]);
@@ -1344,7 +1482,7 @@ export default function MainWorkspace({
           try {
             const event = JSON.parse(line.slice(6));
             if (event.type === 'progress') {
-              if (event.stage === 'sql_draft' && event.detail?.sql) {
+              if ((event.stage === 'sql_draft' || event.stage === 'sql_validation') && event.detail?.sql) {
                 currentAnalysis = { ...currentAnalysis, sqlDraft: event.detail.sql };
                 setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
                 setMessages(current => current.map(item => item.id === streamMessageId ? { ...item, sql_draft: event.detail.sql } : item));
@@ -1353,7 +1491,15 @@ export default function MainWorkspace({
               currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
               appendActivity(event.msg);
+            } else if (event.type === 'heartbeat') {
+              // Heartbeats keep the transport alive; the latest business-stage
+              // message remains visible until a real task update arrives.
             } else if (event.type === 'task') {
+              if ((event.stage === 'sql_draft' || event.stage === 'sql_validation') && event.detail?.sql) {
+                currentAnalysis = { ...currentAnalysis, sqlDraft: event.detail.sql };
+                setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+                setMessages(current => current.map(item => item.id === streamMessageId ? { ...item, sql_draft: event.detail.sql } : item));
+              }
               currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
               if (event.msg) {
@@ -1414,12 +1560,20 @@ export default function MainWorkspace({
                 : item));
             } else if (event.type === 'sources_verified') {
               const payload = event.data || {};
-              const previousById = Object.fromEntries((currentAnalysis.sources || []).map(source => [source.id, source]));
-              const verifiedSources = (payload.sources || []).map(source => ({
-                ...previousById[source.id],
-                ...source,
-                preview_artifact: previousById[source.id]?.preview_artifact || null
-              }));
+              const currentSources = currentAnalysis.sources || [];
+              const sourceIdentity = source => source.id || source.source_key || source.display_name;
+              const previousByIdentity = Object.fromEntries(currentSources.map(source => [sourceIdentity(source), source]));
+              const verifiedByIdentity = Object.fromEntries((payload.sources || []).map(source => [sourceIdentity(source), source]));
+              const reconciledCandidates = currentSources.map(source => {
+                const verified = verifiedByIdentity[sourceIdentity(source)];
+                return verified
+                  ? { ...source, ...verified, preview_artifact: source.preview_artifact || null }
+                  : { ...source, status: 'not_used' };
+              });
+              const newlyConfirmed = (payload.sources || [])
+                .filter(source => !previousByIdentity[sourceIdentity(source)])
+                .map(source => ({ ...source, preview_artifact: null }));
+              const verifiedSources = [...reconciledCandidates, ...newlyConfirmed];
               currentAnalysis = { ...currentAnalysis, sources: verifiedSources };
               setLoadingTextMap(prev => ({
                 ...prev,
@@ -1495,6 +1649,7 @@ export default function MainWorkspace({
                 chart_suggestion: payload.chart_suggestion || 'table',
                 logic_plan: payload.logic_plan,
                 verification: payload.verification,
+                evidence_summary: payload.evidence_summary,
                 artifact_refs: payload.artifact_ref ? [payload.artifact_ref] : [],
                 analysis_run_id: currentAnalysis.runId,
                 analysis_sources: currentAnalysis.sources,
@@ -1554,7 +1709,9 @@ export default function MainWorkspace({
                 artifact_refs,
                 standalone_question,
                 query_summary,
-                context_resolution
+                context_resolution,
+                result_analysis,
+                performance
               } = data;
 
               // 自动校准 Token 估算系数：真实用量减去文本估算值 = RAG 隐藏开销
@@ -1576,12 +1733,16 @@ export default function MainWorkspace({
                 suggestions: suggestions,
                 actual_model: actual_model,
                 total_elapsed_time: total_elapsed_time,
+                performance: performance || null,
                 matched_rules: Array.isArray(matched_rules) ? matched_rules : [],
                 sql_generation_prompt: sql_generation_prompt || '',
                 thought_process: thought_process,
                 standalone_question: standalone_question || query,
                 query_summary: query_summary || logic_plan?.summary || '',
                 context_resolution: context_resolution || null,
+                result_analysis: result_analysis || null,
+                clarification_required: context_resolution?.action === 'clarify',
+                evidence_summary: data.evidence_summary || currentAnalysis.dataReady?.evidence_summary,
                 tokens: token_usage?.ai,
                 sub_results: (sub_results || []).map((sub) => ({
                   ...sub,
@@ -1618,6 +1779,8 @@ export default function MainWorkspace({
               if ((artifact_refs || []).length > 0) {
                 void requestAutomaticReport(finalSystemMessage, query);
               }
+              // 回答完成后异步生成会话标题（问题概述），不占用问答时间
+              void summarizeSessionTitle(query, reqSessionId);
             } else if (event.type === 'error') {
               currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, true);
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
@@ -1776,11 +1939,22 @@ export default function MainWorkspace({
   /**
    * 手动停止正在进行的 AI 生成（通过 AbortController 取消 fetch）。
    */
-  const handleStop = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
+  const handleStop = async () => {
+    // A browser abort only stops rendering. Durable runs must also be stopped
+    // server-side so that the label "停止本次分析" is truthful.
+    if (activeStream?.runId) {
+      setLoadingTextMap(prev => ({ ...prev, [activeSessionId]: '正在停止后续分析；已完成的数据会保留…' }));
+      try {
+        await axios.post(`${API_BASE}/api/analysis-runs/${activeStream.runId}/interrupt`, {
+          reason: '用户主动停止本次分析',
+          rejected_source_ids: []
+        });
+      } catch (error) {
+        message.warning(`后端停止请求未确认：${error.response?.data?.detail || error.message}`);
+      }
     }
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
   };
 
   /**
@@ -2257,18 +2431,43 @@ export default function MainWorkspace({
               style={{ width: '80px', height: '80px', marginBottom: '20px', objectFit: 'contain', filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.08))' }}
               onError={(e) => e.target.style.display = 'none'}
             />
-            <h2 style={{ fontSize: '24px', fontWeight: 600, color: '#1f2937', marginBottom: '48px', letterSpacing: '1px' }}>
+            <h2 style={{ fontSize: '24px', fontWeight: 600, color: '#1f2937', marginBottom: '24px', letterSpacing: '1px' }}>
               今天想探索什么业务数据？
             </h2>
+
+            {/* 能力亮点区 */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', width: '100%', maxWidth: '800px', marginBottom: '30px' }}>
+              {[
+                { icon: '🤖', title: '自然语言取数', desc: '对话即查询，自动生成 SQL' },
+                { icon: '📊', title: '智能图表', desc: '柱状 / 折线 / 饼图一键切换' },
+                { icon: '🎯', title: '结果筛选', desc: '无需重查即可按条件过滤' },
+                { icon: '📌', title: '看板沉淀', desc: '图表一键推送到共享看板' },
+              ].map(feature => (
+                <div
+                  key={feature.title}
+                  style={{
+                    display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center',
+                    padding: '16px 12px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: '12px',
+                    transition: 'all 0.2s'
+                  }}
+                  onMouseEnter={e => { e.currentTarget.style.borderColor = '#1677ff'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.08)'; e.currentTarget.style.transform = 'translateY(-2px)'; }}
+                  onMouseLeave={e => { e.currentTarget.style.borderColor = '#e5e7eb'; e.currentTarget.style.boxShadow = 'none'; e.currentTarget.style.transform = 'translateY(0)'; }}
+                >
+                  <span style={{ fontSize: '22px', marginBottom: 6 }}>{feature.icon}</span>
+                  <span style={{ fontSize: '13px', fontWeight: 600, color: '#333' }}>{feature.title}</span>
+                  <span style={{ fontSize: '12px', color: '#98a2b3', marginTop: 2 }}>{feature.desc}</span>
+                </div>
+              ))}
+            </div>
 
             {/* 推荐问题区域 */}
             <div style={{ width: '100%', maxWidth: '800px' }}>
 
                 {/* 头部：标题 + 刷新按钮 */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', padding: '0 8px' }}>
-                  <div style={{ fontSize: '15px', fontWeight: 600, color: '#333' }}>
-                    <BulbOutlined style={{ color: '#faad14', marginRight: 6 }} />
-                    探索建议 (Suggestions)
+                  <div style={{ fontSize: '15px', fontWeight: 600, color: '#333', display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ width: 4, height: 18, borderRadius: 2, background: 'linear-gradient(180deg, #faad14, #fa8c16)', display: 'inline-block' }} />
+                    <span><BulbOutlined style={{ color: '#faad14', marginRight: 6 }} />AI 探索建议</span>
                   </div>
 
                   <Button
@@ -2328,25 +2527,50 @@ export default function MainWorkspace({
             const questionTime = item.role === 'user' ? formatQuestionTime(item) : '';
             const isAnalysisMessage = item.role === 'system' && (item.type === 'analysis_run' || item.analysis_run_id);
             const analysisIsTerminal = TERMINAL_ANALYSIS_STATUSES.has(item.analysis_status);
+            const isActiveAnalysis = Boolean(isAnalysisMessage && !analysisIsTerminal && activeStream?.runId === item.analysis_run_id);
             return (
               <div key={item.id || index} id={`msg-${item.id}`} className={`message-wrapper ${item.role}`} style={{ display: 'flex', marginBottom: '24px', flexDirection: item.role === 'user' ? 'row-reverse' : 'row' }}>
-                <div className="avatar" style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: item.role === 'user' ? '#1677ff' : '#52c41a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0, margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0' }}>
+                <div className="avatar" style={{
+                  width: '40px', height: '40px', borderRadius: '50%',
+                  background: item.role === 'user'
+                    ? 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)'
+                    : 'linear-gradient(135deg, #52c41a 0%, #389e0d 100%)',
+                  color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  fontSize: '20px', flexShrink: 0,
+                  margin: item.role === 'user' ? '0 0 0 16px' : '0 16px 0 0',
+                  boxShadow: item.role === 'user'
+                    ? '0 3px 10px rgba(22,119,255,0.28)'
+                    : '0 3px 10px rgba(82,196,26,0.25)'
+                }}>
                   {item.role === 'user' ? <UserOutlined /> : <RobotOutlined />}
                 </div>
 
                 <div className="message-content" style={{ maxWidth: '80%', display: 'flex', flexDirection: 'column', alignItems: item.role === 'user' ? 'flex-end' : 'flex-start' }}>
 
+                  {item.role === 'system' && item.mode === 'result_analysis' && (() => {
+                    const opLabels = { sum: '求和', avg: '平均', min: '最小值', max: '最大值', count: '计数', top: 'TOP', distribution: '分布', open_analysis: '开放分析' };
+                    const opType = item.result_analysis?.operation?.type;
+                    return (
+                      <Tag color="green" style={{ marginBottom: 6, fontSize: 12 }}>
+                        ⚡ 基于上一轮结果{opLabels[opType] ? ` · ${opLabels[opType]}` : ''}（未重新查库）
+                      </Tag>
+                    );
+                  })()}
+
                   <div style={{
                     position: 'relative',
-                    backgroundColor: item.role === 'user' ? '#1677ff' : '#f5f7fa',
+                    backgroundColor: item.role === 'user' ? '#1677ff' : '#ffffff',
                     color: item.role === 'user' ? '#fff' : '#333',
+                    border: item.role === 'user' ? 'none' : '1px solid #e8ecf1',
                     padding: item.tokens !== undefined ? '12px 16px 24px 16px' : '12px 16px',
                     borderRadius: '12px',
                     borderTopRightRadius: item.role === 'user' ? '2px' : '12px',
                     borderTopLeftRadius: item.role === 'user' ? '12px' : '2px',
                     fontSize: '15px',
                     lineHeight: '1.6',
-                    boxShadow: '0 2px 6px rgba(0,0,0,0.05)'
+                    boxShadow: item.role === 'user'
+                      ? '0 2px 8px rgba(22,119,255,0.18)'
+                      : '0 2px 8px rgba(0,0,0,0.05)'
                   }}>
                     {item.role === 'user' ? (
                       editingMsgId === item.id ? (
@@ -2369,7 +2593,7 @@ export default function MainWorkspace({
                       )
                     ) : (
                       <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
-                        {!isAnalysisMessage || !analysisIsTerminal ? <ReactMarkdown>{item.message || item.content}</ReactMarkdown> : <div style={{ fontWeight: 600, color: '#1d2939' }}>{item.title || '分析已完成'}</div>}
+                        {!isAnalysisMessage || !analysisIsTerminal ? <Markdown>{item.message || item.content}</Markdown> : <div style={{ fontWeight: 600, color: '#1d2939' }}>{item.title || '分析已完成'}</div>}
                         {item.analysis_status === 'RECOVERY_REQUIRED' && (
                           <RecoveryRequiredCard
                             loading={item.resume_loading}
@@ -2395,6 +2619,26 @@ export default function MainWorkspace({
                       </div>
                     )}
                   </div>
+
+                  {item.role === 'system' && item.clarification_required && (
+                    <ClarificationCard
+                      prompt={item.message || '请补充必要的查询范围。'}
+                      question={messages.slice(0, index).reverse().find(messageItem => messageItem.role === 'user')?.content}
+                      onPrepare={value => setInputValue(value)}
+                    />
+                  )}
+
+                  {item.role === 'system' && <EvidenceSummary evidence={item.evidence_summary} />}
+
+                  {isActiveAnalysis && <AnalysisWaitingStatus
+                    startedAt={item.createdAt}
+                    sources={item.analysis_sources || []}
+                    tasks={item.query_tasks || []}
+                    sqlDraft={item.sql_draft}
+                    canViewSql={canViewSql}
+                    onInterrupt={handleInterruptAnalysis}
+                    interrupting={Boolean(activeStream?.interrupting)}
+                  />}
 
                   {item.role === 'user' && questionTime && (
                     <div style={{ marginTop: '6px', color: '#999', fontSize: '12px', lineHeight: 1.4 }}>
@@ -2441,7 +2685,7 @@ export default function MainWorkspace({
 
                   {(item.sql || Array.isArray(item.data)) && (
                     <section id={item.artifact_refs?.[0]?.id ? `artifact-${item.artifact_refs[0].id}` : undefined} style={{ marginTop: '12px', width: '100%', scrollMarginTop: 20, border: '1px solid #d9e2f2', borderRadius: 12, padding: 12, background: '#fff' }}>
-                      <div style={{ marginBottom: 10, fontSize: 14, fontWeight: 650, color: '#1d2939' }}>② 查询结果</div>
+                      <StepHeading number="②" label="查询结果" />
                       <ResultPanel
                         artifactId={item.artifact_refs?.[0]?.id}
                         artifactRowCount={item.artifact_refs?.[0]?.row_count}
@@ -2476,8 +2720,8 @@ export default function MainWorkspace({
 
                   {isAnalysisMessage && analysisIsTerminal && item.message && (
                     <section style={{ marginTop: 12, width: '100%', padding: '14px 16px', border: '1px solid #b7eb8f', background: '#f6ffed', borderRadius: 12 }}>
-                      <div style={{ color: '#237804', fontSize: 14, fontWeight: 650, marginBottom: 6 }}>③ 结论与解读</div>
-                      <div className="markdown-body" style={{ color: '#1d2939', fontSize: 14, lineHeight: 1.7 }}><ReactMarkdown>{item.message}</ReactMarkdown></div>
+                      <StepHeading number="③" label="结论与解读" color="#237804" gradient="linear-gradient(135deg, #52c41a 0%, #389e0d 100%)" style={{ marginBottom: 6 }} />
+                      <div className="markdown-body" style={{ color: '#1d2939', fontSize: 14, lineHeight: 1.7 }}><Markdown>{item.message}</Markdown></div>
                     </section>
                   )}
 
@@ -2500,6 +2744,7 @@ export default function MainWorkspace({
                         artifactRefs={item.artifact_refs || []}
                         verification={item.report_verification}
                         claims={item.report_claims || []}
+                        thinking={item.report_thinking || ''}
                       />
                     </div>
                   )}
@@ -2782,7 +3027,9 @@ export default function MainWorkspace({
                             </Tooltip>
 
                             {item.total_elapsed_time !== undefined && item.total_elapsed_time !== null && (
-                              <Tooltip title="从请求进入到答案返回的总耗时">
+                              <Tooltip title={item.performance
+                                ? `上下文 ${Math.round(item.performance.context_ms || 0)}ms · RAG ${Math.round(item.performance.rag_ms || 0)}ms · SQL管线 ${Math.round(item.performance.sql_pipeline_ms || 0)}ms · 总结 ${Math.round(item.performance.formatting_ms || 0)}ms`
+                                : '从请求进入到答案返回的总耗时'}>
                                 <Tag
                                   color="geekblue"
                                   style={{ border: 'none', background: '#f0f5ff', color: '#2f54eb', fontSize: '12px', borderRadius: '4px', margin: 0 }}
@@ -2819,9 +3066,18 @@ export default function MainWorkspace({
           })
         )}
         {validationWorkspaceMessageId && (() => {
-          const selectedMessage = messages.find(item => item.id === validationWorkspaceMessageId);
+          const selectedMessage = validationWorkspaceMessageId === '__active_stream__' && activeStream
+            ? {
+              analysis_run_id: activeStream.runId,
+              analysis_status: 'RUNNING',
+              analysis_sources: activeStream.sources || [],
+              activity_feed: [],
+              sql_draft: activeStream.sqlDraft
+            }
+            : messages.find(item => item.id === validationWorkspaceMessageId);
           if (!selectedMessage) return null;
-          const isActiveRun = activeStream?.runId && activeStream.runId === selectedMessage.analysis_run_id;
+          const isActiveRun = validationWorkspaceMessageId === '__active_stream__'
+            || Boolean(activeStream?.runId && activeStream.runId === selectedMessage.analysis_run_id);
           return <DataValidationWorkspace
             open
             onClose={() => { setValidationWorkspaceMessageId(null); setValidationWorkspaceSourceId(null); }}
@@ -2845,10 +3101,25 @@ export default function MainWorkspace({
                  <Spin size="small" style={{ marginRight: 8 }} />
                  <span style={{ color: '#666' }}>{loadingTextMap[activeSessionId] || "AI 正在思考中..."}</span>
                </div>
-               <InFlightAnalysis stream={streamAnalysisMap[activeSessionId]} onInterrupt={handleInterruptAnalysis} onOpenValidation={streamAnalysisMap[activeSessionId]?.runId ? () => {
-                 setValidationWorkspaceMessageId(`analysis-${streamAnalysisMap[activeSessionId].runId}`);
-               } : null} />
-               <QueryTaskList tasks={queryTaskMap[activeSessionId] || []} />
+               <AnalysisWaitingStatus
+                 sources={activeStream?.sources || []}
+                 tasks={queryTaskMap[activeSessionId] || []}
+                 sqlDraft={activeStream?.sqlDraft}
+                 canViewSql={canViewSql}
+                 onInterrupt={activeStream?.runId ? handleInterruptAnalysis : handleStop}
+                 interrupting={Boolean(activeStream?.interrupting)}
+               />
+               <InFlightAnalysis
+                 stream={activeStream}
+                 onOpenValidation={() => {
+                   setValidationWorkspaceSourceId(null);
+                   setValidationWorkspaceMessageId(activeStream?.runId ? `analysis-${activeStream.runId}` : '__active_stream__');
+                 }}
+                 onOpenSource={sourceId => {
+                   setValidationWorkspaceSourceId(sourceId);
+                   setValidationWorkspaceMessageId(activeStream?.runId ? `analysis-${activeStream.runId}` : '__active_stream__');
+                 }}
+               />
              </div>
           </div>
         )}
@@ -2881,7 +3152,6 @@ export default function MainWorkspace({
               resize: 'none',
               backgroundColor: 'transparent'
             }}
-            disabled={currentLoading}
           />
 
           {/* 底部工具栏：Token 仪表盘 + 发送按钮 */}
@@ -2931,7 +3201,7 @@ export default function MainWorkspace({
                   onClick={handleStop}
                   style={{ borderRadius: '20px', padding: '0 20px', fontSize: '14px', background: '#ff4d4f' }}
                 >
-                  停止生成
+                  停止本次分析
                 </Button>
               ) : (
                 <Button

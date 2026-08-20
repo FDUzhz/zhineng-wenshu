@@ -27,6 +27,19 @@ def _with_run(run_id: str | None, tenant_id: str, username: str):
     return db, run
 
 
+def _compat_source_id(source: dict) -> str:
+    """Return a deterministic identity for non-durable SSE source updates."""
+    physical_name = str(
+        source.get("internal_physical_name")
+        or source.get("physical_name")
+        or source.get("source_key")
+        or source.get("display_name")
+        or "unknown"
+    ).strip().lower()
+    digest = hashlib.sha256(physical_name.encode("utf-8")).hexdigest()[:16]
+    return f"compat-src-{digest}"
+
+
 def mark_run_status(run_id: str | None, tenant_id: str, username: str, target: str, message: str) -> None:
     db, run = _with_run(run_id, tenant_id, username)
     if not run:
@@ -53,13 +66,7 @@ def record_sources(
     if not run:
         # Compatibility requests do not have a durable run, but their source
         # previews still need a stable in-stream identity.
-        return [
-            {
-                **source,
-                "id": source.get("id") or f"compat-src-{index}",
-            }
-            for index, source in enumerate(sources)
-        ]
+        return [{**source, "id": source.get("id") or _compat_source_id(source)} for source in sources]
     public_sources = []
     try:
         for source in sources:
@@ -98,6 +105,7 @@ def record_sources(
                 "source_type": existing.source_type,
                 "reason": existing.reason,
                 "confidence": existing.confidence,
+                "usage": existing.usage or {},
                 "status": existing.status,
                 "preview_status": existing.preview_status,
             })
@@ -121,7 +129,10 @@ def reconcile_sources(
     """Persist the actual SQL source set while retaining rejected candidates for audit."""
     db, run = _with_run(run_id, tenant_id, username)
     if not run:
-        return confirmed_sources
+        return [
+            {**source, "id": source.get("id") or _compat_source_id(source)}
+            for source in confirmed_sources
+        ]
     try:
         confirmed_keys = {
             source_storage_key(run.id, str(item.get("internal_physical_name") or item.get("physical_name") or item.get("source_key") or ""))
@@ -169,6 +180,7 @@ def reconcile_sources(
                 "source_type": existing.source_type,
                 "reason": existing.reason,
                 "confidence": existing.confidence,
+                "usage": existing.usage or {},
                 "status": existing.status,
                 "preview_status": existing.preview_status,
                 "preview_artifact_id": existing.preview_artifact_id,

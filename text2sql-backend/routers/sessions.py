@@ -13,10 +13,12 @@ from sqlalchemy.orm import Session
 from typing import List
 import datetime
 
+from openai import OpenAI
 from core.db import get_db
-from core.models import ChatSession, Dashboard
+from core.config import get_effective_tenant_settings
+from core.models import ChatSession, Dashboard, Tenant
 from core.security import get_current_user
-from schemas.payloads import SessionSyncRequest, DashboardSyncRequest
+from schemas.payloads import SessionSyncRequest, DashboardSyncRequest, SessionTitleRequest
 
 router = APIRouter()
 
@@ -99,6 +101,72 @@ def sync_session(req: SessionSyncRequest, current_user: dict = Depends(get_curre
 
     db.commit()
     return {"status": "success"}
+
+
+@router.post("/api/sessions/{session_id}/title")
+def summarize_session_title(
+    session_id: str,
+    req: SessionTitleRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """为会话异步生成问题概述标题。
+
+    回答完成后由前端 fire-and-forget 调用：用 LLM 将用户问题概括为
+    简短标题并持久化，随后刷新左侧历史列表。LLM 失败时回退为截断的
+    问题原文，保证标题始终有意义，且不占用问答主链路耗时。
+    """
+    tenant_id = current_user["tenant_id"]
+    username = current_user["username"]
+
+    session_db = db.query(ChatSession).filter(
+        ChatSession.id == session_id,
+        ChatSession.tenant_id == tenant_id,
+        ChatSession.username == username,
+    ).first()
+    if not session_db:
+        raise HTTPException(status_code=404, detail="会话不存在或无权访问")
+
+    title = _generate_session_title(db, current_user, req.question) or _fallback_session_title(req.question)
+    session_db.title = title
+    session_db.updated_at = datetime.datetime.utcnow()
+    db.commit()
+    return {"session_id": session_id, "title": title}
+
+
+def _generate_session_title(db: Session, current_user: dict, question: str) -> str | None:
+    """用租户默认 LLM 将问题概括为 ≤12 字标题；任何异常返回 None。"""
+    try:
+        tenant = db.query(Tenant).filter(Tenant.id == current_user["tenant_id"]).first()
+        settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+        saved_llms = settings.get("saved_llms", [])
+        if not saved_llms:
+            return None
+        default_id = settings.get("default_llm_id", "")
+        llm = next((item for item in saved_llms if item["id"] == default_id), None) or saved_llms[0]
+        client = OpenAI(api_key=llm["api_key"], base_url=llm["base_url"])
+        response = client.chat.completions.create(
+            model=llm["model"],
+            messages=[{
+                "role": "user",
+                "content": (
+                    "把下面的用户问题概括成一个不超过 12 个字的会话标题，"
+                    "只输出标题本身，不要标点、引号或任何解释。\n\n问题：" + str(question)
+                ),
+            }],
+            temperature=0.2,
+            max_tokens=32,
+        )
+        content = (response.choices[0].message.content or "").strip().strip('"“” \t\n')
+        return content[:24] if content else None
+    except Exception:
+        return None
+
+
+def _fallback_session_title(question: str) -> str:
+    """回退：截断问题原文作为标题。"""
+    text = str(question or "").strip().rstrip("。！？!?；;，, ")
+    return text[:24] + ("…" if len(text) > 24 else "")
 
 
 @router.delete("/api/sessions/{session_id}")

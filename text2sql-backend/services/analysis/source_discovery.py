@@ -46,15 +46,26 @@ def _ddl_sources(ddl: str, dialect: str = "") -> list[tuple[str, str, str]]:
             cursor += 1
         name = "".join(name_parts).strip("`\"[]")
         table_comment = _comment_text(tokens, index)
-        # ClickHouse/MySQL table comments are often written after the closing
-        # parenthesis as COMMENT '中文名称'. Token inspection is robust to field
-        # comments and incomplete DDL, unlike parsing the entire statement.
+        # ClickHouse/MySQL table comments are written after the table's closing
+        # parenthesis as ``COMMENT '中文名称'``.  Do not treat a column-level
+        # ``COMMENT`` inside that parenthesis as the table description: doing so
+        # turns labels such as "企业ID" into the displayed name of a table.
         scan = cursor
+        parenthesis_depth = 0
         while scan < len(tokens) and tokens[scan].token_type.name != "SEMICOLON":
-            if tokens[scan].token_type.name == "COMMENT" and scan + 1 < len(tokens):
+            token_type = tokens[scan].token_type.name
+            if token_type == "L_PAREN":
+                parenthesis_depth += 1
+            elif token_type == "R_PAREN" and parenthesis_depth:
+                parenthesis_depth -= 1
+            elif (
+                token_type == "COMMENT"
+                and parenthesis_depth == 0
+                and scan + 1 < len(tokens)
+            ):
                 table_comment = tokens[scan + 1].text.strip()
                 break
-            if not table_comment and tokens[scan].token_type.name == "R_PAREN":
+            if not table_comment and token_type == "R_PAREN" and parenthesis_depth == 0:
                 table_comment = _comment_text(tokens, scan)
             scan += 1
         if not table_comment and cursor < len(tokens):
