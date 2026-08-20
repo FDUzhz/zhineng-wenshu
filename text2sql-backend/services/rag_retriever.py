@@ -506,15 +506,28 @@ def hybrid_retrieve_rule_docs(
 
 
 def build_matched_rules_prompt(rule_docs: list[str], max_items: int = 3) -> str:
-    """Build a prompt section from matched rule docs."""
+    """Build a prompt section while keeping extracted knowledge non-authoritative."""
     if not rule_docs:
         return ""
     top_prompt_rules = rule_docs[:max_items]
-    rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_prompt_rules)])
-    return (
-        f"\n【命中业务规则（Top {len(top_prompt_rules)}，按相关性重排，必须优先遵守）】\n"
-        f"{rules_text}\n"
-    )
+    confirmed_knowledge = [doc for doc in top_prompt_rules if "【已确认业务知识】" in doc]
+    authoritative_rules = [doc for doc in top_prompt_rules if doc not in confirmed_knowledge]
+    sections = []
+    if authoritative_rules:
+        rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(authoritative_rules)])
+        sections.append(
+            f"【命中业务规则（Top {len(authoritative_rules)}，按相关性重排，必须优先遵守）】\n"
+            f"{rules_text}"
+        )
+    if confirmed_knowledge:
+        knowledge_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(confirmed_knowledge)])
+        sections.append(
+            "【命中已确认业务知识（仅作语义和口径参考）】\n"
+            "这些条目不包含本次查询结果或临时条件；仅在与用户当前问题一致时参考，"
+            "不得覆盖用户明确的筛选、时间范围或权限约束。\n"
+            f"{knowledge_text}"
+        )
+    return "\n" + "\n\n".join(sections) + "\n"
 
 
 MYSQL_ONLY_SQL_PATTERNS = [

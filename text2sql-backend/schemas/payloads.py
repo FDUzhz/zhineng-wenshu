@@ -248,12 +248,18 @@ class AnswerFeedbackRequest(BaseModel):
         sql: 关联的 SQL 语句（可选）
         feedback_type: 反馈类型（如 "like" / "dislike" / "cancel_dislike" / "correction"）
         feedback_reason: 用户补充的反馈原因（可选）
+        business_logic: 前端展示的业务处理步骤（点赞时写入知识库）
+        result_summary: 用户确认的结果结论摘要（点赞时写入知识库）
     """
     query: str
     answer: str
     sql: Optional[str] = None
     feedback_type: str
     feedback_reason: Optional[str] = None
+    business_logic: Optional[str] = None
+    result_summary: Optional[str] = None
+    analysis_run_id: Optional[str] = None
+    mode: Optional[str] = None
 
 
 # =============================================================================

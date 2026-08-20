@@ -340,3 +340,164 @@ def _make_engine(settings=None):
         active_db_name="test",
         selected_llm_id="test",
     )
+
+
+# ==========================================================================
+# P0-1 / P0-3：复杂度预筛 + 合并 plan 到 decompose
+# ==========================================================================
+
+def test_heuristic_is_simple_classification():
+    """明显单条查询 → True；含并列/多指标信号 → False（保守交给拆解判定）。"""
+    from routers.complex_engine import heuristic_is_simple
+
+    assert heuristic_is_simple("本月订单总数是多少？") is True
+    assert heuristic_is_simple("查询会员张三的积分余额") is True
+    assert heuristic_is_simple("本月入库数量") is True
+
+    # 多指标（两个"多少"）
+    assert heuristic_is_simple("本月活跃会员数是多少？活跃率是多少？") is False
+    # 并列连接词
+    assert heuristic_is_simple("本月新增会员和流失会员分别有多少") is False
+    # 顿号分隔多个对象
+    assert heuristic_is_simple("各产品的入库、出库、调拨数量汇总") is False
+    # 域术语 + 指标词，保守按"可能复杂"处理
+    assert heuristic_is_simple("本月活跃会员数是多少？") is False
+    # 空输入
+    assert heuristic_is_simple("") is False
+
+
+def test_run_skips_plan_and_treats_decompose_fallback_as_simple(monkeypatch):
+    """run() 不再调用 plan()；decompose 原样返回问题时按简单处理。"""
+    engine = _make_engine(settings={"analysis_max_runtime_sec": 10})
+    question = "统计本月订单数"
+    plan_calls = []
+    monkeypatch.setattr(engine, "plan", lambda *_: plan_calls.append(1) or {
+        "is_complex": True, "reason": "不应被调用", "estimated_sub_queries": 1,
+    })
+    monkeypatch.setattr(engine, "decompose", lambda *_: [{
+        "id": 1, "query": question, "dependencies": [], "title": "综合查询", "execution": "sql",
+    }])
+
+    result = engine.run(question)
+
+    assert result["mode"] == "simple"
+    assert plan_calls == []  # plan 已并入 decompose，不再消耗一次 LLM
+
+
+def test_subtask_passes_preferred_tables_as_supplemental(monkeypatch):
+    """上游精选的 preferred_table_names 应传入子任务 DDL 召回的补充表。"""
+    from routers import complex_engine as ce
+
+    tenant_vn = MagicMock()
+    tenant_vn.get_related_ddl.return_value = "CREATE TABLE one (id INT); CREATE TABLE two (id INT);"
+    tenant_vn.get_related_documentation.return_value = []
+    engine = _make_engine(settings={
+        "rag_ddl_top_k": 3,
+        "analysis_llm_sql_review_enabled": False,
+        "llm_timeout_sec": 100,
+        "timeout": 30,
+    })
+    engine.tenant_vn = tenant_vn
+    engine.preferred_table_names = {"pref_a", "pref_b"}
+    engine._ddl_corpus_cache = ["CREATE TABLE pref_a (id INT);"]
+    engine._keyword_docs_cache = []
+
+    supplemental_calls = []
+
+    def fake_hybrid(query, vector_ddl, ddl_corpus, max_items=8, supplemental_table_names=None):
+        supplemental_calls.append(set(supplemental_table_names or set()))
+        return vector_ddl or "CREATE TABLE one (id INT);"
+
+    monkeypatch.setattr(ce, "hybrid_retrieve_ddl", fake_hybrid)
+    monkeypatch.setattr(ce, "run_sql_generation_pipeline", lambda **kwargs: {
+        "sql": "SELECT 1", "data": [], "chart_suggestion": "table",
+        "thought_process": "", "error": None, "token_usage": {}, "timings": [],
+    })
+
+    engine.execute_single_sub_task(
+        {"id": 1, "title": "t", "query": "查询", "dependencies": [], "execution": "sql"}
+    )
+
+    assert any({"pref_a", "pref_b"} <= (call or set()) for call in supplemental_calls)
+
+
+# ==========================================================================
+# 多流向子任务兜底拆分
+# ==========================================================================
+
+def test_split_multi_flow_subtasks_splits_contiguous_enumeration():
+    """并列流向（连续枚举）应按每个流向拆成独立子任务。"""
+    from routers.complex_engine import split_multi_flow_subtasks
+
+    tasks = [{
+        "id": 1, "query": "以渠道商为维度统计入库、出库、调入、调出、退入、退出数量",
+        "dependencies": [], "title": "动销指标", "execution": "sql",
+    }]
+    out = split_multi_flow_subtasks(tasks)
+
+    assert [t["query"] for t in out] == [
+        "以渠道商为维度统计入库数量",
+        "以渠道商为维度统计出库数量",
+        "以渠道商为维度统计调入数量",
+        "以渠道商为维度统计调出数量",
+        "以渠道商为维度统计退入数量",
+        "以渠道商为维度统计退出数量",
+    ]
+    assert all(t["dependencies"] == [] and t["execution"] == "sql" for t in out)
+
+
+def test_split_multi_flow_subtasks_handles_measure_words_and_adjacent():
+    """相邻流向（"调入调出"）与前一流向量词（"入库量和出库量"）也应拆分。"""
+    from routers.complex_engine import split_multi_flow_subtasks
+
+    for query, expected in [
+        ("统计调入调出及退换货量", ["统计调入货量", "统计调出货量", "统计退换货量"]),
+        ("本月入库量和出库量", ["本月入库量", "本月出库量"]),
+    ]:
+        out = split_multi_flow_subtasks(
+            [{"id": 1, "query": query, "dependencies": [], "title": "t", "execution": "sql"}]
+        )
+        assert [t["query"] for t in out] == expected, query
+
+
+def test_split_multi_flow_subtasks_keeps_single_flow_untouched():
+    """单流向 / 非连续枚举不应被确定性拆分。"""
+    from routers.complex_engine import split_multi_flow_subtasks
+
+    for query in [
+        "本月入库数量",
+        "按渠道商统计入库量，并按区域统计出库量",  # 两个分句，非连续枚举
+    ]:
+        tasks = [{"id": 1, "query": query, "dependencies": [], "title": "t", "execution": "sql"}]
+        assert split_multi_flow_subtasks(tasks) == tasks, query
+
+
+def test_run_splits_multi_flow_fallback_before_simple_check(monkeypatch):
+    """拆解 fallback 返回多流向问题时，兜底拆分应先于"简单判定"生效。"""
+    engine = _make_engine(settings={"analysis_max_runtime_sec": 10})
+    question = "以渠道商为维度统计入库、出库数量"
+    monkeypatch.setattr(engine, "decompose", lambda *_: [{
+        "id": 1, "query": question, "dependencies": [], "title": "综合查询", "execution": "sql",
+    }])
+
+    executed_queries = {}
+
+    def fake_execute(task, dependency_context="", on_progress=None, cancellation_probe=None,
+                     deadline_monotonic=None):
+        executed_queries[task["id"]] = task["query"]
+        return {
+            "id": task["id"], "query": task["query"], "title": task.get("title") or str(task["id"]),
+            "dependencies": [], "execution": "sql", "sql": "SELECT 1", "data": [{"v": 1}],
+            "chart_suggestion": "table", "error": None, "elapsed_time": 0.01, "token_usage": {},
+            "timings": [], "thought_process": "", "sql_generation_prompt": "", "matched_rules": [],
+        }
+
+    monkeypatch.setattr(engine, "execute_single_sub_task", fake_execute)
+
+    result = engine.run(question)
+
+    assert result["mode"] == "complex"
+    assert set(executed_queries.values()) == {
+        "以渠道商为维度统计入库数量",
+        "以渠道商为维度统计出库数量",
+    }

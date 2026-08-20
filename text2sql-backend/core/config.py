@@ -50,11 +50,11 @@ def get_default_tenant_settings():
         "context_len": 4,                      # RAG 检索上下文窗口大小（历史问答轮数）
         "max_limit": 500,                      # 单次 SQL 查询最大返回行数
         "timeout": 30,                          # SQL 执行超时（秒）
-        "llm_timeout_sec": 100,                  # 单次 LLM HTTP 请求上限
+        "llm_timeout_sec": 150,                  # 单次 LLM HTTP 请求上限
         "context_llm_timeout_sec": 30,          # 追问判定/上下文消解单次请求上限
         "formatting_llm_timeout_sec": 20,       # 结果摘要单次请求上限
         "llm_max_retries": 0,                   # 禁用 SDK 隐式重试，避免单次调用耗时成倍放大
-        "sql_pipeline_timeout_sec": 150,        # SQL 生成、校验与执行总预算
+        "sql_pipeline_timeout_sec": 180,        # SQL 生成、校验与执行总预算
         "sql_execution_max_attempts": 2,        # 单次问答最多执行几条候选 SQL
         "analysis_max_parallel_sql": 3,          # 复杂分析同批 SQL 子任务最大并发数
         "complex_planner_timeout_sec": 75,       # 复杂度规划阶段独立预算

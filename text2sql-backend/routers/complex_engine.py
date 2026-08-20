@@ -9,7 +9,7 @@
 - 规划阶段由 LLM 判断问题是否为复杂问题（需拆解）
 - 拆解阶段强调"原样截取"用户问题，禁止术语改写
 - 调度阶段使用 Kahn 拓扑排序对子任务分组并行
-- 执行阶段复用 chat.py 的 run_sql_generation_pipeline 共享管线
+- 执行阶段复用 services.sql_generation 的共享 SQL 管线
 - 汇总阶段由 LLM 将各子结果合并为连贯的业务分析报告
 """
 
@@ -21,7 +21,7 @@ import threading
 import concurrent.futures
 
 from schemas.payloads import SubTaskResult
-from routers.chat import (
+from services.sql_generation import (
     run_sql_generation_pipeline,
     ENABLE_RULE_STRICT_TABLE_CHECK, extract_rule_table_constraints,
     extract_rule_referenced_tables,
@@ -34,6 +34,7 @@ from services.rag_retriever import (
     _load_ddl_docs_from_training_data,
     _load_keyword_docs_from_training_data,
     _filter_rule_docs_by_scope,
+    build_matched_rules_prompt,
     hybrid_retrieve_rule_docs,
 )
 from core.logging import get_logger
@@ -41,6 +42,107 @@ from core.config import get_default_tenant_settings
 from services.sql_execution import ExecutionCancelledError
 
 logger = get_logger()
+
+# ==========================================================================
+# 零成本复杂度预筛
+# ==========================================================================
+
+# 明显"多主题并列"的连接词：命中即视为可能复杂，宁可多付一次拆解调用也不要漏判。
+_SIMPLE_BLOCKING_CONNECTOR_RE = re.compile(
+    r"同时|分别|以及|并且|还有|；|;|\band\b|\bor\b",
+    re.IGNORECASE,
+)
+# 独立指标词：一个问题里出现 ≥2 个才认为可能复杂，单指标问题是典型的简单查询。
+_SIMPLE_METRIC_RE = re.compile(
+    r"多少|数量|次数|人数|金额|总额|占比|比例|分布|活跃|复购|流失|增长|TOP\d+|前\d+名",
+    re.IGNORECASE,
+)
+
+
+def heuristic_is_simple(question: str) -> bool:
+    """零成本判断问题是否大概率是单条查询（简单问题）。
+
+    仅用于在调用 planner/decomposer LLM 之前，把明显简单的问题挡在复杂管线外，
+    从而省掉一次无谓的 LLM 调用。刻意保守：
+    - 只要出现任何"可能复杂"的结构信号就返回 False（交给 decompose 权威判定）；
+    - 宁可误判为复杂（多付一次 LLM），也不要漏判真正的复杂问题。
+
+    Returns:
+        True  → 问题明显是单条查询，可跳过复杂管线；False → 交由拆解阶段判定。
+    """
+    q = (question or "").strip().strip("？?。. \t")
+    if not q:
+        return False
+    if "、" in q or _SIMPLE_BLOCKING_CONNECTOR_RE.search(q):
+        return False
+    if len(_SIMPLE_METRIC_RE.findall(q)) >= 2:
+        return False
+    return True
+
+
+# ==========================================================================
+# 多流向子任务兜底拆分（防止单条超长 UNION SQL 导致 LLM 生成超时）
+# ==========================================================================
+
+# 常见的独立"流向/业务动作"指标词。一个子任务里并列 ≥2 个不同流向，
+# 意味着它需要多分支 UNION/CASE 才能一次算完——这正是 LLM 单次生成超时的元凶。
+_FLOW_METRIC_RE = re.compile(r"入库|出库|调入|调出|退入|退出|退货|退换|盘盈|盘亏")
+# 只有被这些连接符分隔的流向才算"连续枚举"，才可安全地按单个流向拆分。
+# 允许空串（相邻流向如"调入调出"）和前一流向的度量词（如"入库量和出库量"中的"量"）。
+_FLOW_SEPARATOR_RE = re.compile(r"^(?:数量|次数|货量|货数|库存量|库存数|金额|总额|数|量|额|、|，|,|和|及|与|以及|\s)*$")
+# 流向枚举后面的度量后缀（如"数量""货量""金额"），拆分时保留给每个子查询。
+_FLOW_MEASURE_SUFFIX_RE = re.compile(r"^(数量|次数|货量|货数|库存量|库存数|金额|总额|数|量|额)")
+
+
+def split_multi_flow_subtasks(sub_tasks: list) -> list:
+    """把并列多个流向指标的子任务按每个流向拆成独立子任务。
+
+    仅处理"连续枚举"模式（如"入库、出库、调入、调出"），中间含其它语义内容的
+    分句不做确定性拆分（交给拆解/修复路径）。拆出的子任务相互独立、可并行执行。
+
+    Returns:
+        新任务列表；无多流向子任务时原样返回。
+    """
+    if not sub_tasks:
+        return sub_tasks
+    next_id = max((int(t.get("id") or 0) for t in sub_tasks), default=0)
+    out: list = []
+    for task in sub_tasks:
+        query = str(task.get("query") or "").strip()
+        matches = list(_FLOW_METRIC_RE.finditer(query))
+        distinct_flows = []
+        for m in matches:
+            flow = m.group(0)
+            if flow not in distinct_flows:
+                distinct_flows.append(flow)
+        if len(distinct_flows) < 2:
+            out.append(task)
+            continue
+        # 仅当所有流向之间只隔连接符（连续枚举）时才安全拆分，避免误拆多分句。
+        if not all(_FLOW_SEPARATOR_RE.match(query[m.end():matches[i + 1].start()])
+                   for i, m in enumerate(matches[:-1])):
+            out.append(task)
+            continue
+
+        prefix = query[:matches[0].start()].rstrip("、，,和及与 ")
+        suffix = ""
+        tail = query[matches[-1].end():]
+        suffix_m = _FLOW_MEASURE_SUFFIX_RE.match(tail)
+        if suffix_m:
+            suffix = suffix_m.group(1)
+        for flow in distinct_flows:
+            next_id += 1
+            sub_query = re.sub(r"\s+", " ", f"{prefix}{flow}{suffix}").strip()
+            out.append({
+                "id": next_id,
+                "query": sub_query,
+                "title": f"{flow}{suffix or '量'}",
+                "dependencies": [],
+                "execution": "sql",
+                "post_process": None,
+            })
+    return out
+
 
 # ==========================================================================
 # 提示词模板 (Prompts)
@@ -94,8 +196,20 @@ DECOMPOSER_PROMPT = """\
 2. 子问题之间如果存在依赖关系（B 需要 A 的结果才能计算），请在 dependencies 中标注 A 的 id
 3. 每个子问题给予简洁的业务标题
 4. 无依赖的子问题应并列，以便并行执行
-5. 拆解数量建议 2~4 个，不要过多
+5. 拆解数量通常 2~4 个，不要过多
 6. 如果某个子问题只需要基于其他子结果做二次计算，不需要新 SQL，请设置 execution="derived"，并给出 post_process
+
+【多流向/并列指标拆解铁律（最高优先级，防止单条 SQL 过于复杂导致超时）】
+- 当同一业务维度下并列多个**独立的流向或指标**（典型如"入库、出库、调入、调出、退入、退出、退货、退换"）时，
+  必须把**每个流向/指标拆成一个独立子任务**，禁止合并成"调入调出及退换货量"这类
+  需要多分支 UNION ALL / CASE WHEN 才能一次算完的子任务。
+- 每个拆分出的子任务 query 仍是原句的"原样截取 + 收窄到单一流向"，例如：
+  原句"以渠道商为维度统计入库、出库、调入、调出、退入、退出数量"应拆为 6 个子任务：
+  "以渠道商为维度统计入库数量"、"以渠道商为维度统计出库数量"、"以渠道商为维度统计调入数量"、
+  "以渠道商为维度统计调出数量"、"以渠道商为维度统计退入数量"、"以渠道商为维度统计退出数量"。
+- 拆解数量不再限制为 4 个以内：当同一维度下并列多个独立流向/指标时，每个流向一个子任务，数量可超过 4 个。
+- 判断"是否可合并"的底线：如果合并后的子任务需要把多个不共享同一列值域的量加进一条 SQL 才能算出，
+  就必须拆分。
 
 ⚠️ 术语保真（最高优先级）：
 - 子问题的 query 必须逐字保留用户原始问题中的业务术语（如"流失会员""高价值用户""复购率"等），严禁替换为近义词、自行扩展或创造新概念
@@ -167,12 +281,16 @@ class ComplexQueryEngine:
                  sub_task_prompt_base="", planner_llm_client=None,
                  planner_llm_model: str | None = None,
                  analysis_run_id: str | None = None,
-                 template_definition: dict | None = None):
+                 template_definition: dict | None = None,
+                 preferred_table_names: set[str] | None = None):
         self.tenant_vn = tenant_vn
         self.client = llm_client
         self.model = llm_model
         self.planner_client = planner_llm_client or llm_client
         self.planner_model = planner_llm_model or llm_model
+        # 由上游 LLM 来源精选确认的"优先物理表"（小写表名），子任务检索 DDL 时
+        # 作为最高优先级补充表召回，避免子任务重新退化成宽泛的全量候选。
+        self.preferred_table_names = preferred_table_names or set()
         self.settings = tenant_settings
         self.dialect = dialect
         self.isolation_customer_id = isolation_customer_id
@@ -766,11 +884,7 @@ class ComplexQueryEngine:
             ) or []
             if rule_docs:
                 top_rules = list(rule_docs[:3])
-                rules_text = "\n".join([f"{i+1}. {d}" for i, d in enumerate(top_rules)])
-                matched_rules_prompt = (
-                    "\n【命中业务规则（Top 3，按子任务相关性重排，必须优先遵守）】\n"
-                    f"{rules_text}\n"
-                )
+                matched_rules_prompt = build_matched_rules_prompt(top_rules, max_items=3)
             if ENABLE_RULE_STRICT_TABLE_CHECK:
                 forced_table_candidates, forbidden_table_candidates = extract_rule_table_constraints(top_rules)
             logger.info(
@@ -789,6 +903,9 @@ class ComplexQueryEngine:
         # normal chat path.
         rule_supplemental_tables = extract_rule_referenced_tables(top_rules, max_docs=3)
         rule_supplemental_tables.update(forced_table_candidates)
+        # 上游 LLM 来源精选确认的优先表，作为子任务 DDL 召回的补充证据，
+        # 使子任务的表选择与整条链路的"精选表"保持一致。
+        rule_supplemental_tables.update(self.preferred_table_names or set())
         if rule_supplemental_tables:
             related_ddl = hybrid_retrieve_ddl(
                 query=query,
@@ -1090,13 +1207,12 @@ class ComplexQueryEngine:
         """
         执行完整的多智能体管线。
 
-        六阶段流程：
-        1. Plan: 判断问题复杂度，简单问题直接降级
-        2. Decompose: 拆解为子任务列表
-        3. Dispatch: Kahn 拓扑排序分组
-        4. Execute: 按批次并行执行子任务（ThreadPoolExecutor）
-        5. Verify: 记录失败信息
-        6. Summarize: 构建深度思考报告
+        五阶段流程（复杂度判断已并入拆解阶段，不再单独调用 plan 消耗一次 LLM）：
+        1. Decompose: 拆解为子任务列表，拆解失败（fallback 原样返回问题）视为简单直接降级
+        2. Dispatch: Kahn 拓扑排序分组
+        3. Execute: 按批次并行执行子任务（ThreadPoolExecutor）
+        4. Verify: 记录失败信息
+        5. Summarize: 构建深度思考报告
 
         Args:
             question: 用户原始问题
@@ -1117,15 +1233,9 @@ class ComplexQueryEngine:
         """
         pipeline_start = time.time()
         runtime_limit_sec = max(0.05, float(self.settings.get("analysis_max_runtime_sec", 180)))
-        planner_limit_sec = max(0.05, float(
-            self.settings.get("complex_planner_timeout_sec", 75)
-        ))
         decompose_limit_sec = max(0.05, float(
             self.settings.get("complex_decompose_timeout_sec", 90)
         ))
-        current_phase = "规划"
-        current_phase_limit = planner_limit_sec
-        self._runtime_deadline = time.monotonic() + planner_limit_sec
         _p = on_progress or (lambda s, m, detail=None: None)
         _event = on_event or (lambda event_type, payload: None)
         _artifact = on_artifact or (lambda result: None)
@@ -1141,35 +1251,15 @@ class ComplexQueryEngine:
                     f"（{current_phase_limit:.0f}s）"
                 )
 
-        # ① 规划
-        logger.info("[Complex] ① 规划阶段: 分析问题复杂度")
-        _p("planning", "正在分析问题结构，判断是否需要拆解…")
+        # ① 拆解（同时承担复杂度判断，不再单独调用 plan 消耗一次 LLM）
+        logger.info("[Complex] ① 拆解阶段: 判断复杂度并分解为子任务")
+        _p("decomposing", "正在分析问题结构，拆解为独立子查询…")
         template_steps = self.template_definition.get("steps") or []
-        if len(template_steps) > 1:
-            plan_result = {
-                "is_complex": True,
-                "reason": "使用已审核模板的多步骤结构，并按本次问题重新解析条件",
-                "estimated_sub_queries": len(template_steps),
-            }
-        else:
-            plan_result = self.plan(question, context_str)
-        _ensure_active()
-
-        if not plan_result["is_complex"]:
-            logger.info(f"问题为简单问题，降级: {plan_result['reason']}")
-            return {"mode": "simple"}
-
-        logger.info(f"问题被判定为复杂: {plan_result['reason']}")
-        estimated = plan_result.get("estimated_sub_queries", 0)
-        _p("planned", f"判定为复杂问题（预计拆解为 {estimated} 个子查询）")
-
-        # ② 拆解
         current_phase = "拆解"
         current_phase_limit = decompose_limit_sec
         self._runtime_deadline = time.monotonic() + decompose_limit_sec
-        logger.info("[Complex] ② 拆解阶段: 将问题分解为子任务")
-        _p("decomposing", "正在将问题拆解为独立子查询…")
         if len(template_steps) > 1:
+            plan_reason = "使用已审核模板的多步骤结构，并按本次问题重新解析条件"
             id_by_key = {
                 str(step.get("logical_key") or index): index
                 for index, step in enumerate(template_steps, start=1)
@@ -1185,10 +1275,33 @@ class ComplexQueryEngine:
                 "execution": step.get("step_type") if step.get("step_type") in {"sql", "derived"} else "sql",
             } for index, step in enumerate(template_steps, start=1)]
         else:
+            plan_reason = "根据问题结构判定为需要多步拆解"
             sub_tasks = self.decompose(question, context_str, ddl, matched_rules_text)
         _ensure_active()
         sub_tasks = self._normalize_sub_tasks(sub_tasks)
-        logger.info(f"拆解为 {len(sub_tasks)} 个子任务")
+        # 多流向兜底拆分：若模型未按拆解铁律把并列流向拆开（仍合并成一个子任务），
+        # 确定性拆成每流向一个子任务，避免单条超长 UNION SQL 导致 LLM 生成超时。
+        # 模板步骤是人工审核的，不做自动拆分。
+        if not template_steps:
+            _split_tasks = split_multi_flow_subtasks(sub_tasks)
+            if _split_tasks != sub_tasks:
+                logger.info(
+                    f"多流向兜底拆分：{len(sub_tasks)} 个子任务拆为 {len(_split_tasks)} 个"
+                )
+                sub_tasks = _split_tasks
+
+        # 简单判定：拆解失败（fallback 原样返回整个问题）视为简单，交给常规 SQL 路径。
+        is_fallback_single = (
+            len(sub_tasks) == 1
+            and str(sub_tasks[0].get("query") or "").strip() == str(question).strip()
+        )
+        if is_fallback_single:
+            logger.info("问题未拆解出子任务（视为简单），降级到常规 SQL 路径")
+            return {"mode": "simple"}
+
+        logger.info(f"问题被判定为复杂: {plan_reason}，拆解为 {len(sub_tasks)} 个子任务")
+        estimated = len(sub_tasks)
+        _p("planned", f"判定为复杂问题（拆解为 {estimated} 个子查询）")
         _p("decomposed", f"已拆解为 {len(sub_tasks)} 个子任务：{', '.join(t['title'] for t in sub_tasks)}")
         _event("analysis_plan", {
             "mode": "complex",
@@ -1540,7 +1653,7 @@ class ComplexQueryEngine:
         _p("summarizing", "正在汇总深度思考报告…")
         thought_process = self._generate_thought_process(
             question=question,
-            plan_reason=plan_result["reason"],
+            plan_reason=plan_reason,
             sub_tasks=sub_tasks,
             all_results=all_results,
         )
@@ -1556,7 +1669,7 @@ class ComplexQueryEngine:
             "total_elapsed_time": round(total_elapsed, 4),
             "partial": any(bool(result.get("error")) for result in all_results),
             "timeout_reason": global_timeout_reason,
-            "plan_reason": plan_result["reason"],
+            "plan_reason": plan_reason,
             "token_usage": self.token_usage,
         }
 

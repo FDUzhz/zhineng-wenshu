@@ -31,6 +31,7 @@ import TemplateLibraryButton from './analysis/TemplateLibraryButton';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import API_BASE from '../config';
+import { readSseEvents, reduceAnalysisResource, toUiStreamEvent } from '../streaming';
 
 /**
  * Markdown 渲染器——内置 GFM 插件，支持表格 / 删除线 / 任务列表等扩展语法。
@@ -892,30 +893,21 @@ export default function MainWorkspace({
         throw new Error(detail);
       }
       const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
       let reportText = '';
       let thinkingText = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const event = JSON.parse(line.slice(6));
-          if (event.type === 'report_delta') {
+      for await (const rawEvent of readSseEvents(reader)) {
+        const event = toUiStreamEvent(rawEvent);
+        if (event.type === 'report_delta') {
             reportText += event.data?.delta || '';
             setMessages(current => current.map(item => item.id === systemMessage.id
               ? { ...item, report_status: 'generating', agent_report: reportText }
               : item));
-          } else if (event.type === 'thinking_delta') {
+        } else if (event.type === 'thinking_delta') {
             thinkingText += event.data?.delta || '';
             setMessages(current => current.map(item => item.id === systemMessage.id
               ? { ...item, report_status: 'generating', report_thinking: thinkingText }
               : item));
-          } else if (event.type === 'done') {
+        } else if (event.type === 'done') {
             reportText = event.data?.analysis || reportText;
             setMessages(current => current.map(item => item.id === systemMessage.id ? {
               ...item,
@@ -925,9 +917,8 @@ export default function MainWorkspace({
               report_verification: event.data?.report_verification,
               report_claims: event.data?.report_claims || []
             } : item));
-          } else if (event.type === 'error') {
-            throw new Error(event.message || '报告生成暂未完成');
-          }
+        } else if (event.type === 'error') {
+          throw new Error(event.message || '报告生成暂未完成');
         }
       }
     } catch (error) {
@@ -1015,6 +1006,9 @@ export default function MainWorkspace({
   const [dislikeMsgId, setDislikeMsgId] = useState(null);
   const [dislikeReason, setDislikeReason] = useState('');
   const [submittingDislike, setSubmittingDislike] = useState(false);
+  const [isFeedbackPromptVisible, setIsFeedbackPromptVisible] = useState(false);
+  const [feedbackPromptMsgId, setFeedbackPromptMsgId] = useState(null);
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
 
   useEffect(() => {
@@ -1267,20 +1261,10 @@ export default function MainWorkspace({
             });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            while (!controller.signal.aborted) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              const blocks = buffer.split('\n\n');
-              buffer = blocks.pop() || '';
-              for (const block of blocks) {
-                const idLine = block.split('\n').find(line => line.startsWith('id:'));
-                if (!idLine) continue;
-                cursor = Math.max(cursor, Number(idLine.slice(3).trim()) || cursor);
-                scheduleSnapshot();
-              }
+            for await (const event of readSseEvents(reader)) {
+              if (controller.signal.aborted) break;
+              cursor = Math.max(cursor, Number(event.__sse?.id || event.seq || 0) || cursor);
+              scheduleSnapshot();
             }
             if (snapshotDirty && !terminalSnapshotSeen) {
               if (snapshotTimer !== null) window.clearTimeout(snapshotTimer);
@@ -1329,6 +1313,10 @@ export default function MainWorkspace({
   const handleSend = async (text = null, historyOverride = null, isForced = false, precreatedRunId = null) => {
     const query = text || inputValue;
     if (!query.trim()) return;
+
+    // A feedback prompt only applies to the answer that just completed.
+    setIsFeedbackPromptVisible(false);
+    setFeedbackPromptMsgId(null);
 
     const currentHistory = historyOverride !== null && Array.isArray(historyOverride) ? historyOverride : messages;
     const now = Date.now();
@@ -1463,68 +1451,48 @@ export default function MainWorkspace({
         throw new Error(errMsg);
       }
 
-      // 逐行解析 SSE 流
+      // 所有问答事件均由共享 SSE 迭代器按完整 block 读取。
       const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
       let doneReceived = false;
+      const applyStageEvent = (event) => {
+        if ((event.stage === 'sql_draft' || event.stage === 'sql_validation') && event.detail?.sql) {
+          currentAnalysis = { ...currentAnalysis, sqlDraft: event.detail.sql };
+          setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
+          setMessages(current => current.map(item => item.id === streamMessageId
+            ? { ...item, sql_draft: event.detail.sql }
+            : item));
+        }
+        currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
+        setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
+        if (event.msg) {
+          setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
+          appendActivity(event.msg);
+        }
+      };
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          try {
-            const event = JSON.parse(line.slice(6));
-            if (event.type === 'progress') {
-              if ((event.stage === 'sql_draft' || event.stage === 'sql_validation') && event.detail?.sql) {
-                currentAnalysis = { ...currentAnalysis, sqlDraft: event.detail.sql };
-                setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
-                setMessages(current => current.map(item => item.id === streamMessageId ? { ...item, sql_draft: event.detail.sql } : item));
-              }
-              setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
-              currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
-              setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
-              appendActivity(event.msg);
-            } else if (event.type === 'heartbeat') {
+      for await (const rawEvent of readSseEvents(reader)) {
+        try {
+          const event = toUiStreamEvent(rawEvent);
+          if (event.type === 'progress' || event.type === 'task') {
+            applyStageEvent(event);
+          } else if (event.type === 'heartbeat') {
               // Heartbeats keep the transport alive; the latest business-stage
               // message remains visible until a real task update arrives.
-            } else if (event.type === 'task') {
-              if ((event.stage === 'sql_draft' || event.stage === 'sql_validation') && event.detail?.sql) {
-                currentAnalysis = { ...currentAnalysis, sqlDraft: event.detail.sql };
-                setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
-                setMessages(current => current.map(item => item.id === streamMessageId ? { ...item, sql_draft: event.detail.sql } : item));
-              }
-              currentQueryTasks = mergeQueryTaskEvent(currentQueryTasks, event);
-              setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
-              if (event.msg) {
-                setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: event.msg }));
-                appendActivity(event.msg);
-              }
-            } else if (event.type === 'agent_trajectory') {
+          } else if (event.type === 'agent_trajectory') {
               const summary = formatAgentTrajectory(event.data || {});
               setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: (event.data || {}).next_step || (event.data || {}).target || 'Agent 正在根据当前证据决定下一步…' }));
               appendActivity(summary);
             } else if (event.type === 'analysis_plan') {
-              const payload = event.data || {};
-              const steps = payload.steps || payload.logic_plan?.steps || [];
-              currentAnalysis = { ...currentAnalysis, analysisPlan: { ...payload, steps } };
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              currentAnalysis = reduced.analysis;
               setStreamAnalysisMap(prev => ({
                 ...prev,
-                [reqSessionId]: { ...(prev[reqSessionId] || {}), analysisPlan: { ...payload, steps } }
+                [reqSessionId]: currentAnalysis
               }));
             } else if (event.type === 'sources_discovered') {
-              const payload = event.data || {};
-              currentAnalysis = {
-                ...currentAnalysis,
-                runId: payload.run_id || currentAnalysis.runId,
-                sources: payload.sources || []
-              };
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              const { payload } = reduced;
+              currentAnalysis = reduced.analysis;
               setLoadingTextMap(prev => ({
                 ...prev,
                 [reqSessionId]: payload.message || '已找到相关数据，系统正在继续分析…'
@@ -1540,41 +1508,19 @@ export default function MainWorkspace({
                 }
                 : item));
             } else if (event.type === 'source_preview_ready') {
-              const payload = event.data || {};
-              const updatedSources = (currentAnalysis.sources || []).map(source =>
-                source.id === payload.source_id
-                  ? {
-                    ...source,
-                    preview_status: payload.preview_status,
-                    preview_artifact: payload.artifact || (payload.preview ? { preview: payload.preview } : null)
-                  }
-                  : source
-              );
-              currentAnalysis = { ...currentAnalysis, sources: updatedSources };
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              currentAnalysis = reduced.analysis;
               setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
               // A stable result card may already have been rendered while the
               // preview query was finishing. Keep that card's source snapshot
               // in sync, otherwise the delivered preview remains invisible.
               setMessages(current => current.map(item => item.id === streamMessageId
-                ? { ...item, analysis_sources: updatedSources }
+                ? { ...item, analysis_sources: currentAnalysis.sources }
                 : item));
             } else if (event.type === 'sources_verified') {
-              const payload = event.data || {};
-              const currentSources = currentAnalysis.sources || [];
-              const sourceIdentity = source => source.id || source.source_key || source.display_name;
-              const previousByIdentity = Object.fromEntries(currentSources.map(source => [sourceIdentity(source), source]));
-              const verifiedByIdentity = Object.fromEntries((payload.sources || []).map(source => [sourceIdentity(source), source]));
-              const reconciledCandidates = currentSources.map(source => {
-                const verified = verifiedByIdentity[sourceIdentity(source)];
-                return verified
-                  ? { ...source, ...verified, preview_artifact: source.preview_artifact || null }
-                  : { ...source, status: 'not_used' };
-              });
-              const newlyConfirmed = (payload.sources || [])
-                .filter(source => !previousByIdentity[sourceIdentity(source)])
-                .map(source => ({ ...source, preview_artifact: null }));
-              const verifiedSources = [...reconciledCandidates, ...newlyConfirmed];
-              currentAnalysis = { ...currentAnalysis, sources: verifiedSources };
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              const { payload } = reduced;
+              currentAnalysis = reduced.analysis;
               setLoadingTextMap(prev => ({
                 ...prev,
                 [reqSessionId]: payload.message || '已核对实际取数来源，正在整理结果…'
@@ -1584,26 +1530,14 @@ export default function MainWorkspace({
                 ? {
                   ...item,
                   message: payload.message || item.message,
-                  analysis_sources: verifiedSources,
+                  analysis_sources: currentAnalysis.sources,
                   query_tasks: currentQueryTasks
                 }
                 : item));
             } else if (event.type === 'subtask_result') {
-              const payload = event.data || {};
-              const stableSubtask = {
-                ...payload,
-                data: payload.data || payload.data_preview || [],
-                artifact_id: payload.artifact_id || payload.artifact_ref?.id,
-                artifact_data_state: payload.artifact_ref ? 'preview' : 'inline'
-              };
-              currentAnalysis = { ...currentAnalysis, subtasks: { ...currentAnalysis.subtasks, [payload.id]: stableSubtask } };
-              setStreamAnalysisMap(prev => ({
-                ...prev,
-                [reqSessionId]: {
-                  ...(prev[reqSessionId] || {}),
-                  subtasks: { ...((prev[reqSessionId] || {}).subtasks || {}), [payload.id]: stableSubtask }
-                }
-              }));
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              currentAnalysis = reduced.analysis;
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
               const subtaskItems = Object.values(currentAnalysis.subtasks || {}).sort((a, b) => Number(a.id) - Number(b.id));
               const stableComplexMessage = {
                 id: streamMessageId,
@@ -1626,18 +1560,11 @@ export default function MainWorkspace({
                 ? current.map(item => item.id === stableComplexMessage.id ? { ...item, ...stableComplexMessage } : item)
                 : [...current, stableComplexMessage]);
             } else if (event.type === 'data_ready') {
-              const payload = event.data || {};
-              const previewRows = payload.data || payload.data_preview || payload.artifact_ref?.preview || [];
-              const stableData = {
-                ...payload,
-                data: previewRows,
-                artifact_data_state: payload.artifact_ref ? 'preview' : 'inline'
-              };
-              currentAnalysis = { ...currentAnalysis, dataReady: stableData };
-              setStreamAnalysisMap(prev => ({
-                ...prev,
-                [reqSessionId]: { ...(prev[reqSessionId] || {}), dataReady: stableData }
-              }));
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              const { payload, resource: stableData } = reduced;
+              const previewRows = stableData.data;
+              currentAnalysis = reduced.analysis;
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
               const stableDataMessage = {
                 id: streamMessageId,
                 role: 'system',
@@ -1662,26 +1589,15 @@ export default function MainWorkspace({
                 ? current.map(item => item.id === stableDataMessage.id ? { ...item, ...stableDataMessage } : item)
                 : [...current, stableDataMessage]);
             } else if (event.type === 'analysis_decision') {
-              const payload = event.data || {};
-              currentAnalysis = { ...currentAnalysis, adaptiveDecision: payload };
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              const { payload } = reduced;
+              currentAnalysis = reduced.analysis;
               setLoadingTextMap(prev => ({ ...prev, [reqSessionId]: payload.message || '首批数据已观察完成，正在决定下一步…' }));
-              setStreamAnalysisMap(prev => ({
-                ...prev,
-                [reqSessionId]: { ...(prev[reqSessionId] || {}), adaptiveDecision: payload }
-              }));
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
             } else if (event.type === 'adaptive_result') {
-              const payload = event.data || {};
-              const stableAdaptiveResult = {
-                ...payload,
-                data: payload.data || payload.data_preview || payload.artifact_ref?.preview || [],
-                artifact_data_state: payload.artifact_ref ? 'preview' : 'inline'
-              };
-              const adaptiveResults = [...(currentAnalysis.adaptiveResults || []).filter(item => item.id !== payload.id), stableAdaptiveResult];
-              currentAnalysis = { ...currentAnalysis, adaptiveResults };
-              setStreamAnalysisMap(prev => ({
-                ...prev,
-                [reqSessionId]: { ...(prev[reqSessionId] || {}), adaptiveResults }
-              }));
+              const reduced = reduceAnalysisResource(currentAnalysis, event);
+              currentAnalysis = reduced.analysis;
+              setStreamAnalysisMap(prev => ({ ...prev, [reqSessionId]: currentAnalysis }));
             } else if (event.type === 'done') {
               doneReceived = true;
               currentQueryTasks = finishRunningQueryTasks(currentQueryTasks, false);
@@ -1779,6 +1695,17 @@ export default function MainWorkspace({
               if ((artifact_refs || []).length > 0) {
                 void requestAutomaticReport(finalSystemMessage, query);
               }
+              // Only completed, actionable answers request feedback.  Errors,
+              // user interruptions and clarification turns are deliberately
+              // excluded so they cannot become knowledge-base memories.
+              const shouldPromptFeedback = Boolean(String(replyMsg || '').trim())
+                && !data.error
+                && !data.interrupted
+                && context_resolution?.action !== 'clarify';
+              if (shouldPromptFeedback) {
+                setFeedbackPromptMsgId(streamMessageId);
+                setIsFeedbackPromptVisible(true);
+              }
               // 回答完成后异步生成会话标题（问题概述），不占用问答时间
               void summarizeSessionTitle(query, reqSessionId);
             } else if (event.type === 'error') {
@@ -1786,10 +1713,9 @@ export default function MainWorkspace({
               setQueryTaskMap(prev => ({ ...prev, [reqSessionId]: currentQueryTasks }));
               throw new Error(event.msg || '后端执行错误');
             }
-          } catch (parseErr) {
-            if (parseErr.message && !parseErr.message.includes('JSON')) {
-              throw parseErr;
-            }
+        } catch (parseErr) {
+          if (parseErr.message && !parseErr.message.includes('JSON')) {
+            throw parseErr;
           }
         }
       }
@@ -2229,16 +2155,34 @@ export default function MainWorkspace({
     setMessages(updatedMessages);
 
     try {
-      await axios.post(`${API_BASE}/api/answer_feedback`, {
+      const logicSteps = Array.isArray(systemMsg.logic_plan?.steps)
+        ? systemMsg.logic_plan.steps
+          .map(step => [step?.label, step?.detail].filter(Boolean).join('：'))
+          .filter(Boolean)
+          .join('；')
+        : '';
+      const feedbackResponse = await axios.post(`${API_BASE}/api/answer_feedback`, {
         username: currentUser?.username || 'default_user',
         query: userMsg.content || userMsg.message || '',
         answer: systemMsg.message || systemMsg.content || '',
         sql: systemMsg.sql || null,
         feedback_type: feedbackType,
-        feedback_reason: feedbackReason.trim() || null
+        feedback_reason: feedbackReason.trim() || null,
+        business_logic: logicSteps || systemMsg.logic_plan?.summary || systemMsg.query_summary || '',
+        result_summary: systemMsg.result_analysis?.summary || systemMsg.message || systemMsg.content || '',
+        analysis_run_id: systemMsg.analysis_run_id || null,
+        mode: systemMsg.mode || null
       });
       if (feedbackType === 'like') {
-        message.success('已点赞！系统将固化该正确逻辑。');
+        if (feedbackResponse.data?.knowledge_memory_saved === false) {
+          message.warning('已点赞，但知识库暂未写入成功，系统会保留本次反馈记录。');
+        } else if (feedbackResponse.data?.knowledge_memory_reused) {
+          message.success('已点赞，该业务知识已存在于知识库中。');
+        } else if (Number(feedbackResponse.data?.knowledge_item_count || 0) === 0) {
+          message.success('已点赞；本次未提炼出可长期复用的业务知识。');
+        } else {
+          message.success('已点赞，已将确认的业务知识和通用逻辑记入知识库。');
+        }
       } else if (isCancelDislike) {
         message.success('已取消点踩。');
       } else {
@@ -2263,6 +2207,31 @@ export default function MainWorkspace({
 
     setDislikeMsgId(systemMsgId);
     setDislikeReason(targetMsg?.feedback_reason || '');
+    setIsDislikeModalVisible(true);
+  };
+
+  const closeFeedbackPrompt = () => {
+    setIsFeedbackPromptVisible(false);
+    setFeedbackPromptMsgId(null);
+  };
+
+  const handlePromptLike = async () => {
+    if (!feedbackPromptMsgId) return;
+    setSubmittingFeedback(true);
+    try {
+      const success = await handleAnswerFeedback(feedbackPromptMsgId, 'like');
+      if (success) closeFeedbackPrompt();
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  };
+
+  const handlePromptDislike = () => {
+    if (!feedbackPromptMsgId) return;
+    const targetMsg = messages.find(msg => msg.id === feedbackPromptMsgId);
+    setDislikeMsgId(feedbackPromptMsgId);
+    setDislikeReason(targetMsg?.feedback_reason || '');
+    closeFeedbackPrompt();
     setIsDislikeModalVisible(true);
   };
 
@@ -3219,6 +3188,30 @@ export default function MainWorkspace({
 
         </div>
       </div>
+
+      <Modal
+        title="本次问答是否符合预期？"
+        open={isFeedbackPromptVisible}
+        onCancel={closeFeedbackPrompt}
+        footer={[
+          <Button key="later" onClick={closeFeedbackPrompt}>稍后再说</Button>,
+          <Button key="dislike" danger icon={<DislikeOutlined />} onClick={handlePromptDislike}>点踩</Button>,
+          <Button
+            key="like"
+            type="primary"
+            icon={<LikeOutlined />}
+            loading={submittingFeedback}
+            onClick={handlePromptLike}
+          >
+            点赞并记入知识库
+          </Button>
+        ]}
+        destroyOnClose
+      >
+        <div style={{ padding: '8px 0', color: '#475467', lineHeight: 1.7 }}>
+          点赞后，系统仅提炼可长期复用的业务知识与通用业务逻辑，不保存本次结果、明细或 SQL。
+        </div>
+      </Modal>
 
       <Modal
         title="请补充点踩原因"

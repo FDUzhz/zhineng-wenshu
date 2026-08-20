@@ -58,8 +58,8 @@ def test_single_rag_candidate_is_still_judged_by_llm():
     client.chat.completions.create.assert_called_once()
 
 
-def test_main_ask_pipeline_uses_llm_source_selection_not_fast_path():
-    """Regression guard: unit-tested selector must also be wired into /api/ask."""
+def test_main_ask_pipeline_wires_llm_and_fast_source_selection():
+    """Regression guard: 非简单问题走 LLM 精选；简单问题走确定性 fast 路径（省一次 LLM）。"""
     chat_path = Path(__file__).parents[1] / "routers" / "chat.py"
     tree = ast.parse(chat_path.read_text(encoding="utf-8"))
     ask_node = next(
@@ -70,8 +70,9 @@ def test_main_ask_pipeline_uses_llm_source_selection_not_fast_path():
         node.id for node in ast.walk(ask_node) if isinstance(node, ast.Name)
     }
 
-    assert "select_relevant_sources" in referenced_names
-    assert "select_relevant_sources_fast" not in referenced_names
+    assert "select_relevant_sources" in referenced_names       # LLM 精选仍在非简单路径使用
+    assert "select_relevant_sources_fast" in referenced_names   # 简单问题走确定性 fast 路径
+    assert "_run_simple_fast" in referenced_names               # fast 路径由启发式预筛把关
 
 
 def test_sql_cross_validation_replaces_semantic_guess_with_actual_tables():
