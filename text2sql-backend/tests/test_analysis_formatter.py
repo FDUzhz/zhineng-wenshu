@@ -45,3 +45,12 @@ def test_prompt_requires_structured_report_sections():
 
     for section in ("核心结论", "数据列表", "详细分析", "数据限制", "建议行动"):
         assert section in prompt
+
+
+def test_compact_prompt_limits_automatic_report_shape():
+    prompt, _ = build_analysis_prompt("分析销售", [{"sales": 10}], [], compact=True)
+
+    for section in ("核心结论", "关键发现", "限制与建议"):
+        assert section in prompt
+    assert "全文不超过 650 个中文字符" in prompt
+    assert "数据列表" not in prompt

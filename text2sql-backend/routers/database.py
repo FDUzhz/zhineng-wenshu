@@ -1006,6 +1006,8 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             saved_ids = {str(item.get("id")) for item in req.saved_llms if isinstance(item, dict) and item.get("id")}
             if settings.get("planner_llm_id") and settings["planner_llm_id"] not in saved_ids:
                 settings["planner_llm_id"] = ""
+            if settings.get("preview_semantic_llm_id") and settings["preview_semantic_llm_id"] not in saved_ids:
+                settings["preview_semantic_llm_id"] = ""
         if req.default_llm_id is not None:
             settings["default_llm_id"] = req.default_llm_id
         if req.planner_llm_id is not None:
@@ -1020,6 +1022,18 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             if planner_llm_id and planner_llm_id not in available_ids:
                 raise HTTPException(status_code=400, detail="规划器模型不在当前模型资产池中")
             settings["planner_llm_id"] = planner_llm_id
+        if req.preview_semantic_llm_id is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置样本语义模型")
+            preview_semantic_llm_id = str(req.preview_semantic_llm_id or "").strip()
+            available_ids = {
+                str(item.get("id"))
+                for item in settings.get("saved_llms", [])
+                if isinstance(item, dict) and item.get("id")
+            }
+            if preview_semantic_llm_id and preview_semantic_llm_id not in available_ids:
+                raise HTTPException(status_code=400, detail="样本语义模型不在当前模型资产池中")
+            settings["preview_semantic_llm_id"] = preview_semantic_llm_id
         if req.rag_ddl_top_k is not None:
             if current_user.get("role") != "admin":
                 raise HTTPException(status_code=403, detail="仅系统管理员可配置 DDL 召回数量")
@@ -1035,6 +1049,7 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             "analysis_auto_report_enabled",
             "analysis_templates_enabled",
             "analysis_llm_sql_review_enabled",
+            "analysis_source_preview_semantics_enabled",
         )
         provided_analysis_flags = {
             field: getattr(req, field)

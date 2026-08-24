@@ -100,14 +100,14 @@ export const reduceAnalysisResource = (analysis, event) => {
     const sourceIdentity = source => source.id || source.source_key || source.display_name;
     const currentSources = analysis.sources || [];
     const previous = Object.fromEntries(currentSources.map(source => [sourceIdentity(source), source]));
-    const verified = Object.fromEntries((payload.sources || []).map(source => [sourceIdentity(source), source]));
-    const sources = [
-      ...currentSources.map(source => verified[sourceIdentity(source)]
-        ? { ...source, ...verified[sourceIdentity(source)], preview_artifact: source.preview_artifact || null }
-        : { ...source, status: 'not_used' }),
-      ...(payload.sources || []).filter(source => !previous[sourceIdentity(source)])
-        .map(source => ({ ...source, preview_artifact: null }))
-    ];
+    // Once SQL has been validated, the user-facing source collection becomes
+    // the SQL-confirmed set. Candidates that were not used remain available in
+    // the durable execution audit, but no longer appear beside the answer.
+    const sources = (payload.sources || []).map(source => ({
+      ...(previous[sourceIdentity(source)] || {}),
+      ...source,
+      preview_artifact: previous[sourceIdentity(source)]?.preview_artifact || null
+    }));
     return { analysis: { ...analysis, sources }, payload };
   }
   if (event.type === 'subtask_result') {

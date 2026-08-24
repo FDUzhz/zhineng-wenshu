@@ -65,6 +65,8 @@ def get_default_tenant_settings():
         "saved_llms": env_llm_config["saved_llms"],
         "default_llm_id": env_llm_config["default_llm_id"],
         "planner_llm_id": "",                  # 复杂查询规划/拆解模型（空值时复用当前问答模型）
+        "preview_semantic_llm_id": "",          # 样本字段语义模型（空值时优先选 Flash，再回退规划模型）
+        "preview_semantic_timeout_sec": 25,       # 样本字段语义解析的独立超时预算
         "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
@@ -74,6 +76,9 @@ def get_default_tenant_settings():
         "analysis_adaptive_followup_enabled": True,
         "analysis_result_followup_enabled": True,  # 追问可直接处理上一轮结果，跳过重新取数
         "analysis_auto_report_enabled": True,
+        "analysis_report_timeout_sec": 45,       # 综合报告生成硬时限
+        "analysis_auto_report_max_tokens": 900,  # 自动报告优先低延迟精简输出
+        "analysis_manual_report_max_tokens": 1800,
         "analysis_templates_enabled": True,
         # The database validator and AST safety gate remain mandatory.  This
         # optional second LLM pass is useful for diagnostic environments but
@@ -81,6 +86,7 @@ def get_default_tenant_settings():
         "analysis_llm_sql_review_enabled": False,
         "analysis_event_persistence": True,
         "analysis_source_preview_for_analysts": True,
+        "analysis_source_preview_semantics_enabled": True,
         "analysis_artifact_retention_days": 30,
         "analysis_filter_max_date_range_days": 3660,
         "analysis_event_retention_days": 30,

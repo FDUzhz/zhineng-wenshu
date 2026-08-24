@@ -230,3 +230,42 @@ def sources_for_sql(candidates: list[dict], sql: str, dialect: str = "") -> list
         ),
         "usage": {**(candidate.get("usage") or {}), "sql_verified": True},
     } for candidate in candidates if str(candidate.get("source_key", "")).lower().split(".")[-1] in used]
+
+
+def actual_sources_for_sql(
+    candidates: list[dict],
+    sql: str,
+    dialect: str = "",
+    *,
+    can_view_physical: bool = False,
+) -> list[dict]:
+    """Return every physical table referenced by the validated SQL.
+
+    Prefer RAG-discovered metadata so the UI keeps meaningful table comments.
+    If SQL uses a table outside the discovery/selection set, synthesize a
+    confirmed source instead of allowing the completed answer to show no
+    provenance at all. Physical identifiers remain hidden from users without
+    schema permission.
+    """
+    used = tables_used_by_sql(sql, dialect)
+    confirmed = sources_for_sql(candidates, sql, dialect)
+    matched = {
+        str(source.get("source_key") or "").lower().split(".")[-1]
+        for source in confirmed
+    }
+    missing = sorted(used - matched)
+    for index, table_name in enumerate(missing, start=1):
+        confirmed.append({
+            "source_key": table_name,
+            "internal_physical_name": table_name,
+            "physical_name": table_name if can_view_physical else None,
+            "display_name": table_name if can_view_physical else f"实际取数来源 {index}",
+            "source_type": "table",
+            "reason": "SQL 生成与安全审查确认该来源实际参与本次取数。",
+            "matched_fields": [],
+            "confidence": 1.0,
+            "usage": {"selection": "sql_actual", "sql_verified": True},
+            "status": "confirmed",
+            "preview_status": "pending",
+        })
+    return confirmed

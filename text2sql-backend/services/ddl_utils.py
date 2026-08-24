@@ -56,7 +56,7 @@ def render_create_table_ddl(
 
     safe_table_comment = _safe_block_comment(table_comment)
     if safe_table_comment:
-        ddl += f"\n/* table comment: {safe_table_comment} */"
+        ddl += f"\n/* {safe_table_comment} */"
     return ddl + ";"
 
 

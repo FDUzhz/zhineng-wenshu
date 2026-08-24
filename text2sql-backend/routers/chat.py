@@ -169,6 +169,17 @@ def create_chat_completion_with_wall_timeout(client, request_kwargs: dict, timeo
         sql_generation.AsyncOpenAI = original_async_client
 
 router = APIRouter()
+report_logger = get_logger(component="report_generation")
+
+
+def _bounded_number(value, default, minimum, maximum, cast):
+    try:
+        parsed = cast(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(minimum, min(parsed, maximum))
+
+
 @router.post("/api/ask")
 async def ask_database(request: AskRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """Start the answer workflow; HTTP routing remains intentionally thin."""
@@ -286,7 +297,24 @@ def _prepare_analysis_context(request: AnalyzeRequest, current_user: dict, db: S
         target_llm = next((llm for llm in saved_llms if llm["id"] == default_id), None)
     if not target_llm:
         raise HTTPException(status_code=400, detail="未配置可用大模型")
-    client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+    report_timeout_sec = _bounded_number(
+        tenant_settings.get("analysis_report_timeout_sec"), 45.0, 10.0, 120.0, float
+    )
+    max_tokens_key = (
+        "analysis_auto_report_max_tokens"
+        if request.automatic
+        else "analysis_manual_report_max_tokens"
+    )
+    default_max_tokens = 900 if request.automatic else 1800
+    report_max_tokens = _bounded_number(
+        tenant_settings.get(max_tokens_key), default_max_tokens, 300, 4000, int
+    )
+    client = OpenAI(
+        api_key=target_llm["api_key"],
+        base_url=target_llm["base_url"],
+        timeout=report_timeout_sec,
+        max_retries=0,
+    )
 
     username = str(current_user.get("username") or current_user.get("sub") or "")
     owned_run = None
@@ -322,8 +350,25 @@ def _prepare_analysis_context(request: AnalyzeRequest, current_user: dict, db: S
             } for index, artifact in enumerate(owned_artifacts)]
     if not analysis_data and not analysis_sub_results:
         raise HTTPException(status_code=400, detail="没有可供分析的数据结果")
-    prompt, input_summary = build_analysis_prompt(request.query, analysis_data, analysis_sub_results)
-    return client, target_llm, owned_run, owned_artifacts, prompt, input_summary
+    prompt, input_summary = build_analysis_prompt(
+        request.query,
+        analysis_data,
+        analysis_sub_results,
+        compact=bool(request.automatic),
+    )
+    generation_options = {
+        "timeout_sec": report_timeout_sec,
+        "max_tokens": report_max_tokens,
+    }
+    return (
+        client,
+        target_llm,
+        owned_run,
+        owned_artifacts,
+        prompt,
+        input_summary,
+        generation_options,
+    )
 
 
 def _persist_analysis_report(
@@ -433,16 +478,34 @@ async def analyze_data(request: AnalyzeRequest, current_user: dict = Depends(get
 
     与 ask 端点的区别：不生成 SQL，直接使用已有数据进行自然语言分析。
     """
-    client, target_llm, owned_run, owned_artifacts, prompt, input_summary = _prepare_analysis_context(
-        request, current_user, db
-    )
+    (
+        client,
+        target_llm,
+        owned_run,
+        owned_artifacts,
+        prompt,
+        input_summary,
+        generation_options,
+    ) = _prepare_analysis_context(request, current_user, db)
+    generation_started = time.monotonic()
     resp = await asyncio.to_thread(
         client.chat.completions.create,
         model=target_llm["model"],
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
+        temperature=0.2 if request.automatic else 0.3,
+        max_tokens=generation_options["max_tokens"],
     )
     analysis = (resp.choices[0].message.content or "").strip()
+    report_logger.info(
+        "analysis_report_generated",
+        run_id=request.analysis_run_id,
+        model=target_llm["model"],
+        automatic=bool(request.automatic),
+        elapsed_ms=round((time.monotonic() - generation_started) * 1000),
+        prompt_chars=len(prompt),
+        response_chars=len(analysis),
+        max_tokens=generation_options["max_tokens"],
+    )
     token_usage = extract_llm_token_usage(resp, prompt, analysis, target_llm["model"])
     report = _persist_analysis_report(
         db, owned_run, owned_artifacts, analysis, input_summary,
@@ -475,28 +538,49 @@ async def analyze_data_stream(
     db: Session = Depends(get_db),
 ):
     """Stream report deltas while preserving the same grounded final report contract."""
-    client, target_llm, owned_run, owned_artifacts, prompt, input_summary = _prepare_analysis_context(
-        request, current_user, db
-    )
-    event_loop = asyncio.get_running_loop()
+    (
+        _client,
+        target_llm,
+        owned_run,
+        owned_artifacts,
+        prompt,
+        input_summary,
+        generation_options,
+    ) = _prepare_analysis_context(request, current_user, db)
     delta_queue: asyncio.Queue = asyncio.Queue()
 
-    def produce_deltas():
+    async def produce_deltas():
         try:
-            response_stream = client.chat.completions.create(
+            async with AsyncOpenAI(
+                api_key=target_llm["api_key"],
+                base_url=target_llm["base_url"],
+                timeout=generation_options["timeout_sec"],
+                max_retries=0,
+            ) as async_client:
+                response_stream = await async_client.chat.completions.create(
+                    model=target_llm["model"],
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2 if request.automatic else 0.3,
+                    max_tokens=generation_options["max_tokens"],
+                    stream=True,
+                )
+                async for chunk in response_stream:
+                    choices = getattr(chunk, "choices", None) or []
+                    delta = getattr(choices[0].delta, "content", None) if choices else None
+                    if delta:
+                        delta_queue.put_nowait(("delta", delta))
+            delta_queue.put_nowait(("done", None))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            report_logger.warning(
+                "analysis_report_generation_failed",
+                run_id=request.analysis_run_id,
                 model=target_llm["model"],
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                stream=True,
+                error_type=type(exc).__name__,
+                error=str(exc)[:500],
             )
-            for chunk in response_stream:
-                choices = getattr(chunk, "choices", None) or []
-                delta = getattr(choices[0].delta, "content", None) if choices else None
-                if delta:
-                    event_loop.call_soon_threadsafe(delta_queue.put_nowait, ("delta", delta))
-            event_loop.call_soon_threadsafe(delta_queue.put_nowait, ("done", None))
-        except Exception:
-            event_loop.call_soon_threadsafe(delta_queue.put_nowait, ("error", None))
+            delta_queue.put_nowait(("error", None))
 
     async def event_stream():
         seq = 0
@@ -510,46 +594,94 @@ async def analyze_data_stream(
             "id": "report_generation", "status": "running",
             "message": "Agent 正在核对数据并生成报告…", "detail": {},
         })
-        worker = asyncio.create_task(asyncio.to_thread(produce_deltas))
+        generation_started = time.monotonic()
+        deadline = generation_started + generation_options["timeout_sec"]
+        first_delta_ms = None
+        report_logger.info(
+            "analysis_report_generation_started",
+            run_id=request.analysis_run_id,
+            model=target_llm["model"],
+            automatic=bool(request.automatic),
+            prompt_chars=len(prompt),
+            max_tokens=generation_options["max_tokens"],
+            timeout_sec=generation_options["timeout_sec"],
+        )
+        worker = asyncio.create_task(produce_deltas())
         parts = []
-        while True:
-            try:
-                event_type, payload = await asyncio.wait_for(delta_queue.get(), timeout=10)
-            except asyncio.TimeoutError:
-                yield emit("heartbeat", {"message": "Agent 仍在核对数据，报告生成中…"})
-                continue
-            if event_type == "delta":
-                parts.append(payload)
-                yield emit("delta", {"channel": "report", "delta": payload})
-                continue
-            if event_type == "error":
-                yield emit("terminal", {"status": "failed", "message": "报告生成暂未完成，数据结果不受影响。"})
+        try:
+            while True:
+                remaining_sec = deadline - time.monotonic()
+                if remaining_sec <= 0:
+                    report_logger.warning(
+                        "analysis_report_generation_timed_out",
+                        run_id=request.analysis_run_id,
+                        model=target_llm["model"],
+                        timeout_sec=generation_options["timeout_sec"],
+                        response_chars=sum(len(part) for part in parts),
+                    )
+                    yield emit("terminal", {
+                        "status": "failed",
+                        "message": f"报告生成超过 {generation_options['timeout_sec']:g} 秒，已停止等待，数据结果不受影响。",
+                    })
+                    break
+                try:
+                    event_type, payload = await asyncio.wait_for(
+                        delta_queue.get(), timeout=min(10, remaining_sec)
+                    )
+                except asyncio.TimeoutError:
+                    if time.monotonic() >= deadline:
+                        continue
+                    yield emit("heartbeat", {"message": "Agent 仍在核对数据，报告生成中…"})
+                    continue
+                if event_type == "delta":
+                    if first_delta_ms is None:
+                        first_delta_ms = round((time.monotonic() - generation_started) * 1000)
+                    parts.append(payload)
+                    yield emit("delta", {"channel": "report", "delta": payload})
+                    continue
+                if event_type == "error":
+                    yield emit("terminal", {"status": "failed", "message": "报告生成暂未完成，数据结果不受影响。"})
+                    break
+                analysis = "".join(parts).strip()
+                if not analysis:
+                    yield emit("terminal", {"status": "failed", "message": "报告未生成有效内容，数据结果不受影响。"})
+                    break
+                report = _persist_analysis_report(
+                    db, owned_run, owned_artifacts, analysis, input_summary,
+                    target_llm["model"], request.automatic,
+                )
+                prompt_tokens = get_token_count(prompt, target_llm["model"])
+                completion_tokens = get_token_count(analysis, target_llm["model"])
+                elapsed_ms = round((time.monotonic() - generation_started) * 1000)
+                report_logger.info(
+                    "analysis_report_generated",
+                    run_id=request.analysis_run_id,
+                    model=target_llm["model"],
+                    automatic=bool(request.automatic),
+                    elapsed_ms=elapsed_ms,
+                    first_delta_ms=first_delta_ms,
+                    prompt_chars=len(prompt),
+                    response_chars=len(analysis),
+                    max_tokens=generation_options["max_tokens"],
+                )
+                done_payload = {
+                        "analysis": analysis,
+                        "actual_model": target_llm["model"],
+                        "report_id": report.id if report else None,
+                        "report_verification": report.verification if report else None,
+                        "report_claims": report.claims if report else [],
+                        "token_usage": {
+                            "prompt": prompt_tokens,
+                            "completion": completion_tokens,
+                            "total": prompt_tokens + completion_tokens,
+                        },
+                }
+                yield emit("terminal", {"status": "completed", "result": done_payload})
                 break
-            analysis = "".join(parts).strip()
-            if not analysis:
-                yield emit("terminal", {"status": "failed", "message": "报告未生成有效内容，数据结果不受影响。"})
-                break
-            report = _persist_analysis_report(
-                db, owned_run, owned_artifacts, analysis, input_summary,
-                target_llm["model"], request.automatic,
-            )
-            prompt_tokens = get_token_count(prompt, target_llm["model"])
-            completion_tokens = get_token_count(analysis, target_llm["model"])
-            done_payload = {
-                    "analysis": analysis,
-                    "actual_model": target_llm["model"],
-                    "report_id": report.id if report else None,
-                    "report_verification": report.verification if report else None,
-                    "report_claims": report.claims if report else [],
-                    "token_usage": {
-                        "prompt": prompt_tokens,
-                        "completion": completion_tokens,
-                        "total": prompt_tokens + completion_tokens,
-                    },
-            }
-            yield emit("terminal", {"status": "completed", "result": done_payload})
-            break
-        await worker
+        finally:
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     return StreamingResponse(
         event_stream(),

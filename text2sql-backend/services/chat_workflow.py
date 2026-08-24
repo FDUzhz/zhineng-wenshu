@@ -5,7 +5,9 @@ SQL 生成本身由 services.sql_generation 承担；将来可在此接入非 SQ
 """
 
 import asyncio
+from collections import OrderedDict
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -48,10 +50,10 @@ from services.analysis.source_preview import (
     source_preview_column_labels,
 )
 from services.analysis.source_selection import (
+    actual_sources_for_sql,
     enrich_source_candidates,
     select_relevant_sources,
     select_relevant_sources_fast,
-    sources_for_sql,
 )
 from services.context_gate import compact_history_for_context_gate, resolve_conversational_query
 from services.query_context import QueryContext, QueryTrace, RetrievedContext
@@ -118,6 +120,234 @@ from services.chat_support import (
 
 
 logger = get_logger(component="chat_workflow")
+
+
+PREVIEW_SEMANTIC_MIN_CONFIDENCE = 0.9
+PREVIEW_SEMANTIC_MAX_DISTINCT_VALUES = 12
+PREVIEW_SEMANTIC_CACHE_SIZE = 256
+PREVIEW_SEMANTIC_PROMPT_VERSION = "annotation-grounded-v2"
+_preview_semantic_cache: OrderedDict[str, dict] = OrderedDict()
+_preview_semantic_cache_lock = Lock()
+
+
+def _preview_value_key(value) -> str:
+    """Return the stable string key used by LLM-produced display mappings."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _preview_distinct_values(rows: list[dict], fields: list[str]) -> dict[str, list[dict]]:
+    """Build bounded low-cardinality samples without exposing complete rows."""
+    result = {}
+    for field in fields:
+        counts = {}
+        original_values = {}
+        overflow = False
+        for row in rows or []:
+            value = row.get(field)
+            if value is None:
+                continue
+            key = _preview_value_key(value)
+            counts[key] = counts.get(key, 0) + 1
+            original_values.setdefault(key, value)
+            if len(counts) > PREVIEW_SEMANTIC_MAX_DISTINCT_VALUES:
+                overflow = True
+                break
+        if counts and not overflow:
+            result[field] = [
+                {"value": original_values[key], "count": count}
+                for key, count in counts.items()
+            ]
+    return result
+
+
+def _extract_preview_semantic_json(content: str) -> dict:
+    text = str(content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        return {}
+    try:
+        payload = json.loads(match.group())
+        return payload if isinstance(payload, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _validate_preview_semantics(
+    payload: dict,
+    columns: list[dict],
+    distinct_values: dict[str, list[dict]],
+) -> dict[str, dict]:
+    """Accept only high-confidence mappings grounded in observed source values."""
+    columns_by_field = {
+        str(column.get("field") or ""): column
+        for column in columns
+        if column.get("field")
+    }
+    allowed_fields = set(columns_by_field)
+    used_labels = set()
+    semantics = {}
+    for item in payload.get("columns") or []:
+        if not isinstance(item, dict):
+            continue
+        field = str(item.get("field") or "")
+        if field not in allowed_fields or field not in distinct_values:
+            continue
+        try:
+            confidence = float(item.get("confidence") or 0)
+        except (TypeError, ValueError):
+            continue
+        if confidence < PREVIEW_SEMANTIC_MIN_CONFIDENCE or item.get("semantic_type") != "enum":
+            continue
+        raw_mapping = item.get("value_labels")
+        if not isinstance(raw_mapping, dict) or not 1 <= len(raw_mapping) <= 20:
+            continue
+        observed = {_preview_value_key(entry.get("value")) for entry in distinct_values[field]}
+        value_labels = {
+            _preview_value_key(raw): str(label).strip()[:80]
+            for raw, label in raw_mapping.items()
+            if _preview_value_key(raw) in observed and str(label or "").strip()
+        }
+        # A partial mapping may silently misrepresent an enum. Keep raw values
+        # unless every non-null value seen in the bounded preview is explained.
+        if not observed or not observed.issubset(value_labels):
+            continue
+        display_name = str(item.get("display_name") or "").strip()[:80]
+        source_comment = str(columns_by_field[field].get("comment") or "").strip()
+        # The display label must be copied from the source annotation. This
+        # rejects model-generated names such as `IsDelete` when the annotation
+        # explicitly calls the field `软删除`.
+        if (
+            not display_name
+            or display_name not in source_comment
+            or any(label not in source_comment for label in value_labels.values())
+            or display_name in used_labels
+        ):
+            continue
+        used_labels.add(display_name)
+        semantics[field] = {
+            "display_name": display_name,
+            "semantic_type": "enum",
+            "value_labels": value_labels,
+            "confidence": confidence,
+        }
+    return semantics
+
+
+def _apply_preview_semantics(
+    rows: list[dict],
+    base_labels: dict[str, str],
+    semantics: dict[str, dict],
+) -> list[dict]:
+    """Apply validated display metadata while leaving database values untouched."""
+    labels = dict(base_labels or {})
+    used_labels = set(labels.values())
+    for field, semantic in semantics.items():
+        display_name = semantic.get("display_name")
+        old_label = labels.get(field, field)
+        if display_name and (display_name == old_label or display_name not in used_labels):
+            used_labels.discard(old_label)
+            labels[field] = display_name
+            used_labels.add(display_name)
+
+    display_rows = []
+    for row in rows or []:
+        display_row = {}
+        for field, value in row.items():
+            semantic = semantics.get(field) or {}
+            mapped = (semantic.get("value_labels") or {}).get(_preview_value_key(value), value)
+            display_row[labels.get(field, field)] = mapped
+        display_rows.append(display_row)
+    return display_rows
+
+
+def _infer_preview_semantics(
+    client: OpenAI,
+    model: str,
+    columns: list[dict],
+    rows: list[dict],
+    cache_scope: str,
+) -> tuple[dict[str, dict], object | None, str, str]:
+    """Use one lightweight structured call to enrich a table preview."""
+    fields = [str(column.get("field") or "") for column in columns if column.get("field")]
+    distinct_values = _preview_distinct_values(rows, fields)
+    eligible_columns = [
+        column for column in columns
+        if column.get("field") in distinct_values and str(column.get("comment") or "").strip()
+    ]
+    if not eligible_columns:
+        return {}, None, "", ""
+    input_payload = {
+        "columns": [
+            {
+                "field": column.get("field"),
+                "data_type": column.get("data_type") or "",
+                "comment": column.get("comment") or "",
+                "observed_values": distinct_values.get(column.get("field"), []),
+            }
+            for column in eligible_columns
+        ]
+    }
+    cache_material = json.dumps(
+        {
+            "scope": cache_scope,
+            "model": model,
+            "prompt_version": PREVIEW_SEMANTIC_PROMPT_VERSION,
+            "input": input_payload,
+        },
+        ensure_ascii=False, sort_keys=True, default=str,
+    )
+    cache_key = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()
+    with _preview_semantic_cache_lock:
+        cached = _preview_semantic_cache.get(cache_key)
+        if cached is not None:
+            _preview_semantic_cache.move_to_end(cache_key)
+            return cached, None, "", ""
+
+    prompt = f"""
+你是企业数据探查中的“字段语义解析器”。请从字段元数据中提取明确定义的枚举值显示含义。
+
+字段元数据与低基数样本：
+{json.dumps(input_payload, ensure_ascii=False, default=str)}
+
+要求：
+1. 只处理注释或数据字典中已明确说明的枚举；不得根据字段名、常识或惯例猜测。
+2. display_name 必须原样摘录自 comment 中定义该字段的标签原文，禁止翻译、改写、英文化或使用 field 代替。
+3. display_name 只包含标签本身，不包含枚举值、分隔符或枚举说明。
+4. value_labels 的键必须对应 observed_values 中的真实值，值必须摘录自 comment 中对该枚举值的含义；禁止创造值或含义。
+5. 不确定、注释不充分或仅有字段名暗示时，不要输出该字段。
+6. confidence 只有在注释明确给出映射时才能大于等于 0.9。
+
+只输出 JSON 对象，结构为：
+- columns: 枚举字段数组
+- columns[].field: 输入中的字段名原文
+- columns[].display_name: comment 中的字段标签原文
+- columns[].semantic_type: 固定为 enum
+- columns[].value_labels: observed_values 到 comment 中枚举含义的完整映射
+- columns[].confidence: 0 到 1 的数值
+没有可靠枚举时输出 {{"columns":[]}}。
+""".strip()
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.0,
+        max_tokens=600,
+    )
+    content = str(response.choices[0].message.content or "")
+    semantics = _validate_preview_semantics(
+        _extract_preview_semantic_json(content), eligible_columns, distinct_values
+    )
+    with _preview_semantic_cache_lock:
+        _preview_semantic_cache[cache_key] = semantics
+        _preview_semantic_cache.move_to_end(cache_key)
+        while len(_preview_semantic_cache) > PREVIEW_SEMANTIC_CACHE_SIZE:
+            _preview_semantic_cache.popitem(last=False)
+    return semantics, response, prompt, content
 
 
 async def run_ask_workflow(request, current_user: dict, db: Session):
@@ -450,6 +680,36 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 timeout=llm_timeout_sec,
                 max_retries=llm_max_retries,
             )
+        )
+        preview_semantic_llm_id = str(tenant_settings.get("preview_semantic_llm_id") or "").strip()
+        preview_semantic_llm = next(
+            (llm for llm in saved_llms if llm.get("id") == preview_semantic_llm_id), None
+        )
+        if not preview_semantic_llm:
+            # Prefer an explicitly configured Flash-class asset for this
+            # short structured extraction; otherwise reuse the planner model.
+            preview_semantic_llm = next(
+                (llm for llm in saved_llms if "flash" in str(llm.get("model") or "").lower()),
+                planner_llm,
+            )
+        preview_semantic_timeout_sec = max(
+            8.0,
+            min(float(tenant_settings.get("preview_semantic_timeout_sec", 25)), 60.0),
+        )
+        preview_semantic_client = (
+            new_client
+            if preview_semantic_llm is target_llm
+            else planner_client
+            if preview_semantic_llm is planner_llm
+            else OpenAI(
+                api_key=preview_semantic_llm["api_key"],
+                base_url=preview_semantic_llm["base_url"],
+                timeout=min(llm_timeout_sec, preview_semantic_timeout_sec),
+                max_retries=0,
+            )
+        )
+        preview_semantics_enabled = bool(
+            tenant_settings.get("analysis_source_preview_semantics_enabled", True)
         )
 
         # ---- 恢复/校验活跃数据源 ----
@@ -1104,18 +1364,11 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                     task = asyncio.create_task(prepare_source_preview(candidate, public_source))
                     pending_source_previews.append((task, str(public_source.get("id") or ""), source_key))
                 source_selection_state["previewed_keys"] = previewed_keys
-                _selected_names = _join_preview(
-                    [str(s.get("display_name") or s.get("source_key")) for s in pub_sources]
-                )
                 await emit_analysis_event("sources_discovered", {
                     "run_id": request.analysis_run_id,
                     "sources": pub_sources,
                     "non_blocking": True,
-                    "message": (
-                        f"LLM 已从 {len(all_source_candidates)} 个 RAG 候选中精选 {len(pub_sources)} 个交集来源"
-                        f"{f'：{_selected_names}' if _selected_names else ''}。"
-                        "SQL 生成后，将按「最终展示来源 = RAG 召回 ∩ LLM 精选 ∩ SQL 实际使用」再取一次交集确认。"
-                    ),
+                    "message": f"已找到 {len(pub_sources)} 个可能相关的数据来源，正在读取脱敏样本并核对实际用途。",
                 })
 
                 mark_run_status(
@@ -1201,10 +1454,12 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         request.analysis_run_id,
                         lambda: is_run_interrupted(request.analysis_run_id, tenant_id, username),
                     )
-                    preview_rows = mask_source_preview_rows(
+                    raw_preview_rows = mask_source_preview_rows(
                         dataframe_to_json_records(df_preview),
                         can_view_sensitive="view_sensitive_preview" in role_policies,
                     )
+                    column_labels = {column: column for column in spec.selected_columns}
+                    describe_records = []
                     describe_sql = build_source_preview_describe_sql(physical_name, active_db_type)
                     if describe_sql:
                         try:
@@ -1217,11 +1472,9 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                                 request.analysis_run_id,
                                 lambda: is_run_interrupted(request.analysis_run_id, tenant_id, username),
                             )
-                            preview_rows = label_source_preview_rows(
-                                preview_rows,
-                                source_preview_column_labels(
-                                    dataframe_to_json_records(describe_df), spec.selected_columns
-                                ),
+                            describe_records = dataframe_to_json_records(describe_df)
+                            column_labels = source_preview_column_labels(
+                                describe_records, spec.selected_columns
                             )
                         except Exception as describe_error:
                             logger.info(
@@ -1229,6 +1482,81 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                                 source_id=source_id,
                                 error_type=type(describe_error).__name__,
                             )
+                    describe_by_field = {
+                        str(item.get("name")): item for item in describe_records if item.get("name")
+                    }
+                    semantic_columns = [{
+                        "field": field,
+                        "data_type": str(describe_by_field.get(field, {}).get("type") or ""),
+                        "comment": str(describe_by_field.get(field, {}).get("comment") or ""),
+                    } for field in spec.selected_columns]
+                    preview_semantics = {}
+                    if preview_semantics_enabled and raw_preview_rows:
+                        try:
+                            (
+                                preview_semantics,
+                                semantic_response,
+                                semantic_prompt,
+                                semantic_content,
+                            ) = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    _infer_preview_semantics,
+                                    preview_semantic_client,
+                                    preview_semantic_llm["model"],
+                                    semantic_columns,
+                                    raw_preview_rows,
+                                    f"{tenant_id}:{active_db_name}:{physical_name}",
+                                ),
+                                timeout=min(
+                                    preview_semantic_timeout_sec + 1.0,
+                                    max(8.0, llm_timeout_sec),
+                                ),
+                            )
+                            if semantic_response is not None:
+                                add_token_usage(
+                                    request_token_usage,
+                                    extract_llm_token_usage(
+                                        semantic_response,
+                                        semantic_prompt,
+                                        semantic_content,
+                                        preview_semantic_llm["model"],
+                                    ),
+                                )
+                            if preview_semantics:
+                                query_trace.add("source_preview_semantics_ready", {
+                                    "source_id": source_id,
+                                    "column_count": len(preview_semantics),
+                                    "fields": list(preview_semantics),
+                                    "model": preview_semantic_llm["model"],
+                                })
+                                logger.info(
+                                    "source_preview_semantics_ready",
+                                    source_id=source_id,
+                                    model=preview_semantic_llm["model"],
+                                    column_count=len(preview_semantics),
+                                )
+                            elif semantic_response is not None:
+                                logger.info(
+                                    "source_preview_semantics_skipped",
+                                    source_id=source_id,
+                                    model=preview_semantic_llm["model"],
+                                    reason="no_high_confidence_complete_mapping",
+                                )
+                        except Exception as semantic_error:
+                            # Semantic enrichment is presentation-only. A slow,
+                            # unavailable or malformed model response must never
+                            # delay or fail the safe source preview itself.
+                            logger.info(
+                                "source_preview_semantics_unavailable",
+                                source_id=source_id,
+                                model=preview_semantic_llm.get("model"),
+                                error_type=type(semantic_error).__name__,
+                            )
+                    preview_rows = _apply_preview_semantics(
+                        raw_preview_rows, column_labels, preview_semantics
+                    ) if preview_semantics else label_source_preview_rows(
+                        raw_preview_rows, column_labels
+                    )
                     artifact = record_artifact(
                         request.analysis_run_id,
                         tenant_id,
@@ -1237,7 +1565,11 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         data=preview_rows,
                         artifact_type="source_preview",
                         query_sql=spec.sql,
-                        source_snapshot={"source_id": source_id, "preview": True},
+                        source_snapshot={
+                            "source_id": source_id,
+                            "preview": True,
+                            "display_semantics": preview_semantics,
+                        },
                     )
                     if artifact:
                         mark_source_preview(
@@ -1292,6 +1624,58 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         error=str(preview_error)[:500],
                         elapsed_ms=elapsed_ms,
                     )
+
+            async def verify_and_publish_actual_sources(sql_statements: list[str]) -> list[dict]:
+                """Replace semantic candidates with the validated SQL table set."""
+                if source_selection_task is not None:
+                    await asyncio.gather(source_selection_task, return_exceptions=True)
+
+                confirmed_candidates = []
+                confirmed_keys = set()
+                for statement in sql_statements:
+                    if not str(statement or "").strip():
+                        continue
+                    for candidate in actual_sources_for_sql(
+                        all_source_candidates,
+                        statement,
+                        active_db_type,
+                        can_view_physical=can_view_sql_payload,
+                    ):
+                        source_key = str(candidate.get("source_key") or "").lower().split(".")[-1]
+                        if not source_key or source_key in confirmed_keys:
+                            continue
+                        confirmed_keys.add(source_key)
+                        confirmed_candidates.append(candidate)
+
+                for preview_task, _, preview_key in pending_source_previews:
+                    normalized_preview_key = str(preview_key or "").lower().split(".")[-1]
+                    if normalized_preview_key not in confirmed_keys and not preview_task.done():
+                        preview_task.cancel()
+
+                confirmed_public_sources = reconcile_sources(
+                    request.analysis_run_id,
+                    tenant_id,
+                    username,
+                    confirmed_candidates,
+                )
+                await emit_analysis_event("sources_verified", {
+                    "sources": confirmed_public_sources,
+                    "message": f"已确认 {len(confirmed_public_sources)} 个实际取数来源，未被查询使用的候选来源已移除。",
+                })
+
+                previewed_source_keys = source_selection_state.get("previewed_keys") or set()
+                normalized_previewed_keys = {
+                    str(key or "").lower().split(".")[-1] for key in previewed_source_keys
+                }
+                for candidate, public_source in zip(confirmed_candidates, confirmed_public_sources):
+                    source_key = str(candidate.get("source_key") or "").lower().split(".")[-1]
+                    if source_key in normalized_previewed_keys or not can_preview_sources:
+                        continue
+                    normalized_previewed_keys.add(source_key)
+                    task = asyncio.create_task(prepare_source_preview(candidate, public_source))
+                    pending_source_previews.append((task, str(public_source.get("id") or ""), source_key))
+                source_selection_state["previewed_keys"] = normalized_previewed_keys
+                return confirmed_public_sources
 
             # 来源预览与 PLANNING 状态已由后台任务 _run_source_selection_in_background 负责，
             # 主流程这里不再串行等待来源精选。
@@ -1424,6 +1808,16 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                     if complex_result.get("mode") == "complex":
                         sub_results = complex_result["sub_results"]
                         print(f"[Complex] 管线完成，返回 {len(sub_results)} 个子结果")
+
+                        confirmed_public_sources = await verify_and_publish_actual_sources(
+                            [result.sql for result in sub_results if result.sql]
+                        )
+                        await emit_agent_trajectory(
+                            "核对多维度查询的实际取数来源",
+                            f"已从各子任务最终 SQL 中合并去重，确认 {len(confirmed_public_sources)} 个实际取数来源。",
+                            "完成态只保留各子任务 SQL 真正引用的表，并自动补建精选集合之外的实际表。",
+                            "展示已确认来源和已就绪的查询结果。",
+                        )
 
                         success_count = sum(1 for r in sub_results if not r.error)
                         fail_count = sum(1 for r in sub_results if r.error)
@@ -1742,47 +2136,16 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             # 来源精选已与 SQL 生成并行完成，此处取回其结果。
             if source_selection_task is not None:
                 await asyncio.gather(source_selection_task, return_exceptions=True)
-            source_candidates = source_selection_state.get("candidates") or []
-            previewed_source_keys = source_selection_state.get("previewed_keys") or set()
-
-            # 三重交集确认最终来源：
-            #   RAG 召回（候选全量）∩ LLM 精选（只从 RAG 候选中过滤，即交集子集）
-            #   → SQL 实际使用的表再次与上述交集取交集。
-            # 因此这里基于 LLM 精选结果（而非 RAG 全量候选）做 SQL 交叉验证，
-            # 保证最终展示的来源始终落在三重交集内；RAG 召回但未被 LLM 精选、
-            # 或 LLM 精选但 SQL 未实际使用的表，都不会被标成“已确认来源”。
-            confirmed_candidates = sources_for_sql(source_candidates, safe_sql, active_db_type)
-            confirmed_keys = {str(item.get("source_key") or "").lower() for item in confirmed_candidates}
-            for preview_task, _, preview_key in pending_source_previews:
-                if preview_key not in confirmed_keys and not preview_task.done():
-                    preview_task.cancel()
-            confirmed_public_sources = reconcile_sources(
-                request.analysis_run_id,
-                tenant_id,
-                username,
-                confirmed_candidates,
-            )
+            # 完成态来源以最终通过校验的 SQL 为唯一事实来源。
+            # RAG/LLM 精选只负责前期推荐和样本预览；即使 SQL 引用了
+            # 精选集合之外的表，也要补建为已确认来源，避免结果完成后来源消失。
+            confirmed_public_sources = await verify_and_publish_actual_sources([safe_sql])
             await emit_agent_trajectory(
                 "核对候选来源是否实际参与取数",
-                f"SQL 引用的表与“RAG 召回 ∩ LLM 精选”交集取交集后，确认 {len(confirmed_public_sources)} 个实际取数来源。",
-                "最终展示的来源 = RAG 召回 ∩ LLM 精选 ∩ SQL 实际使用；RAG 召回但未精选、或精选但 SQL 未使用的表不视为已确认来源。",
+                f"从最终 SQL 提取实际表名后，确认 {len(confirmed_public_sources)} 个实际取数来源。",
+                "最终展示的来源以 SQL 实际引用为准；候选中未使用的来源移除，SQL 新引用的表自动补建。",
                 "先向用户交付可查看的查询结果，再决定是否需要补充核验。",
             )
-            await emit_analysis_event("sources_verified", {
-                "sources": confirmed_public_sources,
-                "message": (
-                    f"来源已三重交集确认：RAG 召回 {len(all_source_candidates)} 个 → LLM 精选 {len(source_candidates)} 个 "
-                    f"→ SQL 实际取数 {len(confirmed_public_sources)} 个："
-                    f"{'、'.join(str(s.get('display_name') or s.get('source_key')) for s in confirmed_public_sources[:5]) or '无'}。"
-                ),
-            })
-            for candidate, public_source in zip(confirmed_candidates, confirmed_public_sources):
-                source_key = str(candidate.get("source_key") or "").lower()
-                if source_key in previewed_source_keys or not can_preview_sources:
-                    continue
-                previewed_source_keys.add(source_key)
-                task = asyncio.create_task(prepare_source_preview(candidate, public_source))
-                pending_source_previews.append((task, str(public_source.get("id") or ""), source_key))
 
             # Data is real and has completed the full SQL safety/review/execute
             # pipeline at this point.  Send it before the optional presentation
@@ -2047,11 +2410,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         await emit_task(
             "formatting",
             "done",
-            (
-                f"结果整理完成：{_fmt_rows} 行 × {_fmt_cols} 列"
-                + (f"，建议展示为 {chart_suggestion or 'table'}" if not formatting_skipped else "")
-                + f"，生成 {len(suggestions)} 个追问。"
-            ),
+            f"结果已就绪：{_fmt_rows} 行 × {_fmt_cols} 列。",
             {
                 "chart_suggestion": chart_suggestion,
                 "suggestion_count": len(suggestions),

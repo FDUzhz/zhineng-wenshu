@@ -65,7 +65,13 @@ def normalize_analysis_inputs(data: list | None, sub_results: list | None) -> di
     }
 
 
-def build_analysis_prompt(query: str, data: list | None, sub_results: list | None) -> tuple[str, dict]:
+def build_analysis_prompt(
+    query: str,
+    data: list | None,
+    sub_results: list | None,
+    *,
+    compact: bool = False,
+) -> tuple[str, dict]:
     """Build a structured report prompt and return its bounded input summary."""
     normalized = normalize_analysis_inputs(data, sub_results)
     has_sub_results = bool(normalized["sub_results"])
@@ -75,13 +81,15 @@ def build_analysis_prompt(query: str, data: list | None, sub_results: list | Non
         else {"mode": "single_result", "simple": normalized["simple"]}
     )
 
-    prompt = f"""你是资深业务数据分析师。请基于下面已经执行完成的数据结果生成一份可核验的中文分析报告。
-
-用户原始问题：{query}
-
-结构化数据结果：
-{json.dumps(analysis_data, ensure_ascii=False, default=str)}
-
+    output_requirements = """
+输出要求：
+1. 使用 Markdown，仅保留“核心结论”“关键发现”“限制与建议”三节。
+2. 全文不超过 650 个中文字符：核心结论最多 3 条，关键发现最多 5 条，建议最多 3 条。
+3. 多结果模式下综合所有成功结果；失败项只需简要说明，禁止编造。
+4. 所有数字只能来自输入数据；包含数字或比例的句子必须在句末标明 [结果N]。
+5. 如果 is_sampled=true 或 omitted_sub_result_count>0，必须在“限制与建议”中说明。
+6. 不复述输入明细，不提 SQL、Prompt、模型内部过程。
+""" if compact else """
 输出要求：
 1. 使用 Markdown，依次给出“核心结论”“数据列表”“详细分析”“数据限制”“建议行动”。
 2. 多结果模式下逐项综合所有成功结果，不要只分析第一项；失败项须明确说明，禁止编造。
@@ -91,5 +99,15 @@ def build_analysis_prompt(query: str, data: list | None, sub_results: list | Non
 6. 不提 SQL、Prompt、模型内部过程等技术实现。
 7. 每一条包含数字或比例的核心结论、详细分析必须在句末标明数据来源，例如“销售额为 100 万元。[结果1]”；无法引用时不要输出该数字。
 8. 在保证可核验与完整的前提下尽量精炼，避免重复与冗长；“数据限制”一节不超过 2 行。
+"""
+
+    prompt = f"""你是资深业务数据分析师。请基于下面已经执行完成的数据结果生成一份可核验的中文分析报告。
+
+用户原始问题：{query}
+
+结构化数据结果：
+{json.dumps(analysis_data, ensure_ascii=False, default=str)}
+
+{output_requirements}
 """
     return prompt, normalized

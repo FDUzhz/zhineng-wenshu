@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from services.analysis.source_selection import (
+    actual_sources_for_sql,
     enrich_source_candidates,
     select_relevant_sources,
     select_relevant_sources_fast,
@@ -60,11 +61,11 @@ def test_single_rag_candidate_is_still_judged_by_llm():
 
 def test_main_ask_pipeline_wires_llm_and_fast_source_selection():
     """Regression guard: 非简单问题走 LLM 精选；简单问题走确定性 fast 路径（省一次 LLM）。"""
-    chat_path = Path(__file__).parents[1] / "routers" / "chat.py"
+    chat_path = Path(__file__).parents[1] / "services" / "chat_workflow.py"
     tree = ast.parse(chat_path.read_text(encoding="utf-8"))
     ask_node = next(
         node for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "ask_database"
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_ask_workflow"
     )
     referenced_names = {
         node.id for node in ast.walk(ask_node) if isinstance(node, ast.Name)
@@ -93,6 +94,36 @@ def test_sql_cross_validation_does_not_confirm_selected_table_when_sql_uses_anot
     confirmed = sources_for_sql(selected, "SELECT count(*) FROM member_events", "sqlite")
 
     assert confirmed == []
+
+
+def test_actual_sql_sources_adds_table_missing_from_selected_candidates():
+    selected = [{"source_key": "wrong_orders", "display_name": "错误订单表", "status": "selected"}]
+
+    confirmed = actual_sources_for_sql(
+        selected,
+        "SELECT count(*) FROM member_events",
+        "sqlite",
+        can_view_physical=True,
+    )
+
+    assert [item["source_key"] for item in confirmed] == ["member_events"]
+    assert confirmed[0]["display_name"] == "member_events"
+    assert confirmed[0]["status"] == "confirmed"
+    assert confirmed[0]["usage"]["selection"] == "sql_actual"
+
+
+def test_actual_sql_sources_prefers_discovered_business_label():
+    candidates = [{"source_key": "member_events", "display_name": "会员事件明细"}]
+
+    confirmed = actual_sources_for_sql(
+        candidates,
+        "SELECT count(*) FROM member_events",
+        "sqlite",
+        can_view_physical=False,
+    )
+
+    assert confirmed[0]["display_name"] == "会员事件明细"
+    assert confirmed[0]["status"] == "confirmed"
 
 
 def test_candidate_enrichment_supplies_columns_to_selector_only():

@@ -241,6 +241,8 @@ export default function App() {
       };
       if ((currentUser?.role || localUser?.role) === 'admin') {
         llmSettings.planner_llm_id = res.data.planner_llm_id || undefined;
+        llmSettings.preview_semantic_llm_id = res.data.preview_semantic_llm_id || undefined;
+        llmSettings.analysis_source_preview_semantics_enabled = res.data.analysis_source_preview_semantics_enabled !== false;
         llmSettings.rag_ddl_top_k = res.data.rag_ddl_top_k || 8;
       }
       llmForm.setFieldsValue(llmSettings);
@@ -685,6 +687,12 @@ export default function App() {
         tenant_id: tenantId 
       });
       setSavedLlms(updatedLlms);
+      if (llmForm.getFieldValue('planner_llm_id') === targetId) {
+        llmForm.setFieldValue('planner_llm_id', undefined);
+      }
+      if (llmForm.getFieldValue('preview_semantic_llm_id') === targetId) {
+        llmForm.setFieldValue('preview_semantic_llm_id', undefined);
+      }
       message.success("模型已安全移除");
     } catch { message.error("删除失败"); }
   };
@@ -2395,9 +2403,19 @@ export default function App() {
       {/* ==================== 中央系统控制台 ==================== */}
       <Modal
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><SettingOutlined style={{ color: '#d4380d' }} /> 系统中央控制台 (System Settings)</div>}
-        open={isLlmModalVisible} onCancel={() => setIsLlmModalVisible(false)} footer={null} width={800} bodyStyle={{ padding: 0 }}
+        open={isLlmModalVisible}
+        onCancel={() => setIsLlmModalVisible(false)}
+        footer={null}
+        width="min(1000px, calc(100vw - 32px))"
+        style={{ top: 20 }}
+        styles={{ body: { padding: 0, overflow: 'hidden' } }}
       >
-        <Tabs defaultActiveKey="users" tabPosition="left" tabBarStyle={{ textAlign: 'left', width: 140 }} style={{ height: 500 }}>
+        <Tabs
+          defaultActiveKey="users"
+          tabPosition="left"
+          tabBarStyle={{ textAlign: 'left', width: 150, marginBottom: 0 }}
+          style={{ height: 'min(760px, calc(100vh - 120px))', minHeight: 0 }}
+        >
 
           <Tabs.TabPane tab={<span><TeamOutlined /> 系统用户池</span>} key="users">
             <div style={{ padding: '16px 24px', height: '100%', overflowY: 'auto' }}>
@@ -2484,7 +2502,11 @@ export default function App() {
                 layout="vertical"
                 onFinish={(values) => handleSaveSettings(
                   currentUser?.role === 'admin'
-                    ? { ...values, planner_llm_id: values.planner_llm_id || '' }
+                    ? {
+                      ...values,
+                      planner_llm_id: values.planner_llm_id || '',
+                      preview_semantic_llm_id: values.preview_semantic_llm_id || ''
+                    }
                     : values
                 )}
               >
@@ -2544,6 +2566,40 @@ export default function App() {
                     </Col>
                   )}
                   </Row>
+                  {currentUser?.role === 'admin' && (
+                    <>
+                      <Divider orientation="left" plain style={{ color: '#888', fontSize: 12, margin: '12px 0' }}>数据探查语义增强</Divider>
+                      <Row gutter={16} align="middle">
+                        <Col span={12}>
+                          <Form.Item
+                            label="样本字段语义模型"
+                            name="preview_semantic_llm_id"
+                            tooltip="用于将字段注释中的枚举说明转换为样本展示值。建议选择已验证可用的 Flash 或其他轻量模型；留空时自动选择 Flash，再回退到规划模型。"
+                            style={{ marginBottom: 10 }}
+                          >
+                            <Select allowClear showSearch optionFilterProp="label" placeholder="自动选择 Flash / 规划模型">
+                              {savedLlms.map(llm => (
+                                <Select.Option key={llm.id} value={llm.id} label={`${llm.name || llm.model} ${llm.model || ''}`}>
+                                  {llm.name || llm.model}{llm.name && llm.model ? ` · ${llm.model}` : ''}
+                                </Select.Option>
+                              ))}
+                            </Select>
+                          </Form.Item>
+                        </Col>
+                        <Col span={12}>
+                          <Form.Item
+                            label="启用样本语义转换"
+                            name="analysis_source_preview_semantics_enabled"
+                            valuePropName="checked"
+                            tooltip="关闭后样本保留数据库原始枚举值，不影响数据源探查和主查询。"
+                            style={{ marginBottom: 10 }}
+                          >
+                            <Switch checkedChildren="已开启" unCheckedChildren="已关闭" />
+                          </Form.Item>
+                        </Col>
+                      </Row>
+                    </>
+                  )}
                   <Row gutter={16} align="bottom">
 
                   <Col span={currentUser?.role === 'admin' ? 4 : 16} style={{ textAlign: 'left' }}>
@@ -2569,7 +2625,7 @@ export default function App() {
           </Tabs.TabPane>
 
           <Tabs.TabPane tab={<span><SafetyCertificateOutlined /> 数据安全熔断</span>} key="security">
-            <div style={{ padding: '16px 24px' }}>
+            <div style={{ padding: '16px 24px', height: '100%', overflowY: 'auto' }}>
                <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#e6f4ff', padding: '12px', borderRadius: '8px' }}>
                 为防止恶意查询或 SQL 导致库瘫痪，请设置系统级的物理熔断阈值。
                </div>
@@ -2596,7 +2652,7 @@ export default function App() {
 
           <Tabs.TabPane tab={<span><LockOutlined /> 角色权限管控</span>} key="roles">
             <style>{`.compact-rbac-table .ant-table-tbody > tr > td { padding: 4px 8px !important; }`}</style>
-            <div style={{ display: 'flex', flexDirection: 'column', height: '400px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
               <div style={{ padding: '16px 20px', height: '100%', overflowY: 'auto' }}>
                 <Table
                   size="small" pagination={false}

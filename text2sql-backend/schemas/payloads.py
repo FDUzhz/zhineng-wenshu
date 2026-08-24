@@ -155,6 +155,7 @@ class SystemSettingsRequest(BaseModel):
         saved_llms: 已保存的多个 LLM 提供商列表
         default_llm_id: 当前使用的默认 LLM ID
         planner_llm_id: 复杂查询规划器使用的 LLM ID（仅管理员可配置）
+        preview_semantic_llm_id: 数据探查字段语义解析使用的轻量 LLM ID
         rag_ddl_top_k: RAG 每次最多召回的 DDL 表数（仅管理员可配置）
     """
     api_key: Optional[str] = None
@@ -170,6 +171,7 @@ class SystemSettingsRequest(BaseModel):
     saved_llms: Optional[list] = None
     default_llm_id: Optional[str] = None
     planner_llm_id: Optional[str] = None
+    preview_semantic_llm_id: Optional[str] = None
     rag_ddl_top_k: Optional[int] = None
     analysis_run_enabled: Optional[bool] = None
     analysis_auto_reasoning: Optional[bool] = None
@@ -177,6 +179,7 @@ class SystemSettingsRequest(BaseModel):
     analysis_auto_report_enabled: Optional[bool] = None
     analysis_templates_enabled: Optional[bool] = None
     analysis_llm_sql_review_enabled: Optional[bool] = None
+    analysis_source_preview_semantics_enabled: Optional[bool] = None
 
 
 # =============================================================================

@@ -38,7 +38,7 @@ def test_build_table_ddl_map_includes_mysql_table_comment():
     assert ddl_map["orders"].startswith("CREATE TABLE `orders`")
     assert "`id` bigint /* 主键 */" in ddl_map["orders"]
     assert "`amount` decimal /* 订单金额 */" in ddl_map["orders"]
-    assert ddl_map["orders"].endswith("/* table comment: 订单主表 */;")
+    assert ddl_map["orders"].endswith("/* 订单主表 */;")
     assert isinstance(sqlglot.parse_one(ddl_map["orders"], read="mysql"), exp.Create)
 
 
