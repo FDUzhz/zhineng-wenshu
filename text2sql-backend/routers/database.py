@@ -24,7 +24,8 @@ from sqlalchemy.orm import Session
 
 from schemas.payloads import DBConnectRequest, TrainTablesRequest, DataSourceSwitchRequest, SystemSettingsRequest
 from core.state import app_state
-from core.vanna_custom import CustomizedVanna, normalize_customer_id
+from core.vanna_custom import CustomizedVanna
+from core.tenant_isolation import resolve_tenant_customer_id
 from core.security import get_current_user
 
 from core.db import get_db
@@ -864,7 +865,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
         tenant_vn.config['model'] = target_llm["model"]
 
         # 注入数据隔离条件
-        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        normalized_customer_id = resolve_tenant_customer_id(tenant)
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
             tenant_vn.isolation_customer_id = normalized_customer_id

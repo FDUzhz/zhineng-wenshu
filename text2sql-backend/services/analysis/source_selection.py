@@ -152,10 +152,11 @@ def select_relevant_sources(
 3. required_by_rule=true 的表必须保留。
 4. 最多选择 {max_sources} 张；如仅一张即可回答，只选一张。
 5. 只能使用候选中的 source_key，禁止创造表名；你的输出就是“RAG 召回 ∩ LLM 精选”的交集，绝不允许输出候选中不存在的表。
-6. reason 使用业务人员能理解的一句话，不写 SQL。
+6. relevant_fields 只保留直接用于本次指标、筛选、分组或关联的字段，最多 8 个；必须是该来源 columns 中已有字段。
+7. reason 使用业务人员能理解的一句话，不写 SQL。
 
 只输出 JSON：
-{{"sources":[{{"source_key":"候选表名","reason":"为何确实需要","required_for":"指标/筛选/关联","confidence":0.0}}]}}
+{{"sources":[{{"source_key":"候选表名","relevant_fields":["字段名"],"reason":"为何确实需要","required_for":"指标/筛选/关联","confidence":0.0}}]}}
 """.strip()
     try:
         response = client.chat.completions.create(
@@ -175,8 +176,15 @@ def select_relevant_sources(
                 continue
             seen.add(normalized)
             candidate = by_key[normalized]
+            available_fields = {str(field).lower(): str(field) for field in candidate.get("selection_columns", [])}
+            matched_fields = []
+            for field in choice.get("relevant_fields") or []:
+                actual = available_fields.get(str(field).lower())
+                if actual and actual not in matched_fields:
+                    matched_fields.append(actual)
             selected.append({
                 **candidate,
+                "matched_fields": matched_fields[:8],
                 "status": "selected",
                 "confidence": max(0.0, min(float(choice.get("confidence", 0.7)), 1.0)),
                 "reason": str(choice.get("reason") or "经问题语义和字段结构分析，该来源参与本次取数。")[:500],

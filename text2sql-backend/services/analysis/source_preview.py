@@ -21,14 +21,22 @@ def build_source_preview_spec_from_columns(
     dialect: str,
     customer_id: str | None,
     *,
+    question: str = "",
+    preferred_columns: list[str] | None = None,
     max_columns: int = 8,
     max_rows: int = 20,
 ) -> SourcePreviewSpec | None:
-    """Build a bounded preview from trusted, zero-row schema metadata."""
+    """Build a bounded, question-oriented preview from schema metadata."""
     isolation_column = next((name for name in column_names if name.lower() == "customerid"), None)
     if isolation_column and not customer_id:
         return None
-    visible_columns = [name for name in column_names if name != isolation_column][:max_columns]
+    visible_columns = select_source_preview_columns(
+        column_names,
+        question=question,
+        preferred_columns=preferred_columns,
+        excluded_columns={isolation_column} if isolation_column else set(),
+        max_columns=max_columns,
+    )
     if not visible_columns:
         return None
     table = exp.to_table(table_name, dialect=dialect or None)
@@ -42,6 +50,62 @@ def build_source_preview_spec_from_columns(
         selected_columns=visible_columns,
         sql=query.limit(max_rows).sql(dialect=dialect or None),
     )
+
+
+_QUESTION_FIELD_HINTS = {
+    "数量": ("quantity", "qty", "count", "num", "amount"),
+    "总量": ("quantity", "qty", "count", "num", "amount", "total"),
+    "金额": ("amount", "money", "price", "total", "fee"),
+    "时间": ("time", "date", "created", "updated"),
+    "日期": ("time", "date", "created", "updated"),
+    "本月": ("time", "date", "created", "updated"),
+    "仓库": ("warehouse", "store", "depot"),
+    "门店": ("store", "shop"),
+    "经销商": ("client", "dealer", "distributor", "customer"),
+    "客户": ("client", "customer"),
+    "商品": ("product", "goods", "sku", "item"),
+    "订单": ("order", "bill", "document"),
+    "库存": ("stock", "inventory"),
+    "出库": ("out", "exit", "store"),
+    "入库": ("in", "instore", "store"),
+    "退货": ("return", "refund"),
+}
+
+
+def select_source_preview_columns(
+    column_names: list[str],
+    *,
+    question: str = "",
+    preferred_columns: list[str] | None = None,
+    excluded_columns: set[str | None] | None = None,
+    max_columns: int = 8,
+) -> list[str]:
+    """Select only fields relevant to the question, with safe deterministic fallback."""
+    excluded = {str(column).lower() for column in (excluded_columns or set()) if column}
+    by_lower = {str(column).lower(): str(column) for column in column_names if str(column).lower() not in excluded}
+    selected = []
+    for field in preferred_columns or []:
+        actual = by_lower.get(str(field).lower())
+        if actual and actual not in selected:
+            selected.append(actual)
+
+    question_lower = (question or "").lower()
+    hints = [hint for phrase, aliases in _QUESTION_FIELD_HINTS.items() if phrase in question_lower for hint in aliases]
+    scored = []
+    for index, field in enumerate(by_lower.values()):
+        lowered = field.lower()
+        score = sum(1 for hint in hints if hint in lowered)
+        if score:
+            scored.append((-score, index, field))
+    for _, _, field in sorted(scored):
+        if field not in selected:
+            selected.append(field)
+
+    # If schema names and the question have no usable overlap, preserve the
+    # former bounded preview rather than returning an unusable empty table.
+    if not selected:
+        selected = list(by_lower.values())
+    return selected[:max_columns]
 
 
 def build_source_preview_metadata_sql(table_name: str, dialect: str) -> str:

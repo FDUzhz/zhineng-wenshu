@@ -78,3 +78,4 @@ test/evaluation_report_quick.xlsx
 .gitignore
 test/evaluation_quick_run.log
 test/evaluation_report_quick.csv
+*.log

@@ -34,6 +34,21 @@ def test_source_preview_is_built_from_database_schema_metadata():
     assert "LIMIT 0" in build_source_preview_metadata_sql("order_summary", "mysql")
 
 
+def test_source_preview_prioritizes_fields_confirmed_relevant_to_question():
+    spec = build_source_preview_spec_from_columns(
+        "orders",
+        ["id", "CustomerId", "internal_note", "OrderTime", "WarehouseName", "Quantity", "debug_flag"],
+        "sqlite",
+        "tenant_a",
+        question="本月各仓库的出库数量",
+        preferred_columns=["WarehouseName", "Quantity", "OrderTime"],
+    )
+
+    assert spec is not None
+    assert spec.selected_columns == ["WarehouseName", "Quantity", "OrderTime"]
+    assert "internal_note" not in spec.sql
+
+
 def test_source_preview_uses_clickhouse_column_comments_as_display_labels():
     labels = source_preview_column_labels(
         [{"name": "ChannelSource", "comment": "渠道来源"}, {"name": "CreatedTime", "comment": "创建时间"}],

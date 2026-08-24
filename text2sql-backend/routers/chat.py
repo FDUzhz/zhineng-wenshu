@@ -20,7 +20,7 @@ from core.state import app_state
 from core.config import DATA_DIR, get_default_tenant_settings, get_effective_tenant_settings
 from core.logging import get_logger
 from core.security import get_current_user
-from core.vanna_custom import normalize_customer_id
+from core.tenant_isolation import resolve_tenant_customer_id
 from services.context_gate import compact_history_for_context_gate, resolve_conversational_query
 from services.analysis_formatter import build_analysis_prompt
 from services.analysis.legacy_bridge import (
@@ -205,7 +205,7 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
         clean_sql = strip_sql_fence(request.sql)
 
         # 注入隔离条件
-        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        normalized_customer_id = resolve_tenant_customer_id(tenant)
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
             tenant_vn.isolation_customer_id = normalized_customer_id

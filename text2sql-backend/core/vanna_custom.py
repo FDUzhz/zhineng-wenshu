@@ -15,6 +15,7 @@ import json
 import re
 import sqlite3
 from vanna.openai import OpenAI_Chat
+from core.tenant_isolation import normalize_customer_id
 from vanna.chromadb import ChromaDB_VectorStore
 from chromadb.utils import embedding_functions
 
@@ -62,29 +63,6 @@ def _with_temp_env(overrides: dict[str, str | None], func):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-
-
-def normalize_customer_id(customer_id):
-    """
-    规范化客户 ID。
-
-    兼容历史数据中的 "cust_xxx" 前缀格式，统一去除前缀后返回纯 ID。
-    用于数据隔离时与数据库中的 CustomerId 字段值进行匹配。
-
-    Args:
-        customer_id: 原始客户 ID，可能为 None 或带 "cust_" 前缀
-
-    Returns:
-        规范化后的纯数字/字符串 ID，或 None
-    """
-    if customer_id is None:
-        return None
-    raw = str(customer_id).strip()
-    if not raw:
-        return None
-    if raw.lower().startswith("cust_") and len(raw) > 5:
-        return raw[5:]
-    return raw
 
 
 def _preload_global_bge_embedding():

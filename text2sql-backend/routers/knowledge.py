@@ -22,7 +22,7 @@ from core.state import app_state
 from core.security import get_current_user
 from core.db import get_db
 from core.models import Tenant
-from core.vanna_custom import normalize_customer_id
+from core.tenant_isolation import resolve_tenant_customer_id
 from core.config import get_default_tenant_settings
 
 from routers.database import _connect_with_source_config
@@ -303,7 +303,7 @@ def ensure_vn_instance(tenant_id: str, db: Session):
         vn_instance = app_state.vn_instances[tenant_id]
         # 刷新隔离条件（可能因配置变更而更新）
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        normalized_customer_id = resolve_tenant_customer_id(tenant)
         if normalized_customer_id:
             vn_instance.config['isolation_customer_id'] = normalized_customer_id
             vn_instance.isolation_customer_id = normalized_customer_id
@@ -329,7 +329,7 @@ def ensure_vn_instance(tenant_id: str, db: Session):
     vn_instance = app_state.vn_instances[tenant_id]
 
     # 注入数据隔离条件
-    normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+    normalized_customer_id = resolve_tenant_customer_id(tenant)
     if normalized_customer_id:
         vn_instance.config['isolation_customer_id'] = normalized_customer_id
         vn_instance.isolation_customer_id = normalized_customer_id

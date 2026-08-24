@@ -25,7 +25,7 @@ from core.db import SessionLocal
 from core.logging import get_logger
 from core.models import AnalysisTemplateVersion, Tenant
 from core.state import app_state
-from core.vanna_custom import normalize_customer_id
+from core.tenant_isolation import resolve_tenant_customer_id
 from repositories.analysis import get_owned_run
 from services.analysis.adaptive_loop import build_full_count_query, execute_derived_followup, plan_followup
 from services.analysis.lease import release_run_lease, renew_run_lease, try_acquire_run_lease
@@ -804,8 +804,8 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         tenant_vn.dialect = active_db_type
         tenant_vn.config['dialect'] = active_db_type
 
-        # 注入数据隔离条件：CustomerId 始终与 Tenant ID 对齐
-        normalized_customer_id = normalize_customer_id(tenant.id) if tenant else None
+        # 注入数据隔离条件：优先使用租户配置的业务 CustomerId。
+        normalized_customer_id = resolve_tenant_customer_id(tenant)
         if normalized_customer_id:
             tenant_vn.config['isolation_customer_id'] = normalized_customer_id
             tenant_vn.isolation_customer_id = normalized_customer_id
@@ -1402,6 +1402,8 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         [str(column) for column in metadata_df.columns],
                         active_db_type,
                         normalized_customer_id,
+                        question=actual_search_query,
+                        preferred_columns=candidate.get("matched_fields") or [],
                         max_columns=8,
                         max_rows=20,
                     )

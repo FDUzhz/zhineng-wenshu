@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     # 全局日志级别：DEBUG / INFO / WARNING / ERROR
     log_level: str = "INFO"
     # 滚动日志文件。相对路径以仓库根目录为基准，设为空字符串可禁用文件输出。
-    log_file: str = "backend.log"
+    log_file: str = "text2sql-backend/backend.log"
     # 单个日志文件上限与历史文件保留数。
     log_max_bytes: int = 20 * 1024 * 1024
     log_backup_count: int = 5
