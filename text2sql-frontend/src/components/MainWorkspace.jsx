@@ -5,7 +5,7 @@
  * - SSE 流式对话：通过 fetch + ReadableStream 消费后端 /api/ask 的 Server-Sent Events
  * - 动态进度显示：实时展示"正在连接 AI 引擎/读取表结构/生成 SQL/执行查询"等阶段
  * - 深度思考面板：折叠式展示 AI 的思考过程（业务意图→取数步骤→技术映射）
- * - 上下文 Token 仪表盘：估算并可视化当前会话的 Token 占用量
+ * - 本轮 Token 仪表盘：展示最近一次问答的模型总消耗
  * - 回答后操作工具栏：重新生成、点赞/点踩、存入知识库、提炼业务规则、AI 深度分析
  * - 图表推送到看板：将当前回答的图表/数据推送到指定看板
  * - 推荐问题系统：AI 根据数据源结构自动生成探索建议
@@ -1042,7 +1042,6 @@ export default function MainWorkspace({
   }, [messages.length, currentDb, myLlmId, activeSessionId, currentUser?.tenant_id]);
 
   const [inputValue, setInputValue] = useState('');
-  const [ragOffset, setRagOffset] = useState(0);
   const [loadingMap, setLoadingMap] = useState({});
   const [queryTaskMap, setQueryTaskMap] = useState({});
   const [streamAnalysisMap, setStreamAnalysisMap] = useState({});
@@ -1102,22 +1101,14 @@ export default function MainWorkspace({
     return value >= 1 ? `${value.toFixed(2)}s` : `${Math.round(value * 1000)}ms`;
   };
 
-  // 构建发送给 AI 的上下文文本，包含最近 N 轮对话和最后一条 AI 生成的 SQL
-  const recentMessages = messages.slice(-contextLen);
-  let activeContextText = '';
-  recentMessages.forEach(m => {
-    if (m.role === 'user') activeContextText += `用户提问: ${m.content || m.message || ''}\n`;
-    else if (m.role === 'system' && m.sql) activeContextText += `AI上一次生成的SQL: ${m.sql}\n`;
-  });
-  activeContextText += `基于上述上下文，请回答当前最新问题: ${inputValue}`;
-
-  // Token 用量估算（基础文本 + RAG 隐藏偏移量）
-  const baseTextTokens = Math.ceil(activeContextText.length * 1.0);
-  const estimatedTokens = baseTextTokens + ragOffset;
-
-  const maxTokens = 8000;
-  const contextPercent = Math.min(100, Math.round((estimatedTokens / maxTokens) * 100));
-  const progressColor = contextPercent > 90 ? '#ff4d4f' : contextPercent > 60 ? '#faad14' : '#52c41a';
+  // 后端将同一轮内所有模型调用（输入 + 输出）汇总到 token_usage。
+  // 它反映用户本轮消耗，不表示某次调用的模型上下文窗口占用。
+  const latestTokenUsage = [...messages].reverse().find(message =>
+    message.role === 'system' && message.token_usage && Number.isFinite(Number(message.token_usage.total))
+  )?.token_usage;
+  const latestTotalTokens = Number(latestTokenUsage?.total) || 0;
+  const latestUsageEstimated = Boolean(latestTokenUsage?.estimated);
+  const formatTokenCount = value => new Intl.NumberFormat('zh-CN').format(Number(value) || 0);
 
   /**
    * 当设置 targetMsgId 时，滚动到目标消息并应用高亮闪烁动画。
@@ -1203,11 +1194,6 @@ export default function MainWorkspace({
       }, 200);
     }
   }, [targetMsgId, setTargetMsgId]);
-
-  // 切换会话时清零 RAG Token 偏移量
-  useEffect(() => {
-    setRagOffset(0);
-  }, [activeSessionId]);
 
   // Discover runs that were created just before a tab crashed or before the
   // lightweight placeholder finished syncing to the session message list.
@@ -1476,15 +1462,6 @@ export default function MainWorkspace({
         console.warn('创建持久化分析任务失败，继续使用兼容链路', runError);
       }
 
-      const recentHistory = currentHistory.slice(-contextLen);
-      let sentString = '';
-      recentHistory.forEach(m => {
-        if (m.role === 'user') sentString += `用户提问: ${m.content || m.message || ''}\n`;
-        else if (m.role === 'system' && m.sql) sentString += `AI上一次生成的SQL: ${m.sql}\n`;
-      });
-      sentString += `基于上述上下文，请回答当前最新问题: ${query}`;
-
-      const sentTextLength = sentString.length;
       const token = localStorage.getItem('accessToken');
       const response = await fetch(`${API_BASE}/api/ask`, {
         method: 'POST',
@@ -1676,7 +1653,6 @@ export default function MainWorkspace({
                 chart_suggestion,
                 suggestions,
                 actual_model,
-                real_usage,
                 total_elapsed_time,
                 matched_rules,
                 sql_generation_prompt,
@@ -1694,13 +1670,6 @@ export default function MainWorkspace({
                 result_analysis,
                 performance
               } = data;
-
-              // 自动校准 Token 估算系数：真实用量减去文本估算值 = RAG 隐藏开销
-              if (real_usage && sentTextLength > 0) {
-                const expectedTextTokens = Math.ceil(sentTextLength * 1.0);
-                const hiddenRagTokens = Math.max(0, real_usage - expectedTextTokens);
-                setRagOffset(hiddenRagTokens);
-              }
 
               const finalSystemMessage = {
                 id: streamMessageId,
@@ -1721,6 +1690,7 @@ export default function MainWorkspace({
                 standalone_question: standalone_question || query,
                 query_summary: query_summary || logic_plan?.summary || '',
                 context_resolution: context_resolution || null,
+                token_usage: token_usage || null,
                 result_analysis: result_analysis || null,
                 clarification_required: context_resolution?.action === 'clarify',
                 evidence_summary: data.evidence_summary || currentAnalysis.dataReady?.evidence_summary,
@@ -3199,10 +3169,10 @@ export default function MainWorkspace({
             }}
           />
 
-          {/* 底部工具栏：Token 仪表盘 + 发送按钮 */}
+          {/* 底部工具栏：本轮 Token 用量 + 发送按钮 */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
 
-            {/* 左侧：Token 用量胶囊仪表盘 */}
+            {/* 左侧：最近一次问答的模型总消耗 */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <TemplateLibraryButton
                 currentDb={currentDb}
@@ -3213,24 +3183,18 @@ export default function MainWorkspace({
               <Tooltip
                 title={
                   <div>
-                    <div><strong>活跃上下文占用:</strong> 约 {estimatedTokens} / {maxTokens} Tokens</div>
-                    <div style={{ fontSize: '12px', color: '#ccc', marginTop: '4px' }}>* 为防超载，系统仅携带最近 {contextLen} 条对话记忆</div>
+                    <div><strong>本轮模型总消耗:</strong> {formatTokenCount(latestTotalTokens)} Tokens</div>
+                    <div style={{ fontSize: '12px', color: '#ccc', marginTop: '4px' }}>
+                      已统计调用的输入与输出合计，包含上下文消解、SQL 生成/重试和结果总结。
+                      {latestUsageEstimated ? ' 当前为本地估算值。' : ''}
+                    </div>
                   </div>
                 }
                 placement="topLeft"
               >
                 <div style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 10px', background: '#f5f7fa', borderRadius: '20px', border: '1px solid #f0f0f0' }}>
-                  <Progress
-                    type="dashboard"
-                    percent={contextPercent}
-                    size={20}
-                    strokeColor={progressColor}
-                    strokeWidth={16}
-                    format={() => ''}
-                    style={{ margin: 0 }}
-                  />
                   <span style={{ fontSize: '13px', color: '#666', fontWeight: 500, fontFamily: 'monospace' }}>
-                    {contextPercent}%
+                    本轮 {formatTokenCount(latestTotalTokens)} Tokens{latestUsageEstimated ? '（估算）' : ''}
                   </span>
                 </div>
               </Tooltip>
