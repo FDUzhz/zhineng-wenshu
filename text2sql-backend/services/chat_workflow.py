@@ -108,6 +108,7 @@ from services.chat_support import (
     _join_preview,
     _mask_source_for_trace,
     _resolve_saved_data_source,
+    _saved_data_source_candidates,
     build_question_cache_key,
     get_cached_exact_sql,
     get_cached_rag_similar,
@@ -122,10 +123,13 @@ from services.chat_support import (
 logger = get_logger(component="chat_workflow")
 
 
-PREVIEW_SEMANTIC_MIN_CONFIDENCE = 0.9
-PREVIEW_SEMANTIC_MAX_DISTINCT_VALUES = 12
+PREVIEW_SEMANTIC_MIN_CONFIDENCE = 0.7
+# A source preview contains at most 20 rows. Keeping every observed value in
+# that bounded sample recognises ordinary status/channel enums without an
+# unbounded data scan.
+PREVIEW_SEMANTIC_MAX_DISTINCT_VALUES = 20
 PREVIEW_SEMANTIC_CACHE_SIZE = 256
-PREVIEW_SEMANTIC_PROMPT_VERSION = "annotation-grounded-v2"
+PREVIEW_SEMANTIC_PROMPT_VERSION = "relaxed-low-cardinality-v3"
 _preview_semantic_cache: OrderedDict[str, dict] = OrderedDict()
 _preview_semantic_cache_lock = Lock()
 
@@ -202,10 +206,12 @@ def _validate_preview_semantics(
             confidence = float(item.get("confidence") or 0)
         except (TypeError, ValueError):
             continue
-        if confidence < PREVIEW_SEMANTIC_MIN_CONFIDENCE or item.get("semantic_type") != "enum":
+        if confidence < PREVIEW_SEMANTIC_MIN_CONFIDENCE or item.get("semantic_type") not in {
+            "enum", "categorical", "boolean"
+        }:
             continue
         raw_mapping = item.get("value_labels")
-        if not isinstance(raw_mapping, dict) or not 1 <= len(raw_mapping) <= 20:
+        if not isinstance(raw_mapping, dict) or not 1 <= len(raw_mapping) <= PREVIEW_SEMANTIC_MAX_DISTINCT_VALUES:
             continue
         observed = {_preview_value_key(entry.get("value")) for entry in distinct_values[field]}
         value_labels = {
@@ -213,19 +219,14 @@ def _validate_preview_semantics(
             for raw, label in raw_mapping.items()
             if _preview_value_key(raw) in observed and str(label or "").strip()
         }
-        # A partial mapping may silently misrepresent an enum. Keep raw values
-        # unless every non-null value seen in the bounded preview is explained.
-        if not observed or not observed.issubset(value_labels):
+        # Preserve raw values that cannot be explained, but still use a useful
+        # partial mapping. A rare code in the sample should not hide the whole
+        # status field.
+        if not observed or not value_labels:
             continue
         display_name = str(item.get("display_name") or "").strip()[:80]
-        source_comment = str(columns_by_field[field].get("comment") or "").strip()
-        # The display label must be copied from the source annotation. This
-        # rejects model-generated names such as `IsDelete` when the annotation
-        # explicitly calls the field `软删除`.
         if (
             not display_name
-            or display_name not in source_comment
-            or any(label not in source_comment for label in value_labels.values())
             or display_name in used_labels
         ):
             continue
@@ -310,18 +311,17 @@ def _infer_preview_semantics(
             return cached, None, "", ""
 
     prompt = f"""
-你是企业数据探查中的“字段语义解析器”。请从字段元数据中提取明确定义的枚举值显示含义。
+你是企业数据探查中的“字段语义解析器”。请从字段元数据和样本中识别低基数字段的业务显示名称及枚举值含义。
 
 字段元数据与低基数样本：
 {json.dumps(input_payload, ensure_ascii=False, default=str)}
 
 要求：
-1. 只处理注释或数据字典中已明确说明的枚举；不得根据字段名、常识或惯例猜测。
-2. display_name 必须原样摘录自 comment 中定义该字段的标签原文，禁止翻译、改写、英文化或使用 field 代替。
-3. display_name 只包含标签本身，不包含枚举值、分隔符或枚举说明。
-4. value_labels 的键必须对应 observed_values 中的真实值，值必须摘录自 comment 中对该枚举值的含义；禁止创造值或含义。
-5. 不确定、注释不充分或仅有字段名暗示时，不要输出该字段。
-6. confidence 只有在注释明确给出映射时才能大于等于 0.9。
+1. 处理枚举、布尔值和其他低基数字段；优先依据注释或数据字典，字段名和样本仅可用于补充判断。
+2. display_name 使用简短、清晰的中文业务名；不要直接复述 field，也不要附带枚举说明。
+3. value_labels 的键必须对应 observed_values 中的真实值；只填写有把握的值，未填写的值将保留原样显示。
+4. 不确定时不要输出该字段；不得改变输入中不存在的值。
+5. confidence 反映字段和已填写映射的可靠程度；注释明确时应使用较高分数。
 
 只输出 JSON 对象，结构为：
 - columns: 枚举字段数组
@@ -336,7 +336,7 @@ def _infer_preview_semantics(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.0,
-        max_tokens=600,
+        max_tokens=900,
     )
     content = str(response.choices[0].message.content or "")
     semantics = _validate_preview_semantics(
@@ -716,47 +716,63 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         # app_state 是进程内状态，服务重启后租户的 active_db_* 会丢失。
         # 在进入 RAG 前优先从持久化的默认数据源恢复，避免在空数据源上误判为“未训练表结构”。
         if not app_state.active_db_names.get(tenant_id):
+            restore_candidates = _saved_data_source_candidates(tenant_settings)
             source, source_reason = _resolve_saved_data_source(tenant_settings)
-            if source:
-                query_trace.add("data_source_restore_started", {
-                    "reason": source_reason,
-                    "source": _mask_source_for_trace(source),
-                })
-                await emit_task("data_source_restore_started", "running", "正在恢复租户默认数据源连接…")
-                try:
-                    restore_start = time.time()
-                    from routers.database import _connect_with_source_config
-                    await asyncio.to_thread(_connect_with_source_config, source, tenant_id)
-                    query_trace.add("data_source_restored", {
-                        "source_id": source.get("id", ""),
-                        "active_db_name": app_state.active_db_names.get(tenant_id, ""),
-                        "active_db_type": app_state.active_db_types.get(tenant_id, ""),
-                        "elapsed_ms": _elapsed_ms(restore_start),
+            if restore_candidates:
+                restore_failures = []
+                restored_source = None
+                for candidate_source, candidate_reason in restore_candidates:
+                    if candidate_source is source:
+                        candidate_reason = source_reason
+                    query_trace.add("data_source_restore_started", {
+                        "reason": candidate_reason,
+                        "source": _mask_source_for_trace(candidate_source),
                     })
-                    await emit_task(
-                        "data_source_restored",
-                        "done",
-                        f"数据源已连接：{app_state.active_db_names.get(tenant_id, '') or source.get('name', '')}",
-                    )
-                except Exception as e:
-                    err_msg = _get_source_error_message(e)
-                    query_trace.add("data_source_restore_failed", {
-                        "source": _mask_source_for_trace(source),
-                        "error": err_msg,
-                    })
-                    await emit_task("data_source_restore_failed", "error", f"数据源恢复失败：{err_msg}")
+                    await emit_task("data_source_restore_started", "running", "正在恢复租户数据源连接…")
+                    try:
+                        restore_start = time.time()
+                        from routers.database import _connect_with_source_config
+                        await asyncio.to_thread(_connect_with_source_config, candidate_source, tenant_id)
+                        restored_source = candidate_source
+                        query_trace.add("data_source_restored", {
+                            "source_id": candidate_source.get("id", ""),
+                            "active_db_name": app_state.active_db_names.get(tenant_id, ""),
+                            "active_db_type": app_state.active_db_types.get(tenant_id, ""),
+                            "elapsed_ms": _elapsed_ms(restore_start),
+                        })
+                        await emit_task(
+                            "data_source_restored",
+                            "done",
+                            f"数据源已连接：{app_state.active_db_names.get(tenant_id, '') or candidate_source.get('name', '')}",
+                        )
+                        break
+                    except Exception as e:
+                        err_msg = _get_source_error_message(e)
+                        restore_failures.append(
+                            f"{candidate_source.get('name') or candidate_source.get('id') or '未命名数据源'}：{err_msg}"
+                        )
+                        query_trace.add("data_source_restore_failed", {
+                            "source": _mask_source_for_trace(candidate_source),
+                            "error": err_msg,
+                        })
+                        await emit_task("data_source_restore_failed", "error", f"数据源恢复失败：{err_msg}")
+
+                if restored_source:
+                    source = restored_source
+                else:
+                    err_msg = "；".join(restore_failures) or "没有可用的数据源候选"
                     log_sql_failure_sample(
                         tenant_id=tenant_id,
                         username=username,
                         query=request.query,
-                        dialect=source.get("db_type", ""),
+                        dialect=source.get("db_type", "") if source else "",
                         error=f"数据源恢复失败: {err_msg}",
                         sql=None,
                         query_trace=query_trace.events,
                     )
                     await emit_done(add_total_elapsed({
                         "title": "数据源未连接",
-                        "message": f"当前租户保存的数据源无法自动恢复连接：{err_msg}。请先到数据源管理重新连接或切换数据源。",
+                        "message": f"当前租户保存的数据源均无法自动恢复连接：{err_msg}。请先到数据源管理重新连接或切换数据源。",
                         "sql": None,
                         "data": [],
                         "error": f"数据源恢复失败: {err_msg}",

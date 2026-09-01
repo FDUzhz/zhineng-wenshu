@@ -581,7 +581,7 @@ def test_resolve_saved_data_source_prefers_default():
     assert source["db_type"] == "clickhouse"
 
 
-def test_resolve_saved_data_source_reports_stale_default():
+def test_resolve_saved_data_source_falls_back_when_default_is_stale():
     from routers.chat import _resolve_saved_data_source
 
     source, reason = _resolve_saved_data_source({
@@ -589,8 +589,30 @@ def test_resolve_saved_data_source_reports_stale_default():
         "saved_data_sources": [{"id": "clickhouse_prod", "db_type": "clickhouse"}],
     })
 
-    assert source is None
-    assert reason == "default_data_source_not_found"
+    assert source["id"] == "clickhouse_prod"
+    assert reason == "stale_default_fallback"
+
+
+def test_saved_data_source_candidates_try_default_then_remaining_sources_once():
+    from routers.chat import _saved_data_source_candidates
+
+    settings = {
+        "default_data_source_id": "mysql_prod",
+        "saved_data_sources": [
+            {"id": "clickhouse_demo", "db_type": "clickhouse"},
+            {"id": "mysql_prod", "db_type": "mysql"},
+            {"id": "sqlite_demo", "db_type": "sqlite"},
+        ],
+    }
+
+    candidates = _saved_data_source_candidates(settings)
+
+    assert [source["id"] for source, _ in candidates] == [
+        "mysql_prod", "clickhouse_demo", "sqlite_demo"
+    ]
+    assert [reason for _, reason in candidates] == [
+        "default_data_source", "saved_data_source_fallback", "saved_data_source_fallback"
+    ]
 
 
 def test_extract_rule_referenced_tables_handles_backticks_and_plain_table_suffix():

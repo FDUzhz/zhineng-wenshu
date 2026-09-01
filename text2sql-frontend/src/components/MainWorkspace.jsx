@@ -6,7 +6,7 @@
  * - 动态进度显示：实时展示"正在连接 AI 引擎/读取表结构/生成 SQL/执行查询"等阶段
  * - 深度思考面板：折叠式展示 AI 的思考过程（业务意图→取数步骤→技术映射）
  * - 本轮 Token 仪表盘：展示最近一次问答的模型总消耗
- * - 回答后操作工具栏：重新生成、点赞/点踩、存入知识库、提炼业务规则、AI 深度分析
+ * - 回答后操作工具栏：重新生成、点赞/点踩、存入知识库、提炼业务规则
  * - 图表推送到看板：将当前回答的图表/数据推送到指定看板
  * - 推荐问题系统：AI 根据数据源结构自动生成探索建议
  *
@@ -630,12 +630,12 @@ const AgentReportCard = ({ status, report, artifactRefs = [], verification, clai
   }
   if (status === 'failed') {
     return <div style={{ marginTop: 12, padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8, fontSize: 13, color: '#ad6800' }}>
-      综合报告暂未生成，已完成的数据结果不受影响。可点击下方“AI 深度分析”重试。
+      综合报告暂未生成，已完成的数据结果不受影响。
     </div>;
   }
   if (status === 'stale') {
     return <div style={{ marginTop: 12, padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8, fontSize: 13, color: '#ad6800' }}>
-      当前表格已应用新的筛选条件；下方报告仍基于筛选前的数据版本。可点击“AI 深度分析”生成新报告。
+      当前表格已应用新的筛选条件；下方报告仍基于筛选前的数据版本。
     </div>;
   }
   const linkedReport = (report || '').replace(/\[结果(\d+)\]/g, (label, number) => {
@@ -3021,13 +3021,6 @@ export default function MainWorkspace({
                             </Button>
                           </Tooltip>
 
-                          {(item.data && item.data.length > 0 || (item.mode === 'complex' && item.sub_results?.length > 0)) && (
-                            <Tooltip title="让 AI 深度分析这份数据，提取业务洞察">
-                              <Button type="text" size="small" icon={<BulbOutlined />} onClick={() => handleAnalyzeData(item.id)} disabled={currentLoading} style={{ color: '#fa8c16', fontSize: '13px' }}>
-                                AI 深度分析
-                              </Button>
-                            </Tooltip>
-                          )}
                         </div>
 
                         {/* 右侧：模型防伪标签 + 总耗时 */}

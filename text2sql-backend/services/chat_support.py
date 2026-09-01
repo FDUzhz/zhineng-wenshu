@@ -267,7 +267,7 @@ def _mask_source_for_trace(source: dict | None) -> dict:
 
 
 def _resolve_saved_data_source(settings: dict) -> tuple[dict | None, str]:
-    """Pick the tenant's persisted default data source, falling back to the first saved source."""
+    """Pick the first persisted source candidate for tenant data-source restore."""
     settings = settings or {}
     sources = settings.get("saved_data_sources") or []
     default_source_id = settings.get("default_data_source_id") or ""
@@ -276,11 +276,37 @@ def _resolve_saved_data_source(settings: dict) -> tuple[dict | None, str]:
         source = next((s for s in sources if s.get("id") == default_source_id), None)
         if source:
             return source, "default_data_source"
+        if sources:
+            return sources[0], "stale_default_fallback"
         return None, "default_data_source_not_found"
 
     if sources:
         return sources[0], "first_saved_data_source"
     return None, "no_saved_data_source"
+
+
+def _saved_data_source_candidates(settings: dict) -> list[tuple[dict, str]]:
+    """Return unique restore candidates with the persisted default first."""
+    settings = settings or {}
+    sources = settings.get("saved_data_sources") or []
+    default_source_id = settings.get("default_data_source_id") or ""
+    candidates = []
+    seen_ids = set()
+
+    if default_source_id:
+        default_source = next((s for s in sources if s.get("id") == default_source_id), None)
+        if default_source:
+            candidates.append((default_source, "default_data_source"))
+            seen_ids.add(default_source.get("id"))
+
+    for source in sources:
+        source_id = source.get("id")
+        if source_id in seen_ids:
+            continue
+        candidates.append((source, "first_saved_data_source" if not candidates else "saved_data_source_fallback"))
+        seen_ids.add(source_id)
+
+    return candidates
 
 
 def _prune_expired_cache(cache_map: dict, ttl_sec: int, now_ts: float):

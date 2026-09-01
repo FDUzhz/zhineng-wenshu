@@ -6,6 +6,11 @@ from services.analysis.source_preview import (
     mask_source_preview_rows,
     source_preview_column_labels,
 )
+from services.chat_workflow import (
+    _apply_preview_semantics,
+    _preview_distinct_values,
+    _validate_preview_semantics,
+)
 
 
 def test_source_preview_selects_bounded_columns_and_injects_tenant():
@@ -68,3 +73,30 @@ def test_sensitive_source_preview_values_are_masked():
     assert masked[0]["姓名"] != "张三"
     assert masked[0]["email"] == "a***@example.com"
     assert masked[0]["销售额"] == 100
+
+
+def test_preview_semantics_accepts_partial_mapping_and_flexible_business_label():
+    rows = [{"CustomerLevel": value} for value in range(13)]
+    distinct_values = _preview_distinct_values(rows, ["CustomerLevel"])
+    assert len(distinct_values["CustomerLevel"]) == 13
+
+    semantics = _validate_preview_semantics(
+        {
+            "columns": [{
+                "field": "CustomerLevel",
+                "display_name": "客户等级",
+                "semantic_type": "categorical",
+                "value_labels": {"0": "普通", "1": "VIP"},
+                "confidence": 0.75,
+            }]
+        },
+        [{"field": "CustomerLevel", "comment": "客户级别说明"}],
+        distinct_values,
+    )
+
+    assert semantics["CustomerLevel"]["display_name"] == "客户等级"
+    assert _apply_preview_semantics(
+        [{"CustomerLevel": 0}, {"CustomerLevel": 12}],
+        {"CustomerLevel": "CustomerLevel"},
+        semantics,
+    ) == [{"客户等级": "普通"}, {"客户等级": 12}]
