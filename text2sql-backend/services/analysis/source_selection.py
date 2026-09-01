@@ -110,6 +110,7 @@ def select_relevant_sources(
     forced_tables: set[str] | None = None,
     forbidden_tables: set[str] | None = None,
     max_sources: int = 3,
+    max_relevant_fields: int = 12,
 ) -> tuple[list[dict], object | None]:
     """Use the LLM to filter RAG candidates down to the minimal useful set.
 
@@ -139,21 +140,24 @@ def select_relevant_sources(
         "required_by_rule": str(item.get("source_key", "")).lower().split(".")[-1]
             in {str(name).lower().split(".")[-1] for name in forced_tables},
     } for item in allowed[:12]]
+    max_relevant_fields = max(1, min(int(max_relevant_fields), 30))
     prompt = f"""
-你是企业数据分析的“取数来源选择器”。RAG 已召回一批候选表，但它们不等于真正相关表。
-请根据用户问题和字段结构，选择回答问题实际需要的最小表集合。
+你是企业数据分析系统中的“来源与字段选择器”。你的任务是从候选表中快速找出回答用户问题真正需要的最小表集合，并为每张表挑出最相关的展示字段。
 
 用户问题：{question}
 候选来源：{json.dumps(candidate_payload, ensure_ascii=False)}
 
 规则：
-1. 只选择真正参与取数、过滤、关联或口径计算的表；不要因为“可能有用”就选择。
-2. 必需的关联桥表必须保留；与问题无直接关系的表必须排除。
-3. required_by_rule=true 的表必须保留。
-4. 最多选择 {max_sources} 张；如仅一张即可回答，只选一张。
-5. 只能使用候选中的 source_key，禁止创造表名；你的输出就是“RAG 召回 ∩ LLM 精选”的交集，绝不允许输出候选中不存在的表。
-6. relevant_fields 只保留直接用于本次指标、筛选、分组或关联的字段，最多 8 个；必须是该来源 columns 中已有字段。
-7. reason 使用业务人员能理解的一句话，不写 SQL。
+1. 先拆解用户问题中的业务对象、指标、维度、筛选条件、时间条件和关联关系，再逐表判断。
+2. 只选择真正参与取数、过滤、分组、排序、关联或业务口径计算的表。
+3. 必需的关联桥表必须保留；只提供无关描述、技术审计或重复信息的表必须排除。
+4. 最多选择 {max_sources} 张；一张表足够时只选一张。
+5. 只能使用候选中的 source_key，禁止创造表名；只能使用对应 columns 中原样存在的字段名。
+6. relevant_fields 最多返回 {max_relevant_fields} 个，按相关性从高到低排列：
+   - 必须优先覆盖本题的核心指标字段、统计口径字段、分组维度字段和筛选字段；
+   - 不要泛选整张表字段，不要选择与本题无关的字段；技术主键、某某ID、租户隔离字段、删除标记默认不选，除非它们直接参与本题的关联或过滤。
+7. 如果字段名是英文、缩写或不直观名称，须依据字段结构和业务语义选择。
+8. reason 使用业务人员能理解的一句话，不写 SQL；required_for 只写“指标/维度/筛选/时间/关联/口径”中的一个或多个。
 
 只输出 JSON：
 {{"sources":[{{"source_key":"候选表名","relevant_fields":["字段名"],"reason":"为何确实需要","required_for":"指标/筛选/关联","confidence":0.0}}]}}
@@ -184,7 +188,7 @@ def select_relevant_sources(
                     matched_fields.append(actual)
             selected.append({
                 **candidate,
-                "matched_fields": matched_fields[:8],
+                "matched_fields": matched_fields[:max_relevant_fields],
                 "status": "selected",
                 "confidence": max(0.0, min(float(choice.get("confidence", 0.7)), 1.0)),
                 "reason": str(choice.get("reason") or "经问题语义和字段结构分析，该来源参与本次取数。")[:500],

@@ -6,7 +6,7 @@
 """
 
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, Query, Body
 from sqlalchemy.orm import Session
 from schemas.payloads import LoginRequest, RoleUpdateRequest, AddUserRequest, CreateTenantRequest, UpdateTenantRequest
 from core.security import create_access_token, get_current_user
@@ -183,6 +183,26 @@ async def add_system_user(req: AddUserRequest, current_user: dict = Depends(get_
 
 # ===================================================================
 # SaaS 平台运营 API (仅限 platform_admin 角色调用)
+
+
+@router.get("/api/platform/shared-resources")
+async def get_platform_shared_resources(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Return the authoritative SYSTEM settings and shared knowledge records."""
+    if current_user.get("role") != "platform_admin":
+        raise HTTPException(status_code=403, detail="仅平台超级管理员可以查看平台共享资源")
+    platform_tenant = db.query(Tenant).filter(Tenant.id == "SYSTEM").first()
+    if not platform_tenant:
+        raise HTTPException(status_code=404, detail="平台租户不存在")
+
+    records = []
+    records.extend(load_training_records_from_collections(app_state.get_global_business_kb_vn(), "documentation"))
+    records.extend(load_training_records_from_collections(app_state.get_global_sql_vn(), "sql"))
+    return {
+        "status": "success",
+        "settings": platform_tenant.settings or {},
+        "data": records,
+        "counts": _count_training_records(records),
+    }
 # ===================================================================
 
 
@@ -277,6 +297,61 @@ async def get_tenant_training_snapshot(
         "counts": _count_training_records(records),
         "data": records,
     }
+
+
+@router.post("/api/platform/shared-resources/bootstrap")
+async def bootstrap_platform_shared_resources(
+    source_tenant_id: str = Body(..., embed=True),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Migrate legacy shared resources from an existing tenant into SYSTEM."""
+    if current_user.get("role") != "platform_admin":
+        raise HTTPException(status_code=403, detail="仅平台超级管理员可以初始化平台共享资源")
+    if source_tenant_id == "SYSTEM":
+        raise HTTPException(status_code=400, detail="不能将 SYSTEM 作为迁移源")
+
+    source_tenant = db.query(Tenant).filter(Tenant.id == source_tenant_id).first()
+    platform_tenant = db.query(Tenant).filter(Tenant.id == "SYSTEM").first()
+    if not source_tenant or not platform_tenant:
+        raise HTTPException(status_code=404, detail="迁移源企业或平台租户不存在")
+
+    from routers.knowledge import ensure_vn_instance
+
+    source_vn = ensure_vn_instance(source_tenant_id, db)
+    source_business_vn = app_state.get_business_kb_vn(source_tenant_id)
+    platform_business_vn = app_state.get_global_business_kb_vn()
+    platform_sql_vn = app_state.get_global_sql_vn()
+
+    platform_settings = dict(platform_tenant.settings or {})
+    source_settings = source_tenant.settings or {}
+    llm_imported = 0
+    if not platform_settings.get("saved_llms") and source_settings.get("saved_llms"):
+        platform_settings["saved_llms"] = source_settings["saved_llms"]
+        platform_settings["default_llm_id"] = source_settings.get("default_llm_id", "")
+        platform_settings["planner_llm_id"] = source_settings.get("planner_llm_id", "")
+        platform_settings["preview_semantic_llm_id"] = source_settings.get("preview_semantic_llm_id", "")
+        llm_imported = len(platform_settings["saved_llms"])
+
+    doc_count = 0
+    for row in load_training_records_from_collections(source_business_vn, "documentation"):
+        content = str(row.get("content") or "").strip()
+        if not content.upper().startswith("[GLOBAL]"):
+            continue
+        platform_business_vn.train(documentation=content)
+        doc_count += 1
+
+    sql_count = 0
+    for row in load_training_records_from_collections(source_vn, "sql"):
+        question = str(row.get("question") or "").strip()
+        sql = str(row.get("content") or row.get("sql") or "").strip()
+        if question and sql:
+            platform_sql_vn.train(question=question, sql=sql)
+            sql_count += 1
+
+    platform_tenant.settings = platform_settings
+    db.commit()
+    return {"status": "success", "llm_imported": llm_imported, "documentation_imported": doc_count, "sql_imported": sql_count}
 
 
 @router.post("/api/platform/create_tenant")

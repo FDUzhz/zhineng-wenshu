@@ -658,6 +658,9 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             "正在识别与问题相关的数据来源…",
         )
         rag_ddl_top_k = max(1, min(int(tenant_settings.get("rag_ddl_top_k", 8)), 20))
+        source_preview_max_columns = max(
+            1, min(int(tenant_settings.get("analysis_source_preview_max_columns", 12)), 30)
+        )
 
         saved_llms = tenant_settings.get("saved_llms", [])
         default_id = tenant_settings.get("default_llm_id", "")
@@ -1318,7 +1321,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             # ===== P0-2：在 SQL 生成前完成来源精选，用精选表收窄 SQL 的表源 =====
             # 原先精选与 SQL 生成并行，导致 SQL 直接使用未经筛选的 RAG 全量候选表，
             # "RAG 表不准"无法被精选纠正。这里改为：先精选 → 收窄 DDL → 再生成。
-            # 明显简单的问题走确定性 fast 精选（零 LLM 开销）；其余才调 LLM 精选。
+            # 来源和字段优先由 LLM 精选，保证不同业务问题可以动态适配字段。
             # 注意：精选只能从 RAG 召回里挑子集——能去噪，但不能补回 RAG 漏掉的表；
             # "业务词不在 DDL 文本"的语义鸿沟仍要靠业务术语→表索引（P1）才能根治。
             source_selection_state: dict = {
@@ -1332,36 +1335,27 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 _heuristic_is_simple = lambda q: False
             _template_step_count = len((template_definition or {}).get("steps") or [])
             _run_simple_fast = _template_step_count <= 1 and _heuristic_is_simple(actual_search_query)
-            if _run_simple_fast:
-                # 简单问题：确定性选择，避免为"来源展示"多付一次 LLM 调用。
-                sel_candidates = select_relevant_sources_fast(
+            try:
+                sel_candidates, sel_response = await asyncio.to_thread(
+                    select_relevant_sources,
+                    client=planner_client,
+                    model=planner_llm["model"],
+                    question=actual_search_query,
                     candidates=all_source_candidates,
                     forced_tables=forced_table_candidates,
                     forbidden_tables=forbidden_table_candidates,
                     max_sources=SOURCE_PREVIEW_MAX_WORKERS,
+                    max_relevant_fields=source_preview_max_columns,
                 )
-                sel_response = None
-            else:
-                try:
-                    sel_candidates, sel_response = await asyncio.to_thread(
-                        select_relevant_sources,
-                        client=planner_client,
-                        model=planner_llm["model"],
-                        question=actual_search_query,
-                        candidates=all_source_candidates,
-                        forced_tables=forced_table_candidates,
-                        forbidden_tables=forbidden_table_candidates,
-                        max_sources=SOURCE_PREVIEW_MAX_WORKERS,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "source_selection_failed",
-                        error_type=type(exc).__name__,
-                        error=str(exc)[:500],
-                    )
-                    sel_candidates, sel_response = [], None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "source_selection_failed",
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:500],
+                )
+                sel_candidates, sel_response = [], None
             source_selection_state["candidates"] = sel_candidates
             source_selection_state["response"] = sel_response
 
@@ -1467,7 +1461,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         normalized_customer_id,
                         question=actual_search_query,
                         preferred_columns=candidate.get("matched_fields") or [],
-                        max_columns=8,
+                        max_columns=source_preview_max_columns,
                         max_rows=20,
                     )
                 except Exception as metadata_error:

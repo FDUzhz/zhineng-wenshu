@@ -9,9 +9,9 @@
  *
  * 仅 platform_admin 角色可访问此组件。
  */
-import React, { useState, useEffect } from 'react';
-import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col, Popconfirm, Tabs } from 'antd';
-import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, BookOutlined } from '@ant-design/icons';
+import React, { useState, useEffect, useRef } from 'react';
+import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col, Popconfirm, Tabs, Select, Divider } from 'antd';
+import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, BookOutlined, UploadOutlined, DownloadOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import API_BASE from '../config';
 
@@ -45,8 +45,19 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
   const [trainingRecords, setTrainingRecords] = useState([]);
   const [trainingCounts, setTrainingCounts] = useState({ sql: 0, ddl: 0, documentation: 0, errors: 0 });
   const [isTrainingLoading, setIsTrainingLoading] = useState(false);
+  const [platformSettings, setPlatformSettings] = useState({ saved_llms: [], default_llm_id: '' });
+  const [platformRecords, setPlatformRecords] = useState([]);
+  const [resourceModal, setResourceModal] = useState(null);
+  const [editingResource, setEditingResource] = useState(null);
+  const [bootstrapVisible, setBootstrapVisible] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
+  const [platformForm] = Form.useForm();
+  const [resourceForm] = Form.useForm();
+  const [bootstrapForm] = Form.useForm();
+  const resourceImportRef = useRef(null);
+  const llmImportRef = useRef(null);
 
   /**
    * 从后端拉取全平台租户列表及统计数据。
@@ -68,7 +79,164 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
 
   useEffect(() => {
     fetchTenants();
+    fetchPlatformResources();
   }, []);
+
+  const fetchPlatformResources = async () => {
+    try {
+      const resourcesRes = await axios.get(`${API_BASE}/api/platform/shared-resources`);
+      const settings = resourcesRes.data?.settings || {};
+      setPlatformSettings(settings);
+      platformForm.setFieldsValue({
+        saved_llms: settings.saved_llms || [],
+        default_llm_id: settings.default_llm_id || '',
+      });
+      setPlatformRecords((resourcesRes.data?.data || []).filter(item => item.training_data_type === 'sql' || item.training_data_type === 'documentation'));
+    } catch (error) {
+      message.error(error.response?.data?.detail || '读取平台共享资源失败');
+    }
+  };
+
+  const savePlatformSettings = async (values) => {
+    try {
+      await axios.post(`${API_BASE}/api/system_settings`, values);
+      message.success('平台 AI 引擎池已保存，新建企业将自动继承');
+      fetchPlatformResources();
+    } catch (error) {
+      message.error(error.response?.data?.detail || '保存平台 AI 引擎池失败');
+    }
+  };
+
+  const openResourceModal = (type, record = null) => {
+    setResourceModal(type);
+    setEditingResource(record);
+    resourceForm.resetFields();
+    resourceForm.setFieldsValue(record ? (type === 'sql'
+      ? { question: record.question, sql: record.content || record.sql }
+      : { content: String(record.content || '').replace(/^\[GLOBAL\]\s*/i, '') }) : {});
+  };
+
+  const addPlatformResource = async (values) => {
+    try {
+      if (editingResource?.id) await axios.delete(`${API_BASE}/api/training/${editingResource.id}`);
+      if (resourceModal === 'sql') {
+        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
+      } else {
+        await axios.post(`${API_BASE}/api/train_doc`, { content: values.content, scope: 'global' });
+      }
+      message.success('平台共享知识已添加');
+      setResourceModal(null);
+      setEditingResource(null);
+      fetchPlatformResources();
+    } catch (error) {
+      message.error(error.response?.data?.detail || '添加共享知识失败');
+    }
+  };
+
+  const removePlatformResource = async (id) => {
+    try {
+      await axios.delete(`${API_BASE}/api/training/${id}`);
+      message.success('共享知识已删除');
+      fetchPlatformResources();
+    } catch (error) {
+      message.error(error.response?.data?.detail || '删除共享知识失败');
+    }
+  };
+
+  const downloadText = (filename, content, type = 'text/plain;charset=utf-8') => {
+    const blob = new Blob([content], { type });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const csvEscape = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+  const exportPlatformResources = (type) => {
+    const rows = platformRecords.filter(item => item.training_data_type === type);
+    if (!rows.length) return message.warning('当前没有可导出的平台资源');
+    const header = type === 'sql' ? ['ID', '典型提问', '标准 SQL', '训练类型'] : ['ID', '生效范围', '规则内容', '训练类型'];
+    const body = rows.map(item => type === 'sql'
+      ? [item.id, item.question, item.content || item.sql, 'sql']
+      : [item.id, '全局共享', String(item.content || '').replace(/^\[GLOBAL\]\s*/i, ''), 'documentation']);
+    downloadText(type === 'sql' ? 'platform_sql_knowledge.csv' : 'platform_business_knowledge.csv', [header, ...body].map(row => row.map(csvEscape).join(',')).join('\n'), 'text/csv;charset=utf-8');
+  };
+
+  const parseCsv = text => {
+    const rows = [];
+    let row = [], field = '', quoted = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const char = text[i];
+      if (char === '"') {
+        if (quoted && text[i + 1] === '"') { field += '"'; i += 1; } else quoted = !quoted;
+      } else if (char === ',' && !quoted) { row.push(field); field = ''; }
+      else if ((char === '\n' || char === '\r') && !quoted) {
+        if (char === '\r' && text[i + 1] === '\n') i += 1;
+        row.push(field); if (row.some(value => value.trim())) rows.push(row); row = []; field = '';
+      } else field += char;
+    }
+    row.push(field); if (row.some(value => value.trim())) rows.push(row);
+    if (rows.length < 2) return [];
+    return rows.slice(1).map(values => rows[0].reduce((item, key, index) => ({ ...item, [key.trim()]: values[index] || '' }), {}));
+  };
+
+  const importPlatformCsv = async event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setIsImporting(true);
+    try {
+      const rows = parseCsv(await file.text());
+      const isSql = /典型提问|question/i.test(Object.keys(rows[0] || {}).join(','));
+      let created = 0; let overwritten = 0;
+      for (const row of rows) {
+        const id = String(row.ID || row.id || '').trim();
+        const existing = id && platformRecords.find(item => String(item.id) === id);
+        if (existing) { await axios.delete(`${API_BASE}/api/training/${existing.id}`); overwritten += 1; }
+        else created += 1;
+        if (isSql) {
+          const question = String(row['典型提问'] || row.question || '').trim();
+          const sql = String(row['标准 SQL'] || row.sql || row.content || '').trim();
+          if (question && sql) await axios.post(`${API_BASE}/api/training`, { question, sql });
+        } else {
+          const content = String(row['规则内容'] || row.content || '').trim();
+          if (content) await axios.post(`${API_BASE}/api/train_doc`, { content, scope: 'global' });
+        }
+      }
+      await fetchPlatformResources();
+      message.success(`导入完成：新增 ${created} 条，覆盖 ${overwritten} 条`);
+    } catch (error) {
+      message.error(error.response?.data?.detail || error.message || '平台资源导入失败');
+    } finally { setIsImporting(false); }
+  };
+
+  const exportLlmPool = () => downloadText('platform_llm_pool.json', JSON.stringify({ saved_llms: platformSettings.saved_llms || [], default_llm_id: platformSettings.default_llm_id || '' }, null, 2), 'application/json;charset=utf-8');
+  const importLlmPool = async event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const payload = JSON.parse(await file.text());
+      const savedLlms = Array.isArray(payload) ? payload : payload.saved_llms;
+      if (!Array.isArray(savedLlms)) throw new Error('JSON 必须包含 saved_llms 数组');
+      const defaultId = payload.default_llm_id || savedLlms[0]?.id || '';
+      await axios.post(`${API_BASE}/api/system_settings`, { saved_llms: savedLlms, default_llm_id: defaultId });
+      message.success('AI 引擎池导入成功，平台共享配置已更新');
+      fetchPlatformResources();
+    } catch (error) { message.error(error.response?.data?.detail || error.message || 'AI 引擎池导入失败'); }
+  };
+
+  const bootstrapSharedResources = async values => {
+    try {
+      const res = await axios.post(`${API_BASE}/api/platform/shared-resources/bootstrap`, { source_tenant_id: values.source_tenant_id });
+      message.success(`初始化完成：模型 ${res.data.llm_imported} 个，业务知识 ${res.data.documentation_imported} 条，SQL ${res.data.sql_imported} 条`);
+      setBootstrapVisible(false);
+      bootstrapForm.resetFields();
+      fetchPlatformResources();
+    } catch (error) { message.error(error.response?.data?.detail || '初始化平台共享资源失败'); }
+  };
 
   /**
    * 创建新租户——同时开辟隔离数据孤岛并分配超管账号。
@@ -209,6 +377,46 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
           </Col>
         </Row>
 
+        <Card title="平台共享资源中心" extra={<Button icon={<ReloadOutlined />} onClick={() => setBootstrapVisible(true)}>从已有企业初始化</Button>} bordered={false} style={{ marginBottom: 24, borderRadius: 12, boxShadow: '0 2px 8px rgba(0,0,0,0.05)' }}>
+          <Text type="secondary">这里维护的 AI 引擎、标准 SQL 样例和全局业务知识会被所有企业直接使用，企业无需重复配置。</Text>
+          <Divider />
+          <Row gutter={16}>
+            <Col xs={24} lg={8}>
+              <Card size="small" title="AI 引擎池" extra={<Space size={4}><input ref={llmImportRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={importLlmPool} /><Button type="link" icon={<UploadOutlined />} onClick={() => llmImportRef.current?.click()}>导入</Button><Button type="link" icon={<DownloadOutlined />} onClick={exportLlmPool}>导出</Button><Button type="link" onClick={() => platformForm.submit()}>保存</Button></Space>}>
+                <Form form={platformForm} layout="vertical" onFinish={savePlatformSettings}>
+                  <Form.List name="saved_llms">
+                    {(fields, { add, remove }) => <>
+                      {fields.map(({ key, name, ...restField }) => <Space key={key} align="start" style={{ display: 'flex', marginBottom: 8 }}>
+                        <Form.Item {...restField} name={[name, 'id']} rules={[{ required: true }]}><Input placeholder="ID" /></Form.Item>
+                        <Form.Item {...restField} name={[name, 'model']} rules={[{ required: true }]}><Input placeholder="模型" /></Form.Item>
+                        <Form.Item {...restField} name={[name, 'base_url']} rules={[{ required: true }]}><Input placeholder="Base URL" /></Form.Item>
+                        <Form.Item {...restField} name={[name, 'api_key']} rules={[{ required: true }]}><Input.Password placeholder="API Key" /></Form.Item>
+                        <Button danger type="link" onClick={() => remove(name)}>删除</Button>
+                      </Space>)}
+                      <Button type="dashed" block onClick={() => add({ id: `llm_${Date.now()}` })}>添加模型</Button>
+                    </>}
+                  </Form.List>
+                  <Form.Item label="默认模型" name="default_llm_id" style={{ marginTop: 12 }}>
+                    <Select options={(platformSettings.saved_llms || []).map(item => ({ label: `${item.id} · ${item.model}`, value: item.id }))} placeholder="选择默认模型" />
+                  </Form.Item>
+                </Form>
+              </Card>
+            </Col>
+            <Col xs={24} lg={8}>
+              <Card size="small" title="全局 SQL 样例" extra={<Space size={4}><Button type="link" icon={<UploadOutlined />} loading={isImporting} onClick={() => resourceImportRef.current?.click()}>导入</Button><Button type="link" icon={<DownloadOutlined />} onClick={() => exportPlatformResources('sql')}>导出</Button><Button type="link" onClick={() => openResourceModal('sql')}>新增</Button></Space>}>
+                <Table size="small" pagination={{ pageSize: 10 }} dataSource={platformRecords.filter(item => item.training_data_type === 'sql')} rowKey="id" columns={[{ title: '问题', dataIndex: 'question', ellipsis: true }, { title: '操作', render: (_, r) => <Space><Button type="link" onClick={() => openResourceModal('sql', r)}>编辑</Button><Popconfirm title="删除这条平台样例？" onConfirm={() => removePlatformResource(r.id)}><Button danger type="link">删除</Button></Popconfirm></Space> }]} />
+              </Card>
+            </Col>
+            <Col xs={24} lg={8}>
+              <Card size="small" title="全局业务知识 / 术语" extra={<Space size={4}><Button type="link" icon={<UploadOutlined />} loading={isImporting} onClick={() => resourceImportRef.current?.click()}>导入</Button><Button type="link" icon={<DownloadOutlined />} onClick={() => exportPlatformResources('documentation')}>导出</Button><Button type="link" onClick={() => openResourceModal('doc')}>新增</Button></Space>}>
+                <Table size="small" pagination={{ pageSize: 10 }} dataSource={platformRecords.filter(item => item.training_data_type === 'documentation')} rowKey="id" columns={[{ title: '内容', dataIndex: 'content', ellipsis: true }, { title: '操作', render: (_, r) => <Space><Button type="link" onClick={() => openResourceModal('doc', r)}>编辑</Button><Popconfirm title="删除这条平台知识？" onConfirm={() => removePlatformResource(r.id)}><Button danger type="link">删除</Button></Popconfirm></Space> }]} />
+              </Card>
+            </Col>
+          </Row>
+          <input ref={resourceImportRef} type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={importPlatformCsv} />
+          <Text type="secondary" style={{ display: 'block', marginTop: 12 }}>知识库 CSV 支持字段：SQL 使用“典型提问、标准 SQL、ID”；业务知识使用“规则内容、ID”。带有现有 ID 的记录会覆盖原记录。</Text>
+        </Card>
+
         <Card
           title="企业客户大盘 (Tenants Management)"
           bordered={false}
@@ -263,6 +471,25 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
           />
         </Card>
       </Content>
+
+      <Modal title={editingResource ? '编辑平台共享知识' : (resourceModal === 'sql' ? '新增全局 SQL 样例' : '新增全局业务知识')} open={!!resourceModal} onCancel={() => { setResourceModal(null); setEditingResource(null); }} footer={null} destroyOnClose>
+        <Form form={resourceForm} layout="vertical" onFinish={addPlatformResource}>
+          {resourceModal === 'sql' ? <><Form.Item label="典型提问" name="question" rules={[{ required: true }]}><Input.TextArea rows={3} /></Form.Item><Form.Item label="标准 SQL" name="sql" rules={[{ required: true }]}><Input.TextArea rows={6} /></Form.Item></> : <Form.Item label="知识内容或术语定义" name="content" rules={[{ required: true }]}><Input.TextArea rows={8} /></Form.Item>}
+          <Button type="primary" htmlType="submit" block>保存到平台共享库</Button>
+        </Form>
+      </Modal>
+
+      <Modal title="从已有企业初始化平台共享资源" open={bootstrapVisible} onCancel={() => setBootstrapVisible(false)} footer={null} destroyOnClose>
+        <div style={{ marginBottom: 16, color: '#8c6d1f', background: '#fffbe6', border: '1px solid #ffe58f', borderRadius: 6, padding: 12 }}>
+          将复制该企业已有的 AI 引擎池、带有 [GLOBAL] 标记的业务知识和 SQL 样例到平台共享库。已有平台资源不会被删除；重复执行可能产生重复样例。
+        </div>
+        <Form form={bootstrapForm} layout="vertical" onFinish={bootstrapSharedResources}>
+          <Form.Item label="选择迁移源企业" name="source_tenant_id" rules={[{ required: true, message: '请选择企业' }]}>
+            <Select options={tenants.filter(item => !item.is_deleted).map(item => ({ label: `${item.name || item.tenant_id} (${item.tenant_id})`, value: item.tenant_id }))} placeholder="请选择已有企业" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" block>确认初始化平台资源</Button>
+        </Form>
+      </Modal>
 
       <Modal title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><RocketOutlined style={{ color: '#faad14' }} /> 一键开通新企业租户</div>} open={isModalVisible} onCancel={() => setIsModalVisible(false)} footer={null}>
         <div style={{ marginBottom: 16, color: '#666', fontSize: 13, backgroundColor: '#fffbe6', padding: '12px', borderRadius: '8px', border: '1px solid #ffe58f' }}>
@@ -320,7 +547,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
               dataSource={ddlTrainingRecords}
               rowKey={(record, index) => record.id || `ddl_${index}`}
               loading={isTrainingLoading}
-              pagination={{ pageSize: 5, showSizeChanger: false }}
+              pagination={{ pageSize: 10, showSizeChanger: false }}
               size="small"
               columns={[
                 { title: '类型', dataIndex: 'object_type', width: '10%', render: value => value === 'view' ? <Tag color="purple">视图</Tag> : <Tag color="geekblue">表</Tag> },
@@ -335,7 +562,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
               dataSource={sqlTrainingRecords}
               rowKey={(record, index) => record.id || `sql_${index}`}
               loading={isTrainingLoading}
-              pagination={{ pageSize: 5, showSizeChanger: false }}
+              pagination={{ pageSize: 10, showSizeChanger: false }}
               size="small"
               columns={[
                 { title: '记录 ID', dataIndex: 'id', width: '20%', render: value => <Text code>{value || '-'}</Text> },
@@ -349,7 +576,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
               dataSource={docTrainingRecords}
               rowKey={(record, index) => record.id || `doc_${index}`}
               loading={isTrainingLoading}
-              pagination={{ pageSize: 5, showSizeChanger: false }}
+              pagination={{ pageSize: 10, showSizeChanger: false }}
               size="small"
               columns={[
                 { title: '记录 ID', dataIndex: 'id', width: '22%', render: value => <Text code>{value || '-'}</Text> },

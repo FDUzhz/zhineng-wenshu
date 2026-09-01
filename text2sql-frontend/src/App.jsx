@@ -275,6 +275,7 @@ export default function App() {
         llmSettings.preview_semantic_llm_id = res.data.preview_semantic_llm_id || undefined;
         llmSettings.analysis_source_preview_semantics_enabled = res.data.analysis_source_preview_semantics_enabled !== false;
         llmSettings.rag_ddl_top_k = res.data.rag_ddl_top_k || 8;
+        llmSettings.analysis_source_preview_max_columns = res.data.analysis_source_preview_max_columns || 12;
       }
       llmForm.setFieldsValue(llmSettings);
       securityForm.setFieldsValue({ 
@@ -2626,6 +2627,19 @@ export default function App() {
                        
                       >
                         <Input type="number" min="1" max="10" addonAfter="张" />
+                      </Form.Item>
+                    </Col>
+                  )}
+                  {currentUser?.role === 'admin' && (
+                    <Col span={8}>
+                      <Form.Item
+                        label="来源预览字段数"
+                        name="analysis_source_preview_max_columns"
+                        tooltip="由 LLM 按问题相关性选择中间数据源预览字段的最多数量"
+                        rules={[{ required: true, message: '请输入 1-30' }]}
+                        style={{ marginBottom: 10 }}
+                      >
+                        <Input type="number" min="1" max="30" addonAfter="个" />
                       </Form.Item>
                     </Col>
                   )}

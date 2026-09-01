@@ -1039,7 +1039,7 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
         if req.default_llm_id is not None:
             settings["default_llm_id"] = req.default_llm_id
         if req.planner_llm_id is not None:
-            if current_user.get("role") != "admin":
+            if current_user.get("role") not in {"admin", "platform_admin"}:
                 raise HTTPException(status_code=403, detail="仅系统管理员可配置规划器模型")
             planner_llm_id = str(req.planner_llm_id or "").strip()
             available_ids = {
@@ -1051,7 +1051,7 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
                 raise HTTPException(status_code=400, detail="规划器模型不在当前模型资产池中")
             settings["planner_llm_id"] = planner_llm_id
         if req.preview_semantic_llm_id is not None:
-            if current_user.get("role") != "admin":
+            if current_user.get("role") not in {"admin", "platform_admin"}:
                 raise HTTPException(status_code=403, detail="仅系统管理员可配置样本语义模型")
             preview_semantic_llm_id = str(req.preview_semantic_llm_id or "").strip()
             available_ids = {
@@ -1069,6 +1069,13 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             if not 1 <= rag_ddl_top_k <= 20:
                 raise HTTPException(status_code=400, detail="DDL 召回数量必须在 1 到 20 之间")
             settings["rag_ddl_top_k"] = rag_ddl_top_k
+        if req.analysis_source_preview_max_columns is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置来源预览字段数量")
+            preview_max_columns = int(req.analysis_source_preview_max_columns)
+            if not 1 <= preview_max_columns <= 30:
+                raise HTTPException(status_code=400, detail="来源预览字段数量必须在 1 到 30 之间")
+            settings["analysis_source_preview_max_columns"] = preview_max_columns
 
         analysis_flag_fields = (
             "analysis_run_enabled",

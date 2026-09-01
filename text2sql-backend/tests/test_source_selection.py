@@ -59,8 +59,30 @@ def test_single_rag_candidate_is_still_judged_by_llm():
     client.chat.completions.create.assert_called_once()
 
 
+def test_llm_prompt_prioritizes_business_roles_and_configured_field_limit():
+    candidates = [
+        {"source_key": "orders", "display_name": "订单", "selection_columns": ["amount", "region", "status"]},
+    ]
+    client = _client('''{"sources":[
+      {"source_key":"orders","relevant_fields":["amount","region","status"],"reason":"回答销售额","required_for":"指标","confidence":0.95}
+    ]}''')
+
+    selected, _ = select_relevant_sources(
+        client=client,
+        model="test",
+        question="按区域统计销售额",
+        candidates=candidates,
+        max_relevant_fields=2,
+    )
+
+    prompt = client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+    assert "核心指标字段、统计口径字段、分组维度字段和筛选字段" in prompt
+    assert "最多返回 2 个" in prompt
+    assert selected[0]["matched_fields"] == ["amount", "region"]
+
+
 def test_main_ask_pipeline_wires_llm_and_fast_source_selection():
-    """Regression guard: 非简单问题走 LLM 精选；简单问题走确定性 fast 路径（省一次 LLM）。"""
+    """Regression guard: 来源与字段选择优先走 LLM，fast 选择器仍保留供降级或其他流程使用。"""
     chat_path = Path(__file__).parents[1] / "services" / "chat_workflow.py"
     tree = ast.parse(chat_path.read_text(encoding="utf-8"))
     ask_node = next(
@@ -72,7 +94,6 @@ def test_main_ask_pipeline_wires_llm_and_fast_source_selection():
     }
 
     assert "select_relevant_sources" in referenced_names       # LLM 精选仍在非简单路径使用
-    assert "select_relevant_sources_fast" in referenced_names   # 简单问题走确定性 fast 路径
     assert "_run_simple_fast" in referenced_names               # fast 路径由启发式预筛把关
 
 

@@ -392,7 +392,7 @@ const LogicPlanCard = ({ logicPlan, expanded = false }) => {
   );
 };
 
-const DataPreview = ({ rows = [], emptyText = '本步骤未返回数据。', maxRows = 20, maxColumns = 8 }) => {
+const DataPreview = ({ rows = [], emptyText = '本步骤未返回数据。', maxRows = 20, maxColumns = 30 }) => {
   if (!rows.length) return <div style={{ fontSize: 12, color: '#999', marginTop: 8 }}>{emptyText}</div>;
   const columns = Object.keys(rows[0]).slice(0, maxColumns);
   const cellStyle = {

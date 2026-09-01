@@ -70,6 +70,7 @@ def get_default_tenant_settings():
         "preview_semantic_llm_id": "",          # 样本字段语义模型（空值时优先选 Flash，再回退规划模型）
         "preview_semantic_timeout_sec": 25,       # 样本字段语义解析的独立超时预算
         "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
+        "analysis_source_preview_max_columns": 12,  # 中间数据源预览最多展示字段数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
         "business_kb_migrated_source_ids": [],  # 已迁移到共享业务知识库的数据源 ID

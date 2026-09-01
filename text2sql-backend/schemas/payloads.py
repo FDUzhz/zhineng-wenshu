@@ -157,6 +157,7 @@ class SystemSettingsRequest(BaseModel):
         planner_llm_id: 复杂查询规划器使用的 LLM ID（仅管理员可配置）
         preview_semantic_llm_id: 数据探查字段语义解析使用的轻量 LLM ID
         rag_ddl_top_k: RAG 每次最多召回的 DDL 表数（仅管理员可配置）
+        analysis_source_preview_max_columns: 中间数据源预览最多展示的字段数（仅管理员可配置）
     """
     api_key: Optional[str] = None
     base_url: Optional[str] = None
@@ -173,6 +174,7 @@ class SystemSettingsRequest(BaseModel):
     planner_llm_id: Optional[str] = None
     preview_semantic_llm_id: Optional[str] = None
     rag_ddl_top_k: Optional[int] = None
+    analysis_source_preview_max_columns: Optional[int] = None
     analysis_run_enabled: Optional[bool] = None
     analysis_auto_reasoning: Optional[bool] = None
     analysis_adaptive_followup_enabled: Optional[bool] = None
