@@ -15,12 +15,16 @@ import datetime
 
 from openai import OpenAI
 from core.db import get_db
-from core.config import get_effective_tenant_settings
+from core.config import get_effective_tenant_settings, get_platform_settings
 from core.models import ChatSession, Dashboard, Tenant
 from core.security import get_current_user
 from schemas.payloads import SessionSyncRequest, DashboardSyncRequest, SessionTitleRequest
 
 router = APIRouter()
+
+
+def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
+    return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
 
 
 # ==========================================
@@ -138,7 +142,7 @@ def _generate_session_title(db: Session, current_user: dict, question: str) -> s
     """用租户默认 LLM 将问题概括为 ≤12 字标题；任何异常返回 None。"""
     try:
         tenant = db.query(Tenant).filter(Tenant.id == current_user["tenant_id"]).first()
-        settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+        settings = _tenant_effective_settings(db, tenant)
         saved_llms = settings.get("saved_llms", [])
         if not saved_llms:
             return None

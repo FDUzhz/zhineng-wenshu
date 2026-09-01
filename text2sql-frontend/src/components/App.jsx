@@ -141,6 +141,7 @@ export default function App() {
   const canTrainGlobalKB = checkPermission('train_kb_global');
   const canTrainSqlKB = checkPermission('train_kb_sql');
   const canTrainKB = canTrainPersonalKB || canTrainGlobalKB || canTrainSqlKB;
+  const canViewKnowledgePanel = canTrainKB || canManageAsset;
   const canConfigLLM = checkPermission('config_llm');
   const canSwitchLlm = checkPermission('switch_llm');
   const canValidateKnowledge = currentUser?.role === 'admin';
@@ -981,12 +982,13 @@ export default function App() {
   };
 
   /**
-   * 拉取知识库全部训练数据（过滤 DDL 类型）。
+   * 拉取知识库全部训练数据；资产管理员额外拉取 DDL 表结构记忆。
    */
   const fetchKBData = async () => {
     setIsLoadingKB(true);
     try {
-      const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}`);
+      const includeSchema = canManageAsset ? '&include_schema=true' : '';
+      const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}${includeSchema}`);
       setKbData(response.data);
     } catch { message.error(`获取失败`); }
     finally { setIsLoadingKB(false); }
@@ -1426,6 +1428,7 @@ export default function App() {
    * 过滤知识库数据中的 SQL 问答对。
    */
   const sqlKnowledge = kbData.filter(item => item.training_data_type === 'sql' || item.question);
+  const schemaKnowledge = kbData.filter(item => item.training_data_type === 'ddl' || String(item.content || '').trim().toUpperCase().startsWith('CREATE '));
   /**
    * 过滤知识库数据中的业务规则文档。
    *
@@ -1457,9 +1460,9 @@ export default function App() {
     { type: 'divider' },
     ...(canManageAsset ? [{ key: 'asset', style: menuItemStyle, icon: <AppstoreAddOutlined style={{ color: '#1677ff', fontSize: '16px' }}/>, label: '数据资产管家', onClick: openAssetManager }] : []),
     ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: openRemoteConnection }] : []),
-    ...(canTrainKB ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
+    ...(canViewKnowledgePanel ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
     ...(canConfigLLM ? [{ key: 'admin_center', style: menuItemStyle, icon: <SettingOutlined style={{ color: '#d4380d' }}/>, label: '系统中央控制台', onClick: () => { fetchSystemSettings(); fetchSystemUsers(); setIsLlmModalVisible(true); } }] : []),
-    ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
+    ...((canManageDB || canManageAsset || canViewKnowledgePanel || canConfigLLM) ? [{ type: 'divider' }] : []),
     { key: 'logout', style: menuItemStyle, danger: true, label: '安全退出登录', onClick: handleLogout }
   ];
 
@@ -1765,31 +1768,33 @@ export default function App() {
         title={<div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典</div>}
         open={isKBModalVisible} onCancel={() => setIsKBModalVisible(false)} footer={null} width={900} bodyStyle={{ padding: 0 }}
       >
-        <Tabs defaultActiveKey={(canTrainPersonalKB || canTrainGlobalKB) ? "docs" : "sqls"} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
+        <Tabs defaultActiveKey={(canTrainPersonalKB || canTrainGlobalKB) ? "docs" : (canTrainSqlKB ? "sqls" : "schemas")} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
 
-          {(canTrainPersonalKB || canTrainGlobalKB) && (
+          {(canTrainPersonalKB || canTrainGlobalKB || canManageAsset) && (
             <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
               <div style={{ padding: '24px' }}>
-                <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
-                  <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
-                  <div style={{ marginBottom: 12 }}>
-                     <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
-                       {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
-                       {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
-                     </Radio.Group>
-                  </div>
+                {(canTrainPersonalKB || canTrainGlobalKB) && (
+                  <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
+                    <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
+                    <div style={{ marginBottom: 12 }}>
+                       <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
+                         {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
+                         {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
+                       </Radio.Group>
+                    </div>
 
-                  <Input.TextArea
-                    value={ruleText} onChange={e => setRuleText(e.target.value)}
-                    placeholder="例如：高价值客户的定义是消费大于5000的user"
-                    autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
-                  />
-                  <div style={{ textAlign: 'right' }}>
-                    <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
-                      让 AI 学习该规则
-                    </Button>
+                    <Input.TextArea
+                      value={ruleText} onChange={e => setRuleText(e.target.value)}
+                      placeholder="例如：高价值客户的定义是消费大于5000的user"
+                      autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
+                    />
+                    <div style={{ textAlign: 'right' }}>
+                      <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
+                        让 AI 学习该规则
+                      </Button>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考以下规则来理解专有术语和指标公式。</span>
@@ -1892,6 +1897,58 @@ export default function App() {
                         </Space>
                       );
                     }}
+                  ]}
+                />
+              </div>
+            </Tabs.TabPane>
+          )}
+
+          {canManageAsset && (
+            <Tabs.TabPane tab={<span>表结构记忆</span>} key="schemas">
+              <div style={{ padding: '24px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
+                  <span style={{ color: '#888', fontSize: '13px' }}>这里展示已经写入 Vanna 的 DDL 结构，可用于核对表结构同步结果。</span>
+                  <Space>
+                    <Tag color="blue">{schemaKnowledge.length} 条</Tag>
+                    <Button icon={<ReloadOutlined />} loading={isLoadingKB} onClick={fetchKBData}>刷新</Button>
+                  </Space>
+                </div>
+                <Table
+                  dataSource={schemaKnowledge}
+                  rowKey="id"
+                  loading={isLoadingKB}
+                  pagination={{ pageSize: 4, showSizeChanger: false }}
+                  size="small"
+                  columns={[
+                    {
+                      title: '类型',
+                      dataIndex: 'object_type',
+                      width: '10%',
+                      render: value => value === 'view' ? <Tag color="purple">视图</Tag> : <Tag color="geekblue">表</Tag>
+                    },
+                    {
+                      title: '名称',
+                      dataIndex: 'object_name',
+                      width: '18%',
+                      render: text => <span style={{ fontFamily: 'monospace', fontSize: 12, color: '#475467' }}>{text || '-'}</span>
+                    },
+                    {
+                      title: '训练 ID',
+                      dataIndex: 'id',
+                      width: '20%',
+                      render: text => <span style={{ fontFamily: 'monospace', fontSize: 12, color: '#475467' }}>{text}</span>
+                    },
+                    {
+                      title: 'DDL',
+                      dataIndex: 'content',
+                      width: '42%',
+                      render: text => <ExpandableContent text={text} />
+                    },
+                    {
+                      title: '状态',
+                      width: '10%',
+                      render: (_, r) => r.training_data_error ? <Tag color="error">异常</Tag> : <Tag color="success">已训练</Tag>
+                    }
                   ]}
                 />
               </div>

@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+PLATFORM_TENANT_ID = "SYSTEM"
+
 # 确保数据目录存在，用于存放 ChromaDB 向量库、SQLite 数据库文件等持久化数据
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -70,6 +72,7 @@ def get_default_tenant_settings():
         "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
+        "business_kb_migrated_source_ids": [],  # 已迁移到共享业务知识库的数据源 ID
         "analysis_run_enabled": True,            # 当前产品默认开启，管理员可按租户快速回退
         "analysis_auto_reasoning": True,
         "analysis_adaptive_replan": False,
@@ -111,7 +114,20 @@ def get_default_tenant_settings():
     }
 
 
-def get_effective_tenant_settings(settings: dict | None = None) -> dict:
+def get_platform_settings(db) -> dict:
+    """Load platform-level shared settings from the SYSTEM tenant."""
+    try:
+        from core.models import Tenant
+    except Exception:
+        return {}
+
+    platform_tenant = db.query(Tenant).filter(Tenant.id == PLATFORM_TENANT_ID).first()
+    if not platform_tenant or not isinstance(platform_tenant.settings, dict):
+        return {}
+    return dict(platform_tenant.settings)
+
+
+def get_effective_tenant_settings(settings: dict | None = None, platform_settings: dict | None = None) -> dict:
     """Merge persisted tenant overrides onto current defaults.
 
     JSON settings created by an older release do not contain newly introduced
@@ -120,5 +136,20 @@ def get_effective_tenant_settings(settings: dict | None = None) -> dict:
     while missing keys inherit the release default.
     """
     effective = get_default_tenant_settings()
-    effective.update(settings or {})
+    platform_settings = dict(platform_settings or {})
+    tenant_settings = dict(settings or {})
+    effective.update(platform_settings)
+    effective.update(tenant_settings)
+
+    inherited_if_empty = (
+        ("saved_llms", []),
+        ("default_llm_id", ""),
+        ("planner_llm_id", ""),
+        ("preview_semantic_llm_id", ""),
+    )
+    for key, empty_value in inherited_if_empty:
+        platform_value = platform_settings.get(key)
+        tenant_value = tenant_settings.get(key)
+        if platform_value and tenant_value == empty_value:
+            effective[key] = platform_value
     return effective

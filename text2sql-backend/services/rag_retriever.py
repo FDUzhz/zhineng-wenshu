@@ -1,6 +1,7 @@
 """RAG retrieval and prompt helpers for Text2SQL."""
 
 import re
+import json
 
 import sqlglot
 from sqlglot import exp
@@ -83,6 +84,19 @@ def _build_query_match_terms(query: str) -> set[str]:
                 sub = chunk[i:i + n]
                 if sub not in stop_terms:
                     terms.add(sub)
+
+    schema_synonyms = {
+        "城市": {"city", "cityid", "citycode", "cityname"},
+        "门店": {"store", "storeid", "storecode", "storename"},
+        "省份": {"province", "provinceid", "provincecode", "provincename"},
+        "区域": {"area", "region", "district", "districtid", "districtcode", "districtname"},
+        "经销商": {"client", "clientid", "clientcode", "clientname"},
+        "分销商": {"distributor", "distributorid", "distributorcode", "distributorname"},
+        "会员": {"member", "memberid", "membercode", "membername", "userid"},
+    }
+    for keyword, synonyms in schema_synonyms.items():
+        if keyword in text:
+            terms.update(synonyms)
 
     return terms
 
@@ -290,8 +304,127 @@ def _filter_rule_docs_by_scope(docs: list[str], username: str, tenant_id: str | 
     return valid_docs
 
 
+def _collection_payload(collection) -> tuple[list, list]:
+    data = collection.get()
+    documents = list((data or {}).get("documents") or [])
+    ids = list((data or {}).get("ids") or [])
+    if len(ids) < len(documents):
+        ids.extend("" for _ in range(len(documents) - len(ids)))
+    return documents, ids
+
+
+def load_training_records_from_collections(vn_instance, training_type: str | None = None) -> list[dict]:
+    """Read Vanna training records without one bad collection breaking all data.
+
+    Vanna stores SQL examples as JSON strings, while DDL and documentation are
+    stored as plain text. Its built-in get_training_data() parses every SQL
+    document eagerly; one malformed legacy SQL document can therefore prevent
+    callers from reading unrelated DDL or documentation. This reader preserves
+    valid rows and exposes malformed SQL rows so they can be deleted by id.
+    """
+    records: list[dict] = []
+
+    def wants(kind: str) -> bool:
+        return training_type is None or training_type == kind
+
+    if wants("sql"):
+        collection = getattr(vn_instance, "sql_collection", None)
+        if collection is not None:
+            try:
+                documents, ids = _collection_payload(collection)
+                for doc, item_id in zip(documents, ids):
+                    raw_doc = str(doc or "").strip()
+                    row = {
+                        "id": item_id,
+                        "question": "",
+                        "content": raw_doc,
+                        "training_data_type": "sql",
+                    }
+                    try:
+                        parsed = json.loads(raw_doc)
+                        if isinstance(parsed, dict):
+                            row["question"] = str(parsed.get("question") or "")
+                            row["content"] = str(parsed.get("sql") or parsed.get("content") or "")
+                        else:
+                            row["training_data_error"] = "SQL training document is not a JSON object"
+                    except Exception as exc:
+                        row["training_data_error"] = f"Malformed SQL training JSON: {exc}"
+                    records.append(row)
+            except Exception:
+                pass
+
+    if wants("ddl"):
+        collection = getattr(vn_instance, "ddl_collection", None)
+        if collection is not None:
+            try:
+                documents, ids = _collection_payload(collection)
+                for doc, item_id in zip(documents, ids):
+                    content = normalize_legacy_ddl_comments(str(doc or "").strip())
+                    if not content:
+                        continue
+                    records.append({
+                        "id": item_id,
+                        "question": "",
+                        "content": content,
+                        "training_data_type": "ddl",
+                        **extract_ddl_object_metadata(content),
+                    })
+            except Exception:
+                pass
+
+    if wants("documentation"):
+        collection = getattr(vn_instance, "documentation_collection", None)
+        if collection is not None:
+            try:
+                documents, ids = _collection_payload(collection)
+                records.extend({
+                    "id": item_id,
+                    "question": "",
+                    "content": str(doc or "").strip(),
+                    "training_data_type": "documentation",
+                } for doc, item_id in zip(documents, ids) if str(doc or "").strip())
+            except Exception:
+                pass
+
+    if records or any(
+        getattr(vn_instance, attr, None) is not None
+        for attr in ("sql_collection", "ddl_collection", "documentation_collection")
+    ):
+        return records
+
+    try:
+        df = vn_instance.get_training_data()
+        if df is None or df.empty:
+            return []
+        if training_type and "training_data_type" in df.columns:
+            df = df[df["training_data_type"] == training_type]
+        if df is None or df.empty:
+            return []
+        fallback_records = df.fillna("").to_dict(orient="records")
+        for row in fallback_records:
+            if row.get("training_data_type") == "ddl":
+                row.update(extract_ddl_object_metadata(row.get("content", "")))
+        return fallback_records
+    except Exception:
+        return []
+
+
 def _load_keyword_docs_from_training_data(tenant_vn, username: str, tenant_id: str | None = None) -> list[str]:
     """Load documentation entries from Vanna training data."""
+    try:
+        collection = getattr(tenant_vn, "documentation_collection", None)
+        if collection is not None:
+            data = collection.get()
+            docs = [
+                str(doc).strip()
+                for doc in (data or {}).get("documents", [])
+                if str(doc).strip()
+            ]
+            if docs:
+                return _filter_rule_docs_by_scope(docs, username, tenant_id)
+    except Exception:
+        pass
+
     try:
         td = tenant_vn.get_training_data()
         if td is None or td.empty:
@@ -311,6 +444,20 @@ def _load_keyword_docs_from_training_data(tenant_vn, username: str, tenant_id: s
 def _load_ddl_docs_from_training_data(tenant_vn) -> list[str]:
     """Load DDL entries from Vanna training data."""
     try:
+        collection = getattr(tenant_vn, "ddl_collection", None)
+        if collection is not None:
+            data = collection.get()
+            docs = [
+                normalize_legacy_ddl_comments(str(doc).strip())
+                for doc in (data or {}).get("documents", [])
+                if str(doc).strip()
+            ]
+            if docs:
+                return docs
+    except Exception:
+        pass
+
+    try:
         td = tenant_vn.get_training_data()
         if td is None or td.empty:
             return []
@@ -329,29 +476,72 @@ def _load_ddl_docs_from_training_data(tenant_vn) -> list[str]:
         return []
 
 
+DDL_SOURCE_PATTERN = (
+    r"CREATE\s+"
+    r"(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:TEMPORARY|TEMP)\s+)?"
+    r"(?:(?:MATERIALIZED\s+)?VIEW|TABLE)"
+)
+
+DDL_OBJECT_PATTERN = (
+    r"CREATE\s+"
+    r"(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:TEMPORARY|TEMP)\s+)?"
+    r"(?P<object_type>(?:MATERIALIZED\s+)?VIEW|TABLE)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?P<object_name>(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?"
+    r"[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?)"
+)
+
+
+def _normalize_source_name(name: str) -> str:
+    """Return the unqualified lower-case table/view name used for matching."""
+    return str(name or "").strip().strip("`\"[]").lower().split(".")[-1].strip("`\"[]")
+
+
+def extract_ddl_object_metadata(ddl_text: str) -> dict:
+    """Extract table/view metadata from a CREATE TABLE/VIEW DDL document."""
+    match = re.search(DDL_OBJECT_PATTERN, _coerce_text(ddl_text), flags=re.IGNORECASE)
+    if not match:
+        return {"object_type": "", "object_name": ""}
+
+    raw_type = (match.group("object_type") or "").upper()
+    object_type = "view" if "VIEW" in raw_type else "table"
+    return {
+        "object_type": object_type,
+        "object_name": _normalize_source_name(match.group("object_name")),
+    }
+
+
 def extract_table_names_from_ddl(ddl_text: str) -> set[str]:
-    """Extract CREATE TABLE names from DDL text."""
+    """Extract queryable source names from CREATE TABLE/VIEW DDL text."""
     ddl_text = _coerce_text(ddl_text)
     if not ddl_text:
         return set()
     names = set()
     for match in re.finditer(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        DDL_SOURCE_PATTERN + r"\s+(?:IF\s+NOT\s+EXISTS\s+)?"
         r"(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?"
         r"[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?",
         ddl_text,
         flags=re.IGNORECASE,
     ):
-        names.add(match.group(1).lower())
+        normalized = _normalize_source_name(match.group(1))
+        if normalized:
+            names.add(normalized)
     return names
 
 
 def _split_ddl_statements(ddl_text: str) -> list[str]:
-    """Split a retrieval payload into individual CREATE TABLE statements."""
+    """Split a retrieval payload into individual CREATE TABLE/VIEW statements."""
     text = normalize_legacy_ddl_comments(_coerce_text(ddl_text)).strip()
     if not text:
         return []
-    chunks = re.split(r"(?=^\s*CREATE\s+TABLE\b)", text, flags=re.IGNORECASE | re.MULTILINE)
+    chunks = re.split(
+        rf"(?=^\s*{DDL_SOURCE_PATTERN}\b)",
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
     return [chunk.strip() for chunk in chunks if extract_table_names_from_ddl(chunk)]
 
 
@@ -369,7 +559,11 @@ def rank_ddl_candidates(
     can be considered.
     """
     terms = _build_query_match_terms(query)
-    supplemental = {str(name).lower() for name in supplemental_table_names or set() if name}
+    supplemental = {
+        normalized
+        for name in supplemental_table_names or set()
+        if (normalized := _normalize_source_name(name))
+    }
     by_key: dict[tuple[str, ...], dict] = {}
 
     def add(ddl_text: str, source: str, rank: int):

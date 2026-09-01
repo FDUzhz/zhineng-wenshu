@@ -566,14 +566,18 @@ def _select_review_ddl(sql: str, ddl: str | None) -> str:
         return ddl
 
     selected = []
-    for block in re.split(r"\n(?=CREATE\s+(?:TEMPORARY\s+)?TABLE\b)", ddl, flags=re.IGNORECASE):
+    for block in re.split(
+        r"\n(?=CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:TEMPORARY|TEMP)\s+)?(?:(?:MATERIALIZED\s+)?VIEW|TABLE)\b)",
+        ddl,
+        flags=re.IGNORECASE,
+    ):
         if extract_table_names_from_ddl(block) & sql_tables:
             selected.append(block.strip())
     return "\n\n".join(selected) if selected else ddl
 
 
 def _filter_ddl_to_tables(ddl_text: str, table_names) -> str:
-    """Keep only CREATE TABLE blocks whose physical tables are in ``table_names``.
+    """Keep only CREATE TABLE/VIEW blocks whose physical sources are in ``table_names``.
 
     用于把 LLM 来源精选确认的表集合，转成 SQL 生成只看的 DDL 子集。
     保留原始拼写（大小写、库名前缀）不变；匹配按小写表名进行。
@@ -585,7 +589,11 @@ def _filter_ddl_to_tables(ddl_text: str, table_names) -> str:
     if not wanted:
         return ""
     selected = []
-    for block in re.split(r"\n(?=CREATE\s+(?:TEMPORARY\s+)?TABLE\b)", ddl_text, flags=re.IGNORECASE):
+    for block in re.split(
+        r"\n(?=CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:TEMPORARY|TEMP)\s+)?(?:(?:MATERIALIZED\s+)?VIEW|TABLE)\b)",
+        ddl_text,
+        flags=re.IGNORECASE,
+    ):
         if extract_table_names_from_ddl(block) & wanted:
             selected.append(block.strip())
     return "\n\n".join(selected)
@@ -1830,4 +1838,3 @@ def run_sql_generation_pipeline(
         "pseudo_message": None,
         "timings": timings,
     }
-

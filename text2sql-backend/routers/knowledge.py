@@ -12,7 +12,7 @@ import re
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from openai import OpenAI
 from sqlalchemy.orm import Session
 import sqlglot
@@ -23,7 +23,7 @@ from core.security import get_current_user
 from core.db import get_db
 from core.models import Tenant
 from core.tenant_isolation import resolve_tenant_customer_id
-from core.config import get_default_tenant_settings
+from core.config import get_default_tenant_settings, get_effective_tenant_settings, get_platform_settings
 
 from routers.database import _connect_with_source_config
 from services.rag_retriever import (
@@ -34,6 +34,7 @@ from services.rag_retriever import (
     extract_sql_table_names,
     filter_rule_docs_by_relevance,
     filter_sql_items_by_relevance,
+    load_training_records_from_collections,
     merge_sql_search_items,
 )
 
@@ -81,6 +82,51 @@ def _coerce_ddl_list(raw_ddl) -> list[str]:
     return [str(raw_ddl)] if str(raw_ddl).strip() else []
 
 
+def _training_records(vn_instance, training_type: str | None = None) -> list[dict]:
+    return load_training_records_from_collections(vn_instance, training_type)
+
+
+def _has_training_record(vn_instance, train_id: str) -> bool:
+    return any(str(row.get("id", "")) == str(train_id) for row in _training_records(vn_instance))
+
+
+def get_business_kb_instance(tenant_id: str):
+    """Return the tenant-level business knowledge store."""
+    return app_state.get_business_kb_vn(tenant_id)
+
+
+def get_global_business_kb_instance():
+    """Return the platform-level global business knowledge store."""
+    return app_state.get_global_business_kb_vn()
+
+
+def get_global_sql_kb_instance():
+    """Return the platform-level standard SQL sample store."""
+    return app_state.get_global_sql_vn()
+
+
+def _merge_training_rows(*row_groups: list[dict]) -> list[dict]:
+    seen = set()
+    merged = []
+    for rows in row_groups:
+        for row in rows or []:
+            training_type = str(row.get("training_data_type", ""))
+            row_id = str(row.get("id", ""))
+            if row_id:
+                key = (training_type, row_id)
+            else:
+                key = (
+                    training_type,
+                    _normalize_training_text(row.get("question")),
+                    _normalize_training_text(row.get("content") or row.get("sql")),
+                )
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(row)
+    return merged
+
+
 def _extract_table_name_from_ddl(ddl: str) -> str:
     match = re.search(r"CREATE\s+(?:TABLE|VIEW)\s+([^\s(]+)", ddl or "", re.IGNORECASE)
     return match.group(1).strip("`\"'[]") if match else ""
@@ -113,8 +159,8 @@ def _related_ddl_for_item(real_vn, query_text: str, sql: str = "", max_items: in
     return deduped[:max_items]
 
 
-def _get_default_llm_client(tenant: Tenant) -> tuple[OpenAI, str]:
-    settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+def _get_default_llm_client(tenant: Tenant, platform_settings: dict | None = None) -> tuple[OpenAI, str]:
+    settings = get_effective_tenant_settings(tenant.settings if tenant else None, platform_settings)
     saved_llms = settings.get("saved_llms", [])
     default_id = settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm.get("id") == default_id), None)
@@ -340,28 +386,62 @@ def ensure_vn_instance(tenant_id: str, db: Session):
 
 
 @router.get("/api/training")
-async def get_training_data(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+async def get_training_data(
+    include_schema: bool = Query(False),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     获取当前租户的全部训练数据。
 
-    过滤掉 DDL 类型的训练数据（表结构由系统自动管理），
+    默认过滤掉 DDL 类型的训练数据（表结构由系统自动管理），
     仅返回用户手动训练的问答对和业务规则文档。
+    后台资产管理员可通过 include_schema=true 查看已写入 Vanna 的
+    DDL 记忆，用于确认表结构训练是否成功。
     """
     tenant_id = current_user["tenant_id"]
     try:
-        real_vn = ensure_vn_instance(tenant_id, db)
-        df = real_vn.get_training_data()
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        tenant_settings = get_effective_tenant_settings(
+            tenant.settings if tenant else None,
+            get_platform_settings(db),
+        )
+        role_policies = tenant_settings.get("rbac_policies", {}).get(current_user.get("role", ""), [])
+        can_view_schema_memory = (
+            current_user.get("role") == "admin"
+            or "manage_asset" in role_policies
+        )
+        if include_schema and not can_view_schema_memory:
+            raise HTTPException(status_code=403, detail="无权查看表结构训练记忆")
 
-        if df is None or df.empty:
-            return []
-        df = df.fillna("")
-        # 过滤 DDL：表结构由 train_tables 自动管理，不在此展示
-        if 'training_data_type' in df.columns:
-            df = df[df['training_data_type'] != 'ddl']
-        # 过滤 content 中以 CREATE 开头的 DDL 语句
-        if 'content' in df.columns:
-            df = df[~df['content'].astype(str).str.strip().str.upper().str.startswith('CREATE')]
-        return df.to_dict(orient='records')
+        business_vn = get_business_kb_instance(tenant_id)
+        global_business_vn = get_global_business_kb_instance()
+        global_sql_vn = get_global_sql_kb_instance()
+        records = []
+        real_vn = None
+
+        try:
+            real_vn = ensure_vn_instance(tenant_id, db)
+        except HTTPException:
+            pass
+
+        records.extend(_merge_training_rows(
+            _training_records(global_business_vn, "documentation"),
+            _training_records(business_vn, "documentation"),
+        ))
+        if real_vn is not None:
+            for row in _merge_training_rows(_training_records(global_sql_vn, "sql"), _training_records(real_vn)):
+                if row.get("training_data_type") == "ddl" and not include_schema:
+                    continue
+                if row.get("training_data_type") == "documentation":
+                    continue
+                if not include_schema and str(row.get("content", "")).strip().upper().startswith("CREATE"):
+                    continue
+                records.append(row)
+
+        return records
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -374,8 +454,8 @@ def add_training(req: TrainRequest, current_user: dict = Depends(get_current_use
     训练后 LLM 在生成 SQL 时会参考相似问题的历史 SQL 作为 Few-Shot 示例。
     """
     tenant_id = current_user["tenant_id"]
-    real_vn = ensure_vn_instance(tenant_id, db)
-    real_vn.train(question=req.question, sql=req.sql)
+    global_sql_vn = get_global_sql_kb_instance()
+    global_sql_vn.train(question=req.question, sql=req.sql)
     return {"status": "success"}
 
 
@@ -385,8 +465,39 @@ def delete_training(train_id: str, current_user: dict = Depends(get_current_user
     删除指定 ID 的训练数据（问答对或业务规则）。
     """
     tenant_id = current_user["tenant_id"]
-    real_vn = ensure_vn_instance(tenant_id, db)
-    real_vn.remove_training_data(id=train_id)
+    business_vn = get_business_kb_instance(tenant_id)
+    global_business_vn = get_global_business_kb_instance()
+    global_sql_vn = get_global_sql_kb_instance()
+
+    if _has_training_record(global_business_vn, train_id):
+        result = global_business_vn.remove_training_data(id=train_id)
+        if result is False:
+            raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+        return {"status": "success"}
+
+    if _has_training_record(business_vn, train_id):
+        result = business_vn.remove_training_data(id=train_id)
+        if result is False:
+            raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+        return {"status": "success"}
+
+    if _has_training_record(global_sql_vn, train_id):
+        result = global_sql_vn.remove_training_data(id=train_id)
+        if result is False:
+            raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+        return {"status": "success"}
+
+    try:
+        real_vn = ensure_vn_instance(tenant_id, db)
+    except HTTPException:
+        raise
+
+    if not _has_training_record(real_vn, train_id):
+        raise HTTPException(status_code=404, detail="训练数据不存在")
+
+    result = real_vn.remove_training_data(id=train_id)
+    if result is False:
+        raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
     return {"status": "success"}
 
 
@@ -411,23 +522,33 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
         raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
 
     real_vn = ensure_vn_instance(tenant_id, db)
-    client, model = _get_default_llm_client(tenant)
+    platform_settings = get_platform_settings(db)
+    settings = get_effective_tenant_settings(tenant.settings if tenant else None, platform_settings)
+    saved_llms = settings.get("saved_llms", [])
+    default_id = settings.get("default_llm_id", "")
+    target_llm = next((llm for llm in saved_llms if llm.get("id") == default_id), None) or (saved_llms[0] if saved_llms else None)
+    if not target_llm:
+        raise HTTPException(status_code=400, detail="未检测到默认大模型配置，请先在中央控制台添加模型")
+    client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
+    model = target_llm["model"]
     dialect = real_vn.config.get("dialect") or app_state.active_db_types.get(tenant_id) or "mysql"
 
     try:
-        df = real_vn.get_training_data()
-        if df is None or df.empty:
+        if kind == "docs":
+            rows = _merge_training_rows(
+                _training_records(get_global_business_kb_instance(), "documentation"),
+                _training_records(get_business_kb_instance(tenant_id), "documentation"),
+            )
+        else:
+            rows = _merge_training_rows(
+                _training_records(get_global_sql_kb_instance(), "sql"),
+                _training_records(real_vn, "sql"),
+            )
+        if not rows:
             return {"kind": kind, "dialect": dialect, "items": []}
-
-        df = df.fillna("")
-        if "training_data_type" not in df.columns:
-            return {"kind": kind, "dialect": dialect, "items": []}
-
-        target_type = "documentation" if kind == "docs" else "sql"
-        df = df[df["training_data_type"] == target_type].head(max(1, min(req.max_items or 50, 100)))
 
         results = []
-        for _, row in df.iterrows():
+        for row in rows[:max(1, min(req.max_items or 50, 100))]:
             item_id = str(row.get("id", ""))
             if kind == "docs":
                 clean_content = _clean_doc_prefix(str(row.get("content", "")))
@@ -550,8 +671,8 @@ async def train_business_rule(req: DocRequest, current_user: dict = Depends(get_
         prefix = f"[TENANT:{tenant_id}]" if scope in ("tenant", "personal") else "[GLOBAL]"
         final_text = f"{prefix} {req.content.strip()}"
 
-        real_vn = ensure_vn_instance(tenant_id, db)
-        real_vn.train(documentation=final_text)
+        business_vn = get_global_business_kb_instance() if scope not in ("tenant", "personal") else get_business_kb_instance(tenant_id)
+        business_vn.train(documentation=final_text)
         scope_label = "企业" if scope in ("tenant", "personal") else "全局"
         return {"status": "success", "message": f"成功将{scope_label}业务规则录入 AI 大脑"}
     except Exception as e:
@@ -571,9 +692,14 @@ async def search_knowledge_base(q: str, current_user: dict = Depends(get_current
         return {"data": []}
     try:
         real_vn = ensure_vn_instance(tenant_id, db)
-        df = real_vn.get_training_data()
-        training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
-        similar_sqls = real_vn.get_similar_question_sql(q)
+        global_sql_vn = get_global_sql_kb_instance()
+        local_rows = _training_records(real_vn, "sql")
+        global_rows = _training_records(global_sql_vn, "sql")
+        training_rows = _merge_training_rows(global_rows, local_rows)
+        similar_sqls = merge_sql_search_items(
+            global_sql_vn.get_similar_question_sql(q) or [],
+            real_vn.get_similar_question_sql(q) or [],
+        )
         sql_keyword_corpus = build_sql_search_corpus(training_rows)
         similar_sqls = merge_sql_search_items(similar_sqls, sql_keyword_corpus)
         similar_sqls = filter_sql_items_by_relevance(q, similar_sqls)
@@ -606,18 +732,23 @@ async def search_knowledge_documentation(q: str, current_user: dict = Depends(ge
         return {"status": "success", "data": []}
 
     try:
-        real_vn = ensure_vn_instance(tenant_id, db)
+        business_vn = get_business_kb_instance(tenant_id)
+        global_business_vn = get_global_business_kb_instance()
 
-        # 调用 Vanna 的 documentation 专用检索方法，并按企业作用域过滤结果
-        similar_docs = real_vn.get_related_documentation(question=q) or []
+        # 调用共享业务知识库的 documentation 专用检索方法，并按企业作用域过滤结果
+        similar_docs = []
+        similar_docs.extend(global_business_vn.get_related_documentation(question=q) or [])
+        similar_docs.extend(business_vn.get_related_documentation(question=q) or [])
         similar_docs = _filter_rule_docs_by_scope(
             similar_docs,
             current_user.get("username", ""),
             tenant_id,
         )
         similar_docs = filter_rule_docs_by_relevance(q, similar_docs)
-        df = real_vn.get_training_data()
-        training_rows = df.fillna("").to_dict(orient="records") if df is not None and not df.empty else []
+        training_rows = _merge_training_rows(
+            _training_records(global_business_vn, "documentation"),
+            _training_records(business_vn, "documentation"),
+        )
 
         # 将纯文本字符串列表包装为前端 Table 可渲染的统一格式
         results = []

@@ -17,7 +17,7 @@ import tiktoken
 
 from schemas.payloads import AskRequest, RunSQLRequest, AnalyzeRequest, RefreshSuggestionsRequest, ExtractRuleRequest, AnswerFeedbackRequest
 from core.state import app_state
-from core.config import DATA_DIR, get_default_tenant_settings, get_effective_tenant_settings
+from core.config import DATA_DIR, get_default_tenant_settings, get_effective_tenant_settings, get_platform_settings
 from core.logging import get_logger
 from core.security import get_current_user
 from core.tenant_isolation import resolve_tenant_customer_id
@@ -77,6 +77,10 @@ from services.rag_retriever import (
 from core.db import SessionLocal, get_db
 from core.models import AnalysisTemplateVersion, InsightReport, ResultArtifact, Tenant
 from repositories.analysis import append_event, get_owned_run, new_id
+
+
+def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
+    return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
 
 import sqlglot
 from sqlglot import exp
@@ -288,7 +292,7 @@ def run_sql_direct(request: RunSQLRequest, current_user: dict = Depends(get_curr
 def _prepare_analysis_context(request: AnalyzeRequest, current_user: dict, db: Session):
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    tenant_settings = _tenant_effective_settings(db, tenant)
     if request.automatic and not tenant_settings.get("analysis_auto_report_enabled", True):
         raise HTTPException(status_code=409, detail="自动综合报告尚未对当前租户开启")
     saved_llms = tenant_settings.get("saved_llms", [])
@@ -800,7 +804,7 @@ def get_dynamic_suggestions(llm_id: str = None, current_user: dict = Depends(get
     """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    tenant_settings = _tenant_effective_settings(db, tenant)
 
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
@@ -913,7 +917,7 @@ def refresh_suggestions(request: RefreshSuggestionsRequest, current_user: dict =
     """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    tenant_settings = _tenant_effective_settings(db, tenant)
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
@@ -1000,7 +1004,7 @@ async def extract_rule_from_history(request: ExtractRuleRequest, current_user: d
     """
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    tenant_settings = _tenant_effective_settings(db, tenant)
     saved_llms = tenant_settings.get("saved_llms", [])
     default_id = tenant_settings.get("default_llm_id", "")
     target_llm = next((llm for llm in saved_llms if llm["id"] == request.llm_id), None)
@@ -1089,9 +1093,9 @@ async def record_answer_feedback(request: AnswerFeedbackRequest, current_user: d
     knowledge_items = []
     if should_remember:
         try:
-            tenant_vn = app_state.get_vn(tenant_id)
+            business_kb_vn = app_state.get_business_kb_vn(tenant_id)
             tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-            tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+            tenant_settings = _tenant_effective_settings(db, tenant)
             saved_llms = tenant_settings.get("saved_llms", [])
             default_llm_id = tenant_settings.get("default_llm_id", "")
             target_llm = next((llm for llm in saved_llms if llm.get("id") == default_llm_id), None)
@@ -1105,7 +1109,7 @@ async def record_answer_feedback(request: AnswerFeedbackRequest, current_user: d
             )
             for item in knowledge_items:
                 await asyncio.to_thread(
-                    tenant_vn.train,
+                    business_kb_vn.train,
                     documentation=build_positive_feedback_memory(tenant_id, item),
                 )
             memory_saved = True

@@ -639,6 +639,21 @@ def test_rule_table_constraints_distinguish_required_and_forbidden_tables():
     assert forbidden == {"mka_memberses"}
 
 
+def test_filter_ddl_to_tables_keeps_views_selected_by_rag():
+    pytest.importorskip("structlog")
+    from services.sql_generation import _filter_ddl_to_tables
+
+    ddl = (
+        "CREATE VIEW `analytics`.`v_aiagent_member_analysis` AS SELECT 1;\n"
+        "CREATE TABLE `orders` (id INT);"
+    )
+
+    filtered = _filter_ddl_to_tables(ddl, {"v_aiagent_member_analysis"})
+
+    assert "v_aiagent_member_analysis" in filtered
+    assert "orders" not in filtered
+
+
 def _call_pipeline(mock_llm_client, mock_vanna, question, max_rounds=1, **kwargs):
     """便捷包装：调用 SQL 生成管线。"""
     from routers.chat import run_sql_generation_pipeline

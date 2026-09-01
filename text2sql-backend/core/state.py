@@ -8,10 +8,11 @@ LLM 客户端初始化等应用级共享状态。
 import os
 import urllib.request
 from openai import OpenAI
-from core.config import DATA_DIR
+from core.config import DATA_DIR, PLATFORM_TENANT_ID
 from core.vanna_custom import CustomizedVanna
 from core.settings import get_settings
 from core.logging import get_logger
+from services.rag_retriever import load_training_records_from_collections
 
 _settings = get_settings()
 logger = get_logger()
@@ -37,6 +38,8 @@ class AppState:
 
     def __init__(self):
         self.vn_instances = {}
+        self.business_kb_instances = {}
+        self.shared_sql_instances = {}
         self.active_db_names = {}
         self.active_db_types = {}
 
@@ -74,6 +77,83 @@ class AppState:
             self.vn_instances[tenant_id] = vn
 
         return self.vn_instances[tenant_id]
+
+    def get_business_kb_vn(self, tenant_id: str):
+        """
+        获取租户共享的业务知识库 Vanna 实例。
+
+        该实例只承载业务规则、术语字典和指标口径等 documentation
+        训练数据，不绑定具体数据源。DDL 和 SQL few-shot 仍保留在
+        当前数据源对应的 Vanna 实例中。
+        """
+        if tenant_id not in self.business_kb_instances:
+            logger.info("正在为企业租户挂载共享业务知识库", tenant_id=tenant_id)
+            kb_vector_path = os.path.join(DATA_DIR, f'chroma_kb_{tenant_id}')
+
+            vn = CustomizedVanna(client=self.client, config={
+                'model': self.CURRENT_LLM_MODEL,
+                'dialect': 'generic',
+                'path': kb_vector_path
+            })
+            vn.allow_llm_to_see_data = False
+
+            self.business_kb_instances[tenant_id] = vn
+
+        return self.business_kb_instances[tenant_id]
+
+    def get_global_business_kb_vn(self):
+        """Return the platform-wide business knowledge store."""
+        return self.get_business_kb_vn(PLATFORM_TENANT_ID)
+
+    def get_global_sql_vn(self):
+        """Return the platform-wide standard SQL sample store."""
+        if "global" not in self.shared_sql_instances:
+            logger.info("正在挂载平台级标准 SQL 经验库")
+            sql_vector_path = os.path.join(DATA_DIR, "chroma_sql_global")
+            vn = CustomizedVanna(client=self.client, config={
+                'model': self.CURRENT_LLM_MODEL,
+                'dialect': 'generic',
+                'path': sql_vector_path
+            })
+            vn.allow_llm_to_see_data = False
+            self.shared_sql_instances["global"] = vn
+        return self.shared_sql_instances["global"]
+
+    def migrate_documentation_to_business_kb(self, tenant_id: str, source_vn) -> int:
+        """
+        Move legacy documentation from a data-source vector store into the
+        tenant-level business knowledge store.
+        """
+        business_vn = self.get_business_kb_vn(tenant_id)
+        if business_vn is source_vn:
+            return 0
+
+        rows = load_training_records_from_collections(source_vn, "documentation")
+        rows = [row for row in rows if str(row.get("content", "")).strip()]
+        if not rows:
+            return 0
+
+        existing_docs = {
+            str(row.get("content", "")).strip()
+            for row in load_training_records_from_collections(business_vn, "documentation")
+            if str(row.get("content", "")).strip()
+        }
+
+        moved = 0
+        for row in rows:
+            doc = str(row.get("content", "")).strip()
+            if doc not in existing_docs:
+                business_vn.train(documentation=doc)
+                existing_docs.add(doc)
+                moved += 1
+
+            row_id = str(row.get("id", "")).strip()
+            if row_id:
+                source_vn.remove_training_data(id=row_id)
+
+        if moved:
+            logger.info("已迁移数据源业务文档到共享知识库", tenant_id=tenant_id, count=moved)
+        return moved
 
     def _init_sample_db(self, tenant_id: str):
         """

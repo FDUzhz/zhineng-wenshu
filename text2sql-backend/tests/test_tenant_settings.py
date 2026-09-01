@@ -14,3 +14,25 @@ def test_explicit_tenant_feature_override_wins():
     settings = get_effective_tenant_settings({"analysis_run_enabled": False})
 
     assert settings["analysis_run_enabled"] is False
+
+
+def test_platform_llm_pool_is_inherited_when_tenant_override_is_empty():
+    settings = get_effective_tenant_settings(
+        {
+            "saved_llms": [],
+            "default_llm_id": "",
+            "planner_llm_id": "",
+            "preview_semantic_llm_id": "",
+        },
+        {
+            "saved_llms": [{"id": "platform_llm", "model": "gpt-4o-mini"}],
+            "default_llm_id": "platform_llm",
+            "planner_llm_id": "platform_llm",
+            "preview_semantic_llm_id": "platform_llm",
+        },
+    )
+
+    assert settings["saved_llms"] == [{"id": "platform_llm", "model": "gpt-4o-mini"}]
+    assert settings["default_llm_id"] == "platform_llm"
+    assert settings["planner_llm_id"] == "platform_llm"
+    assert settings["preview_semantic_llm_id"] == "platform_llm"

@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from openai import OpenAI
 from sqlalchemy.orm import Session
 
-from core.config import get_effective_tenant_settings
+from core.config import get_effective_tenant_settings, get_platform_settings
 from core.db import SessionLocal
 from core.logging import get_logger
 from core.models import AnalysisTemplateVersion, Tenant
@@ -55,6 +55,7 @@ from services.analysis.source_selection import (
     select_relevant_sources,
     select_relevant_sources_fast,
 )
+from services.business_kb_migration import get_migrated_source_ids, mark_source_migrated
 from services.context_gate import compact_history_for_context_gate, resolve_conversational_query
 from services.query_context import QueryContext, QueryTrace, RetrievedContext
 from services.rag_retriever import (
@@ -73,6 +74,7 @@ from services.rag_retriever import (
     filter_similar_sql_items,
     hybrid_retrieve_ddl,
     hybrid_retrieve_rule_docs,
+    merge_sql_search_items,
 )
 from services.sql_execution import ExecutionCancelledError, execute_sql_with_timeout
 from services.streaming import normalize_legacy_event
@@ -123,6 +125,10 @@ from services.chat_support import (
 logger = get_logger(component="chat_workflow")
 
 
+def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
+    return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
+
+
 PREVIEW_SEMANTIC_MIN_CONFIDENCE = 0.7
 # A source preview contains at most 20 rows. Keeping every observed value in
 # that bounded sample recognises ordinary status/channel enums without an
@@ -132,6 +138,14 @@ PREVIEW_SEMANTIC_CACHE_SIZE = 256
 PREVIEW_SEMANTIC_PROMPT_VERSION = "relaxed-low-cardinality-v3"
 _preview_semantic_cache: OrderedDict[str, dict] = OrderedDict()
 _preview_semantic_cache_lock = Lock()
+
+
+def _apply_vn_llm_config(vn_instance, client, model: str, temperature: float) -> None:
+    vn_instance.client = client
+    vn_instance.model = model
+    vn_instance.config['model'] = model
+    vn_instance.config['temperature'] = temperature
+    vn_instance.temperature = temperature
 
 
 def _preview_value_key(value) -> str:
@@ -606,7 +620,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
 
         # ---- 获取租户配置 ----
         tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-        tenant_settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+        tenant_settings = _tenant_effective_settings(db, tenant)
         template_definition = None
         template_guidance = ""
         active_run = get_owned_run(db, request.analysis_run_id, tenant_id, username) if request.analysis_run_id else None
@@ -809,16 +823,41 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
 
         # ---- 初始化租户 VN 实例 ----
         tenant_vn = app_state.get_vn(tenant_id)
-        tenant_vn.client = new_client
-        tenant_vn.model = target_llm["model"]
-        tenant_vn.config['model'] = target_llm["model"]
-        tenant_vn.config['temperature'] = float(tenant_settings.get("temperature", 0.1))
-        tenant_vn.temperature = float(tenant_settings.get("temperature", 0.1))
+        business_kb_vn = app_state.get_business_kb_vn(tenant_id)
+        global_business_kb_vn = app_state.get_global_business_kb_vn()
+        global_sql_vn = app_state.get_global_sql_vn()
+        vn_temperature = float(tenant_settings.get("temperature", 0.1))
+        _apply_vn_llm_config(tenant_vn, new_client, target_llm["model"], vn_temperature)
+        _apply_vn_llm_config(business_kb_vn, new_client, target_llm["model"], vn_temperature)
+        _apply_vn_llm_config(global_business_kb_vn, new_client, target_llm["model"], vn_temperature)
+        _apply_vn_llm_config(global_sql_vn, new_client, target_llm["model"], vn_temperature)
 
         active_db_name = app_state.active_db_names.get(tenant_id, "")
         active_db_type = app_state.active_db_types.get(tenant_id) or tenant_vn.config.get("dialect", "sqlite")
         tenant_vn.dialect = active_db_type
         tenant_vn.config['dialect'] = active_db_type
+        business_kb_vn.dialect = active_db_type
+        business_kb_vn.config['dialect'] = active_db_type
+
+        active_source_id = str(tenant_settings.get("default_data_source_id") or "")
+        migrated_source_ids = get_migrated_source_ids(tenant.settings if tenant else tenant_settings)
+        if active_source_id and active_source_id not in migrated_source_ids:
+            try:
+                await asyncio.to_thread(
+                    app_state.migrate_documentation_to_business_kb,
+                    tenant_id,
+                    tenant_vn,
+                )
+                if tenant:
+                    mark_source_migrated(db, tenant, active_source_id)
+                    tenant_settings = _tenant_effective_settings(db, tenant)
+            except Exception as e:
+                logger.warning(
+                    "业务知识库一次性迁移失败，跳过本次自动迁移",
+                    tenant_id=tenant_id,
+                    source_id=active_source_id,
+                    error=str(e),
+                )
 
         # 注入数据隔离条件：优先使用租户配置的业务 CustomerId。
         normalized_customer_id = resolve_tenant_customer_id(tenant)
@@ -981,7 +1020,10 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         # ====== RAG 混合检索增强 ======
         retrieved_context = RetrievedContext()
         keyword_docs_start = time.time()
-        keyword_docs_cache = _load_keyword_docs_from_training_data(tenant_vn, username, tenant_id)
+        keyword_docs_cache = list(dict.fromkeys(
+            _load_keyword_docs_from_training_data(global_business_kb_vn, username, tenant_id)
+            + _load_keyword_docs_from_training_data(business_kb_vn, username, tenant_id)
+        ))
         query_trace.add("keyword_docs_loaded", {
             "doc_count": len(keyword_docs_cache or []),
             "elapsed_ms": _elapsed_ms(keyword_docs_start),
@@ -990,7 +1032,9 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         try:
             # 召回并过滤业务规则（直接调用过滤逻辑，不 monkey-patch 单例）
             rules_start = time.time()
-            _raw_docs = tenant_vn.get_related_documentation(question=actual_search_query) or []
+            _raw_docs = []
+            _raw_docs.extend(global_business_kb_vn.get_related_documentation(question=actual_search_query) or [])
+            _raw_docs.extend(business_kb_vn.get_related_documentation(question=actual_search_query) or [])
             _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, username, tenant_id)
             matched_rule_docs = hybrid_retrieve_rule_docs(
                 query=actual_search_query,
@@ -1109,9 +1153,9 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             【专属业务逻辑防坑指南（极其重要）】
             1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件：`(IsRebate = 0 OR IsRebate IS NULL)` 过滤返利。
             2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
-            3. 首购判定红线：判断首购【绝对禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
+            3. 首购判定红线：判断首购【禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
             4. 积分与余额口径：计算会员可用积分余额必须使用主表 `TotalPoints - UsePoints`。统计积分增减【次数】时，去 `mka_integraldetails` 表按 `PointType` (0=收入, 1=支出) 统计，绝不能用积分流水去累加算余额！
-            5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【绝对禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
+            5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
             """
 
             # 数据物理隔离红线
@@ -1160,7 +1204,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             - 【聚合嵌套红线】：当你需要统计"满足某类聚合特征的对象总数"时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
             - 【全局衍生指标换算铁律】：如果查询"占比"、"比例"、"某某率"，你【必须】自己在 SQL 中进行除法运算！
                a. 必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
-               b. 【绝对禁止】在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），若你在 SQL 中乘 100 会导致图表数据放大一百倍的严重错误！
+               b. 禁止在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），若你在 SQL 中乘 100 会导致图表数据放大一百倍的严重错误！
             """
 
             # 获取相关表 DDL
@@ -1173,7 +1217,10 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 _early_sql_items = get_cached_rag_similar(question_cache_key) or []
                 if not _early_sql_items:
                     try:
-                        _early_sql_items = tenant_vn.get_similar_question_sql(actual_search_query) or []
+                        _early_sql_items = merge_sql_search_items(
+                            global_sql_vn.get_similar_question_sql(actual_search_query) or [],
+                            tenant_vn.get_similar_question_sql(actual_search_query) or [],
+                        )
                         set_cached_rag_similar(question_cache_key, _early_sql_items)
                     except Exception:
                         _early_sql_items = []
@@ -1791,6 +1838,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         planner_llm_model=planner_llm["model"],
                         analysis_run_id=request.analysis_run_id,
                         template_definition=template_definition,
+                        business_kb_vn=business_kb_vn,
                         preferred_table_names=_selected_source_keys,
                     )
                     def persist_completed_subtask(result: dict):
@@ -1949,7 +1997,10 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
 
                 if similar_items is None:
                     try:
-                        similar_items = tenant_vn.get_similar_question_sql(actual_search_query) or []
+                        similar_items = merge_sql_search_items(
+                            global_sql_vn.get_similar_question_sql(actual_search_query) or [],
+                            tenant_vn.get_similar_question_sql(actual_search_query) or [],
+                        )
                     except Exception:
                         similar_items = []
                     set_cached_rag_similar(question_cache_key, similar_items)
@@ -2379,11 +2430,11 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                     "suggestions": ["追问1", "追问2"]
                 }}
 
-                【chart字段极度严苛的红线规则】：
+                【chart字段红线规则】：
                 1. 仅限可选值：table, bar, line, pie
-                2. 【一票否决】：如果【系统物理判定】为"否"，【强制】输出 table，绝对禁止画图！
+                2. 【一票否决】：如果【系统物理判定】为"否"，【强制】输出 table，禁止画图！
                 3. 【一票否决】：如果用户明确是在查"明细"、"名单"或数据只有 1 条，【强制】输出 table！
-                4. 【强烈建议画图】：如果【系统物理判定】为"是"，且含有分类维度，请务必选择 bar, line 或 pie！
+                4. 【建议画图】：如果【系统物理判定】为"是"，且含有分类维度，请务必选择 bar, line 或 pie！
                 """
 
                 response = await asyncio.to_thread(

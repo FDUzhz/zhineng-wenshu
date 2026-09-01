@@ -9,14 +9,24 @@ from services.rag_retriever import (
     estimate_rule_retrieval_quality,
     estimate_similar_sql_quality,
     extract_table_names_from_ddl,
+    _load_ddl_docs_from_training_data,
     filter_rule_docs_by_relevance,
     filter_similar_sql_items,
     filter_sql_items_by_relevance,
     hybrid_retrieve_ddl,
     hybrid_retrieve_rule_docs,
+    load_training_records_from_collections,
     merge_sql_search_items,
     rank_ddl_candidates,
 )
+
+
+class _FakeCollection:
+    def __init__(self, documents):
+        self._documents = documents
+
+    def get(self):
+        return {"documents": self._documents, "ids": [str(i) for i, _ in enumerate(self._documents)]}
 
 
 def test_hybrid_retrieve_ddl_merges_vector_and_keyword_matches():
@@ -45,6 +55,61 @@ def test_hybrid_retrieve_ddl_accepts_vanna_list_output():
     assert "member_login" in ddl
 
 
+def test_load_ddl_docs_reads_ddl_collection_when_training_data_is_broken():
+    class FakeVn:
+        ddl_collection = _FakeCollection([
+            "CREATE TABLE `bis_store` (CityName String -- 城市, StoreName String -- 门店名称);"
+        ])
+
+        def get_training_data(self):
+            raise ValueError("bad sql training document")
+
+    docs = _load_ddl_docs_from_training_data(FakeVn())
+
+    assert len(docs) == 1
+    assert "bis_store" in docs[0]
+
+
+def test_load_training_records_keeps_malformed_sql_deletable():
+    class FakeVn:
+        sql_collection = _FakeCollection([
+            '{"question": "门店数", "sql": "SELECT count(*) FROM bis_store"}',
+            "SELECT count(*) FROM legacy_bad_sql",
+        ])
+        ddl_collection = _FakeCollection(["CREATE TABLE bis_store (StoreId Int32);"])
+        documentation_collection = _FakeCollection(["[GLOBAL] 门店主数据使用 bis_store"])
+
+    records = load_training_records_from_collections(FakeVn())
+
+    assert [record["training_data_type"] for record in records] == [
+        "sql",
+        "sql",
+        "ddl",
+        "documentation",
+    ]
+    assert records[0]["question"] == "门店数"
+    assert records[1]["id"] == "1"
+    assert "training_data_error" in records[1]
+    assert records[2]["content"].startswith("CREATE TABLE bis_store")
+
+
+def test_load_training_records_marks_tables_and_views_from_ddl_collection():
+    class FakeVn:
+        ddl_collection = _FakeCollection([
+            "CREATE TABLE dbo.bis_store (StoreId Int32);",
+            "CREATE OR REPLACE VIEW dbo.v_city_store AS SELECT CityName FROM dbo.bis_store;",
+            "CREATE MATERIALIZED VIEW mv_store_daily AS SELECT StoreId FROM bis_store;",
+        ])
+
+    records = load_training_records_from_collections(FakeVn(), "ddl")
+
+    assert [(row["object_type"], row["object_name"]) for row in records] == [
+        ("table", "bis_store"),
+        ("view", "v_city_store"),
+        ("view", "mv_store_daily"),
+    ]
+
+
 def test_hybrid_retrieve_ddl_includes_rule_supplemental_tables():
     vector_ddl = "CREATE TABLE `mka_memberses` (\n  Id String\n);"
     ddl_corpus = [
@@ -64,6 +129,23 @@ def test_hybrid_retrieve_ddl_includes_rule_supplemental_tables():
     assert "unrelated_orders" not in ddl
 
 
+def test_hybrid_retrieve_ddl_includes_supplemental_views_with_qualified_names():
+    ddl_corpus = [
+        "CREATE VIEW `analytics`.`v_aiagent_member_analysis` AS SELECT MemberId, CustomerId, CreatedTime FROM members;",
+        "CREATE VIEW `analytics`.`v_unrelated_product_analysis` AS SELECT ProductId FROM products;",
+    ]
+
+    ddl = hybrid_retrieve_ddl(
+        "历史累计已注册会员数量",
+        vector_ddl="",
+        ddl_corpus=ddl_corpus,
+        supplemental_table_names={"analytics.v_aiagent_member_analysis"},
+    )
+
+    assert "v_aiagent_member_analysis" in ddl
+    assert "v_unrelated_product_analysis" not in ddl
+
+
 def test_ddl_ranking_keeps_keyword_matched_table_ahead_of_noisy_vector_results():
     vector_ddl = "\n".join(
         f"CREATE TABLE noise_{index} (Id String);" for index in range(10)
@@ -80,6 +162,37 @@ def test_ddl_ranking_keeps_keyword_matched_table_ahead_of_noisy_vector_results()
     assert selected.count("CREATE TABLE orders") == 1
 
 
+def test_ddl_ranking_corrects_wrong_vector_top1_for_city_store_count():
+    wrong_vector = "CREATE TABLE lgs_fleeinggoodsrecords (CityName String COMMENT '扫码地城市名称');"
+    corpus = [
+        wrong_vector,
+        (
+            "CREATE TABLE bis_store ("
+            "StoreId Int32 COMMENT '门店ID', "
+            "StoreName String COMMENT '门店名称', "
+            "CityName String COMMENT '城市'"
+            ") COMMENT '门店主表';"
+        ),
+    ]
+
+    selected = hybrid_retrieve_ddl("统计各城市下分别有多少家门店？", wrong_vector, corpus, max_items=1)
+
+    assert "bis_store" in selected
+    assert "lgs_fleeinggoodsrecords" not in selected
+
+
+def test_ddl_ranking_matches_common_english_schema_names_from_chinese_query():
+    wrong_vector = "CREATE TABLE lgs_fleeinggoodsrecords (CityName String);"
+    corpus = [
+        wrong_vector,
+        "CREATE TABLE bis_store (StoreId Int32, StoreName String, CityName String);",
+    ]
+
+    ranked = rank_ddl_candidates("统计各城市下分别有多少家门店？", wrong_vector, corpus)
+
+    assert ranked[0]["tables"] == {"bis_store"}
+
+
 def test_vector_only_ddl_does_not_create_artificial_high_quality():
     selected = "CREATE TABLE unrelated (Id String);"
 
@@ -90,9 +203,10 @@ def test_extract_table_names_from_ddl_handles_quoted_names():
     ddl = """
     CREATE TABLE `mka_memberses` (Id String);
     CREATE TABLE "ord_orders" (Id String);
+    CREATE OR REPLACE VIEW [v_member_summary] AS SELECT 1;
     """
 
-    assert extract_table_names_from_ddl(ddl) == {"mka_memberses", "ord_orders"}
+    assert extract_table_names_from_ddl(ddl) == {"mka_memberses", "ord_orders", "v_member_summary"}
 
 
 def test_filter_similar_sql_items_removes_cross_dialect_clickhouse_examples():

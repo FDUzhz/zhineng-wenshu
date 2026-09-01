@@ -15,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
-from core.config import get_effective_tenant_settings
+from core.config import get_effective_tenant_settings, get_platform_settings
 from core.db import SessionLocal, get_db
 from core.models import (
     AnalysisRun, AnalysisSource, AnalysisStep, AnalysisTemplate,
@@ -61,6 +61,10 @@ from services.sql_execution import (
 
 
 router = APIRouter()
+
+
+def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
+    return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
 FILTER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=6)
 
 
@@ -108,7 +112,7 @@ def create_analysis_run(
     """Create a durable run and immediately expose an event URL to the UI."""
     tenant_id, username = _identity(current_user)
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     if not settings.get("analysis_run_enabled", False):
         raise HTTPException(status_code=409, detail="可追溯分析链路尚未对当前租户开启，已回退兼容问答链路")
     policy_snapshot = {
@@ -203,7 +207,7 @@ def get_analysis_run(
     if not run:
         raise HTTPException(status_code=404, detail="分析任务不存在")
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     return build_run_snapshot(db, run, _can_view_physical_schema(settings, current_user))
 
 
@@ -214,7 +218,7 @@ def get_analysis_capabilities(
 ):
     tenant_id, _ = _identity(current_user)
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     return {
         "analysis_run_enabled": bool(settings.get("analysis_run_enabled", False)),
         "auto_reasoning": bool(settings.get("analysis_auto_reasoning", True)),
@@ -318,7 +322,7 @@ def get_artifact_filter_schema(
     if not artifact:
         raise HTTPException(status_code=404, detail="数据结果不存在")
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     policies = _role_policies(settings, current_user)
     allow_sensitive = current_user.get("role") == "admin" or "filter_sensitive_fields" in policies
     return {"artifact_id": artifact.id, **build_filter_schema(
@@ -342,7 +346,7 @@ def get_artifact_filter_options(
     if not artifact:
         raise HTTPException(status_code=404, detail="数据结果不存在")
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     policies = _role_policies(settings, current_user)
     allowed_schema = filterable_schema(
         artifact.schema_json or [],
@@ -453,7 +457,7 @@ def create_filtered_view(
         raise HTTPException(status_code=404, detail="分析任务不存在")
     filters = [item.model_dump() for item in request.filters]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     policies = _role_policies(settings, current_user)
     allowed_filter_schema = filterable_schema(
         artifact.schema_json or [],
@@ -931,7 +935,7 @@ def create_template_from_run(
     ).first():
         raise HTTPException(status_code=409, detail="当前分析没有可核验的数据结果，不能保存模板")
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     if not settings.get("analysis_templates_enabled", True):
         raise HTTPException(status_code=409, detail="分析模板功能尚未对当前租户开启")
     policies = _role_policies(settings, current_user)
@@ -996,7 +1000,7 @@ def list_analysis_templates(
         AnalysisTemplate.status != "archived",
     ).order_by(AnalysisTemplate.updated_at.desc()).all()
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     policies = _role_policies(settings, current_user)
     can_publish = bool({"manage_asset", "publish_analysis_template"} & policies)
     response = []
@@ -1052,7 +1056,7 @@ def list_analysis_template_versions(
 
 def _publish_template_version(db, template, version_number, current_user):
     tenant = db.query(Tenant).filter(Tenant.id == template.tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     policies = _role_policies(settings, current_user)
     if not ({"manage_asset", "publish_analysis_template"} & policies):
         raise HTTPException(status_code=403, detail="当前角色无权发布租户模板")
@@ -1112,7 +1116,7 @@ def archive_analysis_template(
     if not template:
         raise HTTPException(status_code=404, detail="分析模板不存在")
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     policies = _role_policies(settings, current_user)
     if template.owner_username != username and not ({"manage_asset", "publish_analysis_template"} & policies):
         raise HTTPException(status_code=403, detail="当前角色无权归档该模板")
@@ -1130,7 +1134,7 @@ def run_analysis_template(
 ):
     tenant_id, username = _identity(current_user)
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     if not settings.get("analysis_templates_enabled", True):
         raise HTTPException(status_code=409, detail="分析模板功能尚未对当前租户开启")
     template = db.query(AnalysisTemplate).filter(

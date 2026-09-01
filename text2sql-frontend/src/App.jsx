@@ -21,6 +21,29 @@ const { Title } = Typography;
 
 import API_BASE from './config';
 
+const parseAssetSearchText = (value) => {
+  const parts = String(value || '')
+    .split(/[\s,，；;]+/)
+    .map(part => part.trim())
+    .filter(Boolean);
+
+  return parts.reduce((acc, part) => {
+    const lowerPart = part.toLowerCase();
+    if (lowerPart.startsWith('-') || lowerPart.startsWith('!')) {
+      const keyword = lowerPart.slice(1).trim();
+      if (keyword) acc.exclude.push(keyword);
+      return acc;
+    }
+    if (lowerPart.startsWith('exclude:') || lowerPart.startsWith('排除:')) {
+      const keyword = lowerPart.split(':').slice(1).join(':').trim();
+      if (keyword) acc.exclude.push(keyword);
+      return acc;
+    }
+    acc.include.push(lowerPart);
+    return acc;
+  }, { include: [], exclude: [] });
+};
+
 const SESSION_SYNC_DEBOUNCE_MS = 1200;
 const SESSION_SYNC_RETRY_MS = 3000;
 const getSessionSyncKey = (dbName, sessionId) => `${dbName}\u0000${sessionId}`;
@@ -123,6 +146,7 @@ export default function App() {
   const canTrainGlobalKB = checkPermission('train_kb_global');
   const canTrainSqlKB = checkPermission('train_kb_sql');
   const canTrainKB = canTrainPersonalKB || canTrainGlobalKB || canTrainSqlKB;
+  const canViewKnowledgePanel = canTrainKB || canManageAsset;
   const canConfigLLM = checkPermission('config_llm');
   const canSwitchLlm = checkPermission('switch_llm');
   const canValidateKnowledge = currentUser?.role === 'admin';
@@ -165,7 +189,7 @@ export default function App() {
   const [searchSqlResults, setSearchSqlResults] = useState(null);
   const [searchDocResults, setSearchDocResults] = useState(null);
   const [knowledgeValidationResult, setKnowledgeValidationResult] = useState(null);
-  const [kbActiveTab, setKbActiveTab] = useState((canTrainPersonalKB || canTrainGlobalKB) ? 'docs' : 'sqls');
+  const [kbActiveTab, setKbActiveTab] = useState((canTrainPersonalKB || canTrainGlobalKB) ? 'docs' : (canTrainSqlKB ? 'sqls' : 'schemas'));
   const [ruleText, setRuleText] = useState('');
   const [ruleScope, setRuleScope] = useState('tenant');
   const [systemUsers, setSystemUsers] = useState([]);
@@ -176,9 +200,16 @@ export default function App() {
   }, [canTrainPersonalKB, canTrainGlobalKB]);
 
   useEffect(() => {
-    if (kbActiveTab === 'docs' && !canTrainPersonalKB && !canTrainGlobalKB) setKbActiveTab('sqls');
-    if (kbActiveTab === 'sqls' && !canTrainSqlKB && (canTrainPersonalKB || canTrainGlobalKB)) setKbActiveTab('docs');
-  }, [kbActiveTab, canTrainPersonalKB, canTrainGlobalKB, canTrainSqlKB]);
+    if (kbActiveTab === 'docs' && !canTrainPersonalKB && !canTrainGlobalKB && !canManageAsset) {
+      setKbActiveTab(canTrainSqlKB ? 'sqls' : 'schemas');
+    }
+    if (kbActiveTab === 'sqls' && !canTrainSqlKB) {
+      setKbActiveTab((canTrainPersonalKB || canTrainGlobalKB) ? 'docs' : 'schemas');
+    }
+    if (kbActiveTab === 'schemas' && !canManageAsset) {
+      setKbActiveTab((canTrainPersonalKB || canTrainGlobalKB) ? 'docs' : 'sqls');
+    }
+  }, [kbActiveTab, canTrainPersonalKB, canTrainGlobalKB, canTrainSqlKB, canManageAsset]);
 
   const [userSearchText, setUserSearchText] = useState('');
   const [sessionSearchText, setSessionSearchText] = useState('');
@@ -987,7 +1018,8 @@ export default function App() {
   const fetchKBData = async () => {
     setIsLoadingKB(true);
     try {
-      const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}`);
+      const includeSchema = canManageAsset ? '&include_schema=true' : '';
+      const response = await axios.get(`${API_BASE}/api/training?t=${Date.now()}${includeSchema}`);
       setKbData(response.data);
     } catch { message.error(`获取失败`); }
     finally { setIsLoadingKB(false); }
@@ -1668,6 +1700,7 @@ export default function App() {
   };
 
   const sqlKnowledge = kbData.filter(item => item.training_data_type === 'sql' || item.question);
+  const schemaKnowledge = kbData.filter(item => item.training_data_type === 'ddl' || String(item.content || '').trim().toUpperCase().startsWith('CREATE '));
   const docKnowledge = kbData.filter(item => {
     const contentStr = (item.content || '').trim().toUpperCase();
     if (contentStr.startsWith('CREATE ')) return false;
@@ -1689,18 +1722,20 @@ export default function App() {
     { type: 'divider' },
     ...(canManageAsset ? [{ key: 'asset', style: menuItemStyle, icon: <AppstoreAddOutlined style={{ color: '#1677ff', fontSize: '16px' }}/>, label: '数据资产管家', onClick: openAssetManager }] : []),
     ...(canManageDB ? [{ key: 'db', style: menuItemStyle, icon: <ApiOutlined style={{ color: '#52c41a', fontSize: '16px' }}/>, label: currentDb ? '切换连接数据库' : '连接远程数据库', onClick: openRemoteConnection }] : []),
-    ...(canTrainKB ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
+    ...(canViewKnowledgePanel ? [{ key: 'kb', style: menuItemStyle, icon: <BookOutlined style={{ color: '#722ed1', fontSize: '16px' }}/>, label: '企业业务知识库', onClick: handleOpenKBModal }] : []),
     ...(canConfigLLM ? [{ key: 'admin_center', style: menuItemStyle, icon: <SettingOutlined style={{ color: '#d4380d' }}/>, label: '系统中央控制台', onClick: () => { fetchSystemSettings(); fetchSystemUsers(); setIsLlmModalVisible(true); } }] : []),
-    ...((canManageDB || canManageAsset || canTrainKB || canConfigLLM) ? [{ type: 'divider' }] : []),
+    ...((canManageDB || canManageAsset || canViewKnowledgePanel || canConfigLLM) ? [{ type: 'divider' }] : []),
     { key: 'logout', style: menuItemStyle, danger: true, label: '安全退出登录', onClick: handleLogout }
   ];
 
   const processedTables = React.useMemo(() => {
-    // 文本搜索过滤
-    let result = availableTables.filter(t => 
-      t.name.toLowerCase().includes(assetSearchText.toLowerCase()) || 
-      (t.comment && t.comment.toLowerCase().includes(assetSearchText.toLowerCase()))
-    );
+    const { include, exclude } = parseAssetSearchText(assetSearchText);
+    let result = availableTables.filter(t => {
+      const haystack = `${t.name || ''} ${t.comment || ''}`.toLowerCase();
+      const includeMatched = include.length === 0 || include.every(keyword => haystack.includes(keyword));
+      const excludeMatched = exclude.some(keyword => haystack.includes(keyword));
+      return includeMatched && !excludeMatched;
+    });
 
     // “仅看已选”过滤
     if (showOnlySelected) {
@@ -2082,29 +2117,31 @@ export default function App() {
       >
         <Tabs activeKey={kbActiveTab} onChange={setKbActiveTab} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
           
-          {(canTrainPersonalKB || canTrainGlobalKB) && (
+          {(canTrainPersonalKB || canTrainGlobalKB || canManageAsset) && (
             <Tabs.TabPane tab={<span>业务规则与术语</span>} key="docs">
               <div style={{ padding: '24px' }}>
-                <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
-                  <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
-                  <div style={{ marginBottom: 12 }}>
-                     <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
-                       {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
-                       {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
-                     </Radio.Group>
+                {(canTrainPersonalKB || canTrainGlobalKB) && (
+                  <div style={{ background: '#f5f7fa', padding: '16px', borderRadius: '8px', border: '1px solid #e5e7eb', marginBottom: '20px' }}>
+                    <div style={{ fontWeight: 600, marginBottom: 8, color: '#333' }}>录入新的业务黑话 / 指标公式</div>
+                    <div style={{ marginBottom: 12 }}>
+                       <Radio.Group value={ruleScope} onChange={e => setRuleScope(e.target.value)}>
+                         {canTrainPersonalKB && <Radio value="tenant">企业专属 (同企业用户共同生效)</Radio>}
+                         {canTrainGlobalKB && <Radio value="global">全局共享 (对所有人生效)</Radio>}
+                       </Radio.Group>
+                    </div>
+                    
+                    <Input.TextArea 
+                      value={ruleText} onChange={e => setRuleText(e.target.value)}
+                      placeholder="例如：“高价值客户的定义是消费大于5000的user”"
+                      autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
+                    />
+                    <div style={{ textAlign: 'right' }}>
+                      <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
+                        让 AI 学习该规则
+                      </Button>
+                    </div>
                   </div>
-                  
-                  <Input.TextArea 
-                    value={ruleText} onChange={e => setRuleText(e.target.value)}
-                    placeholder="例如：“高价值客户的定义是消费大于5000的user”"
-                    autoSize={{ minRows: 2, maxRows: 5 }} style={{ marginBottom: '12px', borderRadius: '6px' }}
-                  />
-                  <div style={{ textAlign: 'right' }}>
-                    <Button type="primary" onClick={handleAddBusinessRule} loading={isTrainingRule} style={{ background: '#52c41a', borderColor: '#52c41a' }}>
-                      让 AI 学习该规则
-                    </Button>
-                  </div>
-                </div>
+                )}
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考以下规则来理解专有术语和指标公式。</span>
@@ -2215,6 +2252,30 @@ export default function App() {
                         </Space>
                       );
                     }}
+                  ]}
+                />
+              </div>
+            </Tabs.TabPane>
+          )}
+
+          {canManageAsset && (
+            <Tabs.TabPane tab={<span>表结构记忆</span>} key="schemas">
+              <div style={{ padding: '24px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
+                  <span style={{ color: '#888', fontSize: '13px' }}>当前数据源已写入 Vanna 的表、视图结构记忆。</span>
+                  <Tag color="blue">DDL {schemaKnowledge.length} 条</Tag>
+                </div>
+                <Table
+                  dataSource={schemaKnowledge}
+                  rowKey="id"
+                  loading={isLoadingKB}
+                  pagination={{ pageSize: 4, showSizeChanger: false }}
+                  size="small"
+                  columns={[
+                    { title: '类型', dataIndex: 'object_type', width: '10%', render: value => value === 'view' ? <Tag color="purple">视图</Tag> : <Tag color="geekblue">表</Tag> },
+                    { title: '名称', dataIndex: 'object_name', width: '18%', render: text => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{text || '-'}</span> },
+                    { title: '记录 ID', dataIndex: 'id', width: '20%', render: text => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{text}</span> },
+                    { title: 'DDL', dataIndex: 'content', width: '52%', render: text => <ExpandableContent text={text} /> },
                   ]}
                 />
               </div>
@@ -2350,12 +2411,15 @@ export default function App() {
         </div>
         <div style={{ marginBottom: 16, display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap', background: '#fafafa', padding: '12px', borderRadius: '8px', border: '1px solid #f0f0f0' }}>
           <Input.Search 
-            placeholder="搜索表名或说明..." 
+            placeholder="搜索表名或说明，如：lgs -rep" 
             allowClear 
             value={assetSearchText} 
             onChange={(e) => setAssetSearchText(e.target.value)} 
             style={{ width: 240 }}
           />
+          <span style={{ color: '#667085', fontSize: 12 }}>
+            支持排除词：输入 `lgs -rep` 表示包含 lgs 且排除 rep
+          </span>
           <Checkbox checked={showOnlySelected} onChange={e => setShowOnlySelected(e.target.checked)}>
             仅看已同步
           </Checkbox>

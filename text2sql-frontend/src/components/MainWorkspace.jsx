@@ -1070,7 +1070,6 @@ export default function MainWorkspace({
   const [dislikeMsgId, setDislikeMsgId] = useState(null);
   const [dislikeReason, setDislikeReason] = useState('');
   const [submittingDislike, setSubmittingDislike] = useState(false);
-  const [isFeedbackPromptVisible, setIsFeedbackPromptVisible] = useState(false);
   const [feedbackPromptMsgId, setFeedbackPromptMsgId] = useState(null);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [isRefreshingSugg, setIsRefreshingSugg] = useState(false);
@@ -1366,7 +1365,6 @@ export default function MainWorkspace({
     if (!query.trim()) return;
 
     // A feedback prompt only applies to the answer that just completed.
-    setIsFeedbackPromptVisible(false);
     setFeedbackPromptMsgId(null);
 
     const currentHistory = historyOverride !== null && Array.isArray(historyOverride) ? historyOverride : messages;
@@ -1739,7 +1737,6 @@ export default function MainWorkspace({
                 && context_resolution?.action !== 'clarify';
               if (shouldPromptFeedback) {
                 setFeedbackPromptMsgId(streamMessageId);
-                setIsFeedbackPromptVisible(true);
               }
               // 回答完成后异步生成会话标题（问题概述），不占用问答时间
               void summarizeSessionTitle(query, reqSessionId);
@@ -2246,7 +2243,6 @@ export default function MainWorkspace({
   };
 
   const closeFeedbackPrompt = () => {
-    setIsFeedbackPromptVisible(false);
     setFeedbackPromptMsgId(null);
   };
 
@@ -2736,6 +2732,27 @@ export default function MainWorkspace({
                     <section style={{ marginTop: 12, width: '100%', padding: '14px 16px', border: '1px solid #b7eb8f', background: '#f6ffed', borderRadius: 12 }}>
                       <StepHeading number="③" label="结论与解读" color="#237804" gradient="linear-gradient(135deg, #52c41a 0%, #389e0d 100%)" style={{ marginBottom: 6 }} />
                       <div className="markdown-body" style={{ color: '#1d2939', fontSize: 14, lineHeight: 1.7 }}><Markdown>{item.message}</Markdown></div>
+                      {feedbackPromptMsgId === item.id && !item.feedback && (
+                        <div style={{ marginTop: 14, padding: '12px 14px', borderRadius: 10, background: '#ffffff', border: '1px solid #d6e4ff' }}>
+                          <div style={{ color: '#1d39c4', fontWeight: 600, fontSize: 13 }}>这次回答是否符合预期？</div>
+                          <div style={{ marginTop: 6, color: '#475467', fontSize: 13, lineHeight: 1.7 }}>
+                            点赞后，系统仅提炼可长期复用的业务知识与通用业务逻辑，不保存本次结果、明细或 SQL。
+                          </div>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                            <Button size="small" onClick={closeFeedbackPrompt}>稍后再说</Button>
+                            <Button size="small" danger icon={<DislikeOutlined />} onClick={handlePromptDislike}>点踩</Button>
+                            <Button
+                              size="small"
+                              type="primary"
+                              icon={<LikeOutlined />}
+                              loading={submittingFeedback}
+                              onClick={handlePromptLike}
+                            >
+                              点赞并记入知识库
+                            </Button>
+                          </div>
+                        </div>
+                      )}
                     </section>
                   )}
 
@@ -3221,30 +3238,6 @@ export default function MainWorkspace({
 
         </div>
       </div>
-
-      <Modal
-        title="本次问答是否符合预期？"
-        open={isFeedbackPromptVisible}
-        onCancel={closeFeedbackPrompt}
-        footer={[
-          <Button key="later" onClick={closeFeedbackPrompt}>稍后再说</Button>,
-          <Button key="dislike" danger icon={<DislikeOutlined />} onClick={handlePromptDislike}>点踩</Button>,
-          <Button
-            key="like"
-            type="primary"
-            icon={<LikeOutlined />}
-            loading={submittingFeedback}
-            onClick={handlePromptLike}
-          >
-            点赞并记入知识库
-          </Button>
-        ]}
-        destroyOnClose
-      >
-        <div style={{ padding: '8px 0', color: '#475467', lineHeight: 1.7 }}>
-          点赞后，系统仅提炼可长期复用的业务知识与通用业务逻辑，不保存本次结果、明细或 SQL。
-        </div>
-      </Modal>
 
       <Modal
         title="请补充点踩原因"

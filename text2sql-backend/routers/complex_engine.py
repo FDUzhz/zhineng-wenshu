@@ -282,8 +282,12 @@ class ComplexQueryEngine:
                  planner_llm_model: str | None = None,
                  analysis_run_id: str | None = None,
                  template_definition: dict | None = None,
+                 business_kb_vn=None,
                  preferred_table_names: set[str] | None = None):
         self.tenant_vn = tenant_vn
+        if business_kb_vn is None:
+            logger.warning("ComplexQueryEngine 未传入共享业务知识库实例，将回退到数据源实例")
+        self.business_kb_vn = business_kb_vn or tenant_vn
         self.client = llm_client
         self.model = llm_model
         self.planner_client = planner_llm_client or llm_client
@@ -854,7 +858,7 @@ class ComplexQueryEngine:
                 with self._cache_lock:
                     if self._keyword_docs_cache is None:
                         self._keyword_docs_cache = _load_keyword_docs_from_training_data(
-                            self.tenant_vn, self.username, self.tenant_id
+                            self.business_kb_vn, self.username, self.tenant_id
                         )
             logger.info(
                 "complex_subtask_rag_rule_corpus_finished",
@@ -865,7 +869,7 @@ class ComplexQueryEngine:
             )
             vector_rule_started = time.monotonic()
             mark_phase("rag.rule_vector")
-            _raw_docs = self.tenant_vn.get_related_documentation(question=query) or []
+            _raw_docs = self.business_kb_vn.get_related_documentation(question=query) or []
             logger.info(
                 "complex_subtask_rag_rule_vector_finished",
                 analysis_run_id=self.analysis_run_id,

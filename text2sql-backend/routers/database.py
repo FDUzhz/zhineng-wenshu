@@ -30,11 +30,17 @@ from core.security import get_current_user
 
 from core.db import get_db
 from core.models import Tenant
-from core.config import get_default_tenant_settings, get_effective_tenant_settings, DATA_DIR
+from core.config import get_default_tenant_settings, get_effective_tenant_settings, get_platform_settings, DATA_DIR
+from services.business_kb_migration import migrate_source_documentation_once
 from services.sql_execution import install_cancellable_runner
 from services.ddl_utils import ddl_has_columns, render_create_table_ddl
+from services.rag_retriever import extract_table_names_from_ddl, load_training_records_from_collections
 
 router = APIRouter()
+
+
+def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
+    return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
 
 # 向后兼容：确保旧版 app_state 对象具有必需的属性
 if not hasattr(app_state, 'active_db_names'):
@@ -521,7 +527,7 @@ def get_system_status(current_user: dict = Depends(get_current_user), db: Sessio
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
 
-    settings = get_effective_tenant_settings(tenant.settings if tenant else None)
+    settings = _tenant_effective_settings(db, tenant)
     saved_llms = settings.get("saved_llms", [])
 
     llm_configured = len(saved_llms) > 0
@@ -564,6 +570,13 @@ async def connect_sample_db(current_user: dict = Depends(get_current_user), db: 
 
         tenant.settings = settings
         db.commit()
+        migrate_source_documentation_once(
+            db,
+            tenant,
+            tenant_id,
+            "sample_chinook",
+            app_state.vn_instances[tenant_id],
+        )
 
         return {"status": "success", "message": "已成功挂载示例音乐库"}
     except Exception as e:
@@ -634,6 +647,13 @@ async def connect_db(req: DBConnectRequest, current_user: dict = Depends(get_cur
         settings["default_data_source_id"] = source_id
         tenant.settings = settings
         db.commit()
+        migrate_source_documentation_once(
+            db,
+            tenant,
+            tenant_id,
+            source_id,
+            app_state.vn_instances[tenant_id],
+        )
 
     return {"status": "success", "message": f"成功挂载数据源: {source_name}", "source_id": source_id}
 
@@ -680,6 +700,13 @@ def switch_data_source(req: DataSourceSwitchRequest, current_user: dict = Depend
 
     tenant.settings = settings
     db.commit()
+    migrate_source_documentation_once(
+        db,
+        tenant,
+        tenant_id,
+        source.get("id", ""),
+        app_state.vn_instances[tenant_id],
+    )
 
     return {"status": "success", "message": f"已切换到数据源: {source.get('name')}", "active_db": app_state.active_db_names.get(tenant_id, ""), "source_id": source.get("id")}
 
@@ -721,6 +748,14 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
 
     tenant.settings = settings
     db.commit()
+    if deleted_was_default and new_sources:
+        migrate_source_documentation_once(
+            db,
+            tenant,
+            tenant_id,
+            fallback_source.get("id", ""),
+            app_state.vn_instances[tenant_id],
+        )
 
     return {
         "status": "success",
@@ -785,16 +820,10 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
         # 从向量库训练数据中提取已训练的表名
         trained_tables = []
         try:
-            td = tenant_vn.get_training_data()
-            if td is not None and not td.empty:
-                if 'training_data_type' in td.columns:
-                    ddl_df = td[td['training_data_type'] == 'ddl']
-                    for ddl in ddl_df['content'].tolist():
-                        # 匹配 CREATE TABLE 表名 ( ... 模式，防止特殊字符误过滤
-                        match = re.search(r"CREATE\s+TABLE\s+([^\(]+?)\s*\(", ddl, re.IGNORECASE)
-                        if match:
-                            t_name = match.group(1).strip(" `\"'[]\n\r\t")
-                            trained_tables.append(t_name)
+            for row in load_training_records_from_collections(tenant_vn, "ddl"):
+                object_name = row.get("object_name") or next(iter(extract_table_names_from_ddl(row.get("content", ""))), "")
+                if object_name:
+                    trained_tables.append(object_name)
         except Exception:
             pass
 
@@ -845,7 +874,7 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
     if not tenant:
         raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
 
-    settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    settings = _tenant_effective_settings(db, tenant)
     saved_llms = settings.get("saved_llms", [])
     default_id = settings.get("default_llm_id", "")
 
@@ -876,16 +905,14 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
 
         # 清空旧 DDL 训练数据。单条删除失败不应中断后续训练，后续 upsert 会覆盖同 DDL 记录。
         try:
-            training_data = tenant_vn.get_training_data()
-            if training_data is not None and not training_data.empty:
-                if 'training_data_type' in training_data.columns:
-                    ddl_df = training_data[training_data['training_data_type'] == 'ddl']
-                    for _, row in ddl_df.iterrows():
-                        ddl_id = str(row['id'])
-                        try:
-                            tenant_vn.remove_training_data(id=ddl_id)
-                        except Exception as e:
-                            warnings.append(f"旧 DDL 删除失败 {ddl_id}: {str(e)}")
+            for row in load_training_records_from_collections(tenant_vn, "ddl"):
+                ddl_id = str(row.get("id") or "")
+                if not ddl_id:
+                    continue
+                try:
+                    tenant_vn.remove_training_data(id=ddl_id)
+                except Exception as e:
+                    warnings.append(f"旧 DDL 删除失败 {ddl_id}: {str(e)}")
         except Exception as e:
             warnings.append(f"读取旧 DDL 训练数据失败: {str(e)}")
 
@@ -962,7 +989,7 @@ def get_system_settings(current_user: dict = Depends(get_current_user), db: Sess
     tenant_id = current_user["tenant_id"]
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
 
-    settings = tenant.settings if tenant and tenant.settings else get_default_tenant_settings()
+    settings = _tenant_effective_settings(db, tenant)
     has_llms = len(settings.get("saved_llms", [])) > 0
     if has_llms and not settings.get("default_llm_id"):
         settings["default_llm_id"] = settings["saved_llms"][0]["id"]
@@ -985,7 +1012,7 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
         if not tenant:
             raise HTTPException(status_code=404, detail="租户实体不存在")
 
-        settings = dict(tenant.settings) if tenant.settings else get_default_tenant_settings()
+        settings = dict(tenant.settings) if tenant.settings else {}
 
         # 增量更新：仅更新请求中提供的字段
         if req.temperature is not None:

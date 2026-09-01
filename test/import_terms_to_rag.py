@@ -34,15 +34,15 @@ def clear_existing_terms():
     print("🧹 正在获取现有训练数据以清理术语...")
     try:
         # 获取所有训练项
-        res = requests.get(f"{BASE_URL}/api/training")
+        res = requests.get(f"{BASE_URL}/api/training", headers=HEADERS)
         if res.status_code != 200:
             print(f"❌ 获取列表失败: {res.text}")
             return
 
         items = res.json()
-        # 筛选出 training_data_type 为 'doc' 的术语（文档）
+        # 筛选出 training_data_type 为 'documentation' 的术语（文档）
         # 如果你的后端返回格式不同，请根据实际 key 调整，这里假设 items 是列表
-        doc_items = [item for item in items if item.get('training_data_type') == 'doc']
+        doc_items = [item for item in items if item.get('training_data_type') == 'documentation']
         
         if not doc_items:
             print("✨ 知识库中没有现存术语，无需清理。")
@@ -51,7 +51,7 @@ def clear_existing_terms():
         print(f"发现 {len(doc_items)} 条现有术语，开始删除...")
         for item in tqdm(doc_items, desc="清理进度"):
             item_id = item.get('id')
-            requests.delete(f"{BASE_URL}/api/training/{item_id}")
+            requests.delete(f"{BASE_URL}/api/training/{item_id}", headers=HEADERS)
         
         print("✅ 历史术语清理完毕。")
     except Exception as e:

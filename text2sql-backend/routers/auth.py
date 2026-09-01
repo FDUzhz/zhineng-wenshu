@@ -6,15 +6,22 @@
 """
 
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from sqlalchemy.orm import Session
 from schemas.payloads import LoginRequest, RoleUpdateRequest, AddUserRequest, CreateTenantRequest, UpdateTenantRequest
 from core.security import create_access_token, get_current_user
 
 from core.db import get_db
 from core.models import User, Tenant, ChatSession, Dashboard
+from core.state import app_state
+from services.rag_retriever import load_training_records_from_collections
+from core.config import get_default_tenant_settings, get_effective_tenant_settings, get_platform_settings
 
 router = APIRouter()
+
+
+def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
+    return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
 
 
 def _tenant_deleted_meta(tenant: Tenant):
@@ -34,6 +41,17 @@ def _tenant_deleted_meta(tenant: Tenant):
     is_deleted = bool(settings.get("is_deleted", False))
     deleted_at = settings.get("deleted_at")
     return is_deleted, deleted_at
+
+
+def _count_training_records(records):
+    counts = {"sql": 0, "ddl": 0, "documentation": 0, "errors": 0}
+    for item in records:
+        item_type = item.get("training_data_type")
+        if item_type in counts:
+            counts[item_type] += 1
+        if item.get("training_data_error"):
+            counts["errors"] += 1
+    return counts
 
 
 @router.post("/api/login")
@@ -184,7 +202,7 @@ async def get_all_tenants(current_user: dict = Depends(get_current_user), db: Se
     for t in tenants:
         users = db.query(User).filter(User.tenant_id == t.id).all()
         root_user = next((u.username for u in users if u.role == "admin"), "无")
-        llm_configured = len(t.settings.get("saved_llms", [])) > 0 if t.settings else False
+        llm_configured = len(_tenant_effective_settings(db, t).get("saved_llms", [])) > 0
 
         is_deleted, deleted_at = _tenant_deleted_meta(t)
 
@@ -201,6 +219,66 @@ async def get_all_tenants(current_user: dict = Depends(get_current_user), db: Se
     return {"status": "success", "data": tenant_list}
 
 
+@router.get("/api/platform/tenants/{tenant_id}/training")
+async def get_tenant_training_snapshot(
+    tenant_id: str,
+    include_schema: bool = Query(True),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    查看指定租户已写入 Vanna 的训练记忆（平台管理员专属）。
+
+    该接口只读展示业务知识、SQL 经验和表结构 DDL，用于后台确认
+    训练是否真实落入对应 collection。
+    """
+    if current_user.get("role") != "platform_admin":
+        raise HTTPException(status_code=403, detail="越权访问：该接口仅限平台超级管理员调用")
+
+    if tenant_id == "SYSTEM":
+        raise HTTPException(status_code=400, detail="系统租户没有业务训练记忆")
+
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="企业不存在")
+
+    real_vn = None
+    source_status = "ready"
+    source_error = None
+    try:
+        from routers.knowledge import ensure_vn_instance
+
+        real_vn = ensure_vn_instance(tenant_id, db)
+    except Exception as exc:
+        source_status = "unavailable"
+        source_error = str(exc)[:300]
+
+    records = []
+    business_vn = app_state.get_business_kb_vn(tenant_id)
+    global_business_vn = app_state.get_global_business_kb_vn()
+    global_sql_vn = app_state.get_global_sql_vn()
+    records.extend(load_training_records_from_collections(global_business_vn, "documentation"))
+    records.extend(load_training_records_from_collections(business_vn, "documentation"))
+    records.extend(load_training_records_from_collections(global_sql_vn, "sql"))
+
+    if real_vn is not None:
+        for row in load_training_records_from_collections(real_vn):
+            if row.get("training_data_type") == "documentation":
+                continue
+            if row.get("training_data_type") == "ddl" and not include_schema:
+                continue
+            records.append(row)
+
+    return {
+        "status": "success",
+        "tenant_id": tenant_id,
+        "source_status": source_status,
+        "source_error": source_error,
+        "counts": _count_training_records(records),
+        "data": records,
+    }
+
+
 @router.post("/api/platform/create_tenant")
 async def create_new_tenant(req: CreateTenantRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """
@@ -214,13 +292,16 @@ async def create_new_tenant(req: CreateTenantRequest, current_user: dict = Depen
     if db.query(Tenant).filter(Tenant.id == req.new_tenant_id).first():
         raise HTTPException(status_code=400, detail="该企业标识已存在，请换一个")
 
-    from core.config import get_default_tenant_settings
-
     # 1. 创建租户实体
+    default_settings = get_default_tenant_settings()
+    default_settings["saved_llms"] = []
+    default_settings["default_llm_id"] = ""
+    default_settings["planner_llm_id"] = ""
+    default_settings["preview_semantic_llm_id"] = ""
     new_tenant = Tenant(
         id=req.new_tenant_id,
         customer_id=req.new_tenant_id,
-        settings=get_default_tenant_settings()
+        settings=default_settings
     )
     db.add(new_tenant)
 

@@ -10,13 +10,30 @@
  * 仅 platform_admin 角色可访问此组件。
  */
 import React, { useState, useEffect } from 'react';
-import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col, Popconfirm } from 'antd';
-import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined, EditOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Layout, Typography, Card, Table, Button, Modal, Form, Input, message, Tag, Space, Statistic, Row, Col, Popconfirm, Tabs } from 'antd';
+import { CrownOutlined, PlusOutlined, LogoutOutlined, RocketOutlined, TeamOutlined, GlobalOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, BookOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import API_BASE from '../config';
 
 const { Header, Content } = Layout;
-const { Title } = Typography;
+const { Title, Text } = Typography;
+
+const TrainingContent = ({ text }) => (
+  <pre style={{
+    margin: 0,
+    maxHeight: 220,
+    overflow: 'auto',
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+    background: '#f5f7fa',
+    border: '1px solid #e5e7eb',
+    borderRadius: 6,
+    padding: 12,
+    fontSize: 12,
+  }}>
+    {text || ''}
+  </pre>
+);
 
 export default function PlatformAdmin({ currentUser, onLogout }) {
   const [tenants, setTenants] = useState([]);
@@ -24,6 +41,10 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [isEditModalVisible, setIsEditModalVisible] = useState(false);
   const [editingTenant, setEditingTenant] = useState(null);
+  const [trainingTenant, setTrainingTenant] = useState(null);
+  const [trainingRecords, setTrainingRecords] = useState([]);
+  const [trainingCounts, setTrainingCounts] = useState({ sql: 0, ddl: 0, documentation: 0, errors: 0 });
+  const [isTrainingLoading, setIsTrainingLoading] = useState(false);
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
 
@@ -138,6 +159,29 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     }
   };
 
+  const handleOpenTrainingSnapshot = async (record) => {
+    setTrainingTenant(record);
+    setTrainingRecords([]);
+    setTrainingCounts({ sql: 0, ddl: 0, documentation: 0, errors: 0 });
+    setIsTrainingLoading(true);
+    try {
+      const res = await axios.get(`${API_BASE}/api/platform/tenants/${record.tenant_id}/training?include_schema=true`);
+      setTrainingRecords(res.data.data || []);
+      setTrainingCounts(res.data.counts || { sql: 0, ddl: 0, documentation: 0, errors: 0 });
+      if (res.data.source_status === 'unavailable') {
+        message.warning('当前数据源无法按问答路径恢复，已仅展示可读取的业务知识');
+      }
+    } catch (error) {
+      message.error(error.response?.data?.detail || '读取训练记忆失败');
+    } finally {
+      setIsTrainingLoading(false);
+    }
+  };
+
+  const sqlTrainingRecords = trainingRecords.filter(item => item.training_data_type === 'sql' || item.question);
+  const ddlTrainingRecords = trainingRecords.filter(item => item.training_data_type === 'ddl' || String(item.content || '').trim().toUpperCase().startsWith('CREATE '));
+  const docTrainingRecords = trainingRecords.filter(item => item.training_data_type === 'documentation' && !String(item.content || '').trim().toUpperCase().startsWith('CREATE '));
+
   return (
     <Layout style={{ minHeight: '100vh', background: '#f0f2f5' }}>
       <Header style={{ background: '#001529', padding: '0 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -188,6 +232,9 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
                 key: 'actions',
                 render: (_, record) => (
                   <Space>
+                    <Button size="small" icon={<BookOutlined />} onClick={() => handleOpenTrainingSnapshot(record)} disabled={record.is_deleted}>
+                      知识
+                    </Button>
                     <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEdit(record)} disabled={record.is_deleted}>
                       编辑
                     </Button>
@@ -251,6 +298,66 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
           </Form.Item>
           <Button type="primary" htmlType="submit" block size="large">保存修改</Button>
         </Form>
+      </Modal>
+
+      <Modal
+        title={`训练记忆：${trainingTenant?.tenant_id || ''}`}
+        open={!!trainingTenant}
+        onCancel={() => setTrainingTenant(null)}
+        footer={<Button onClick={() => setTrainingTenant(null)}>关闭</Button>}
+        width={1000}
+        destroyOnClose
+      >
+        <Row gutter={16} style={{ marginBottom: 16 }}>
+          <Col span={6}><Statistic title="业务知识" value={trainingCounts.documentation || 0} /></Col>
+          <Col span={6}><Statistic title="SQL 经验" value={trainingCounts.sql || 0} /></Col>
+          <Col span={6}><Statistic title="表结构 DDL" value={trainingCounts.ddl || 0} /></Col>
+          <Col span={6}><Statistic title="异常记录" value={trainingCounts.errors || 0} valueStyle={{ color: trainingCounts.errors ? '#cf1322' : undefined }} /></Col>
+        </Row>
+        <Tabs defaultActiveKey="ddl">
+          <Tabs.TabPane tab="表结构 DDL" key="ddl">
+            <Table
+              dataSource={ddlTrainingRecords}
+              rowKey={(record, index) => record.id || `ddl_${index}`}
+              loading={isTrainingLoading}
+              pagination={{ pageSize: 5, showSizeChanger: false }}
+              size="small"
+              columns={[
+                { title: '类型', dataIndex: 'object_type', width: '10%', render: value => value === 'view' ? <Tag color="purple">视图</Tag> : <Tag color="geekblue">表</Tag> },
+                { title: '名称', dataIndex: 'object_name', width: '18%', render: value => <Text code>{value || '-'}</Text> },
+                { title: '记录 ID', dataIndex: 'id', width: '20%', render: value => <Text code>{value || '-'}</Text> },
+                { title: '内容', dataIndex: 'content', render: value => <TrainingContent text={value} /> },
+              ]}
+            />
+          </Tabs.TabPane>
+          <Tabs.TabPane tab="SQL 经验" key="sql">
+            <Table
+              dataSource={sqlTrainingRecords}
+              rowKey={(record, index) => record.id || `sql_${index}`}
+              loading={isTrainingLoading}
+              pagination={{ pageSize: 5, showSizeChanger: false }}
+              size="small"
+              columns={[
+                { title: '记录 ID', dataIndex: 'id', width: '20%', render: value => <Text code>{value || '-'}</Text> },
+                { title: '典型提问', dataIndex: 'question', width: '24%', render: value => value || '-' },
+                { title: 'SQL', dataIndex: 'content', render: value => <TrainingContent text={value} /> },
+              ]}
+            />
+          </Tabs.TabPane>
+          <Tabs.TabPane tab="业务知识" key="documentation">
+            <Table
+              dataSource={docTrainingRecords}
+              rowKey={(record, index) => record.id || `doc_${index}`}
+              loading={isTrainingLoading}
+              pagination={{ pageSize: 5, showSizeChanger: false }}
+              size="small"
+              columns={[
+                { title: '记录 ID', dataIndex: 'id', width: '22%', render: value => <Text code>{value || '-'}</Text> },
+                { title: '内容', dataIndex: 'content', render: value => <TrainingContent text={value} /> },
+              ]}
+            />
+          </Tabs.TabPane>
+        </Tabs>
       </Modal>
     </Layout>
   );
