@@ -456,7 +456,7 @@ def test_pipeline_adds_precise_ddl_after_missing_column_error(mock_llm_client, m
 
     mock_vanna.run_sql.side_effect = run_sql
 
-    from routers.chat import run_sql_generation_pipeline
+    from services.sql_generation import run_sql_generation_pipeline
     result = run_sql_generation_pipeline(
         question="活跃会员数",
         full_prompt="测试 prompt\nCREATE TABLE `mka_memberses` (Id Int32);",
@@ -467,12 +467,48 @@ def test_pipeline_adds_precise_ddl_after_missing_column_error(mock_llm_client, m
         max_rounds=2,
     )
 
-    second_generation_prompt = mock_llm_client.chat.completions.create.call_args_list[2].kwargs["messages"][0]["content"]
+    first_generation_messages = mock_llm_client.chat.completions.create.call_args_list[0].kwargs["messages"]
+    second_generation_messages = mock_llm_client.chat.completions.create.call_args_list[2].kwargs["messages"]
+    second_generation_prompt = second_generation_messages[1]["content"]
+    assert [message["role"] for message in first_generation_messages] == ["system", "user"]
+    assert first_generation_messages[0] == second_generation_messages[0]
     assert "执行错误后的精准补充表结构" in second_generation_prompt
     assert "afe_scanqrcode_record" in second_generation_prompt
     assert "unrelated_orders" not in second_generation_prompt
     assert result["error"] is None
     assert result["data"] == [{"cnt": 7}]
+
+
+def test_pipeline_does_not_send_internal_name_error_to_sql_retry_loop(
+    monkeypatch, mock_llm_client, mock_vanna,
+):
+    """Python 程序错误必须立即上抛，不得伪装成 SQL 执行错误让 LLM 重试。"""
+    mock_llm_client.chat.completions.create.return_value = _make_generation_response(
+        "```sql\nSELECT 1 AS value\n```"
+    )
+    mock_vanna.run_sql.return_value = pd.DataFrame()
+
+    def raise_internal_error(*_args, **_kwargs):
+        raise NameError("internal helper is not defined")
+
+    monkeypatch.setattr(
+        "services.sql_generation.execute_sql_with_timeout", raise_internal_error
+    )
+
+    from services.sql_generation import run_sql_generation_pipeline
+    with pytest.raises(NameError, match="internal helper is not defined"):
+        run_sql_generation_pipeline(
+            question="测试查询",
+            full_prompt="测试 prompt",
+            tenant_vn=mock_vanna,
+            llm_client=mock_llm_client,
+            llm_model="gpt-4o-mini",
+            dialect="sqlite",
+            max_rounds=3,
+            enable_llm_review=False,
+        )
+
+    assert mock_llm_client.chat.completions.create.call_count == 1
 
 
 def test_fix_clickhouse_sql_quotes_chinese_alias():

@@ -34,9 +34,16 @@ from services.rag_retriever import (
     extract_sql_table_names,
     filter_rule_docs_by_relevance,
     filter_sql_items_by_relevance,
+    get_sql_experience_metadata,
     load_training_records_from_collections,
     merge_sql_search_items,
+    filter_sql_items_by_applicability,
+    retrieve_similar_question_sql,
+    schema_fingerprint,
+    set_sql_experience_metadata,
+    upsert_sql_experience,
 )
+from services.chat_support import bump_rag_knowledge_revision
 
 router = APIRouter()
 
@@ -88,6 +95,26 @@ def _training_records(vn_instance, training_type: str | None = None) -> list[dic
 
 def _has_training_record(vn_instance, train_id: str) -> bool:
     return any(str(row.get("id", "")) == str(train_id) for row in _training_records(vn_instance))
+
+
+def _sql_metadata_visible(metadata: dict, current_user: dict) -> bool:
+    """Enforce ownership for records held in the shared SQL collection."""
+    if current_user.get("role") == "platform_admin":
+        return not metadata or str(metadata.get("scope") or "").lower() == "global"
+    if not metadata:
+        return False
+    scope = str(metadata.get("scope") or "tenant").lower()
+    return scope == "global" or (
+        scope == "tenant" and str(metadata.get("tenant_id") or "") == str(current_user.get("tenant_id") or "")
+    )
+
+
+def _can_mutate_sql_metadata(metadata: dict, current_user: dict) -> bool:
+    if current_user.get("role") == "platform_admin":
+        return True
+    return bool(metadata) and str(metadata.get("scope") or "tenant").lower() == "tenant" and (
+        str(metadata.get("tenant_id") or "") == str(current_user.get("tenant_id") or "")
+    )
 
 
 def get_business_kb_instance(tenant_id: str):
@@ -429,15 +456,19 @@ async def get_training_data(
             _training_records(global_business_vn, "documentation"),
             _training_records(business_vn, "documentation"),
         ))
-        if real_vn is not None:
-            for row in _merge_training_rows(_training_records(global_sql_vn, "sql"), _training_records(real_vn)):
-                if row.get("training_data_type") == "ddl" and not include_schema:
-                    continue
-                if row.get("training_data_type") == "documentation":
-                    continue
-                if not include_schema and str(row.get("content", "")).strip().upper().startswith("CREATE"):
-                    continue
-                records.append(row)
+        visible_global_sql = [
+            row for row in _training_records(global_sql_vn, "sql")
+            if _sql_metadata_visible(row.get("metadata") or {}, current_user)
+        ]
+        source_records = _training_records(real_vn) if real_vn is not None else []
+        for row in _merge_training_rows(visible_global_sql, source_records):
+            if row.get("training_data_type") == "ddl" and not include_schema:
+                continue
+            if row.get("training_data_type") == "documentation":
+                continue
+            if not include_schema and str(row.get("content", "")).strip().upper().startswith("CREATE"):
+                continue
+            records.append(row)
 
         return records
     except HTTPException:
@@ -454,9 +485,47 @@ def add_training(req: TrainRequest, current_user: dict = Depends(get_current_use
     训练后 LLM 在生成 SQL 时会参考相似问题的历史 SQL 作为 Few-Shot 示例。
     """
     tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    effective_settings = get_effective_tenant_settings(
+        tenant.settings if tenant else None,
+        get_platform_settings(db),
+    )
+    role = current_user.get("role")
+    role_policies = effective_settings.get("rbac_policies", {}).get(role, [])
+    if role not in {"admin", "platform_admin"} and "train_kb_sql" not in role_policies:
+        raise HTTPException(status_code=403, detail="无权录入标准 SQL 经验")
+    scope = str(req.scope or "tenant").strip().lower()
+    if scope not in {"tenant", "global"}:
+        raise HTTPException(status_code=400, detail="标准 SQL 经验作用域必须是 tenant 或 global")
+    if scope == "global" and current_user.get("role") != "platform_admin":
+        raise HTTPException(status_code=403, detail="仅平台管理员可以录入全局标准 SQL 经验")
     global_sql_vn = get_global_sql_kb_instance()
-    global_sql_vn.train(question=req.question, sql=req.sql)
-    return {"status": "success"}
+    real_vn = None if scope == "global" else ensure_vn_instance(tenant_id, db)
+    dialect = str(
+        req.dialect
+        or (real_vn.config.get("dialect") if real_vn is not None else "")
+        or app_state.active_db_types.get(tenant_id)
+        or "generic"
+    ).lower()
+    db_name = app_state.active_db_names.get(tenant_id, "") if scope == "tenant" else "*"
+    data_source_id = str(effective_settings.get("default_data_source_id") or "") if scope == "tenant" else "*"
+    referenced_tables = extract_sql_table_names(req.sql)
+    ddl_docs = _load_ddl_docs_from_training_data(real_vn) if real_vn is not None else []
+    fingerprint = schema_fingerprint(ddl_docs, referenced_tables)
+    metadata = {
+        "scope": scope,
+        "tenant_id": tenant_id if scope == "tenant" else "*",
+        "db_name": db_name,
+        "data_source_id": data_source_id,
+        "dialect": dialect,
+        "schema_fingerprint": fingerprint,
+        "schema_tables": ",".join(sorted(referenced_tables)),
+        "review_status": "pending",
+        "schema_version": fingerprint or "unknown",
+    }
+    item_id = upsert_sql_experience(global_sql_vn, req.question, req.sql, metadata)
+    bump_rag_knowledge_revision()
+    return {"status": "success", "id": item_id, "scope": scope}
 
 
 @router.delete("/api/training/{train_id}")
@@ -465,26 +534,44 @@ def delete_training(train_id: str, current_user: dict = Depends(get_current_user
     删除指定 ID 的训练数据（问答对或业务规则）。
     """
     tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    effective_settings = get_effective_tenant_settings(
+        tenant.settings if tenant else None, get_platform_settings(db)
+    )
+    role = current_user.get("role")
+    policies = effective_settings.get("rbac_policies", {}).get(role, [])
     business_vn = get_business_kb_instance(tenant_id)
     global_business_vn = get_global_business_kb_instance()
     global_sql_vn = get_global_sql_kb_instance()
 
     if _has_training_record(global_business_vn, train_id):
+        if current_user.get("role") != "platform_admin":
+            raise HTTPException(status_code=403, detail="仅平台管理员可以删除全局业务规则")
         result = global_business_vn.remove_training_data(id=train_id)
         if result is False:
             raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+        bump_rag_knowledge_revision()
         return {"status": "success"}
 
     if _has_training_record(business_vn, train_id):
+        if role not in {"admin", "platform_admin"} and "train_kb_personal" not in policies:
+            raise HTTPException(status_code=403, detail="无权删除企业业务规则")
         result = business_vn.remove_training_data(id=train_id)
         if result is False:
             raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+        bump_rag_knowledge_revision()
         return {"status": "success"}
 
     if _has_training_record(global_sql_vn, train_id):
+        if role not in {"admin", "platform_admin"} and "train_kb_sql" not in policies:
+            raise HTTPException(status_code=403, detail="无权删除标准 SQL 经验")
+        metadata = get_sql_experience_metadata(global_sql_vn, train_id)
+        if not _can_mutate_sql_metadata(metadata, current_user):
+            raise HTTPException(status_code=403, detail="无权删除其他租户或平台的标准 SQL 经验")
         result = global_sql_vn.remove_training_data(id=train_id)
         if result is False:
             raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+        bump_rag_knowledge_revision()
         return {"status": "success"}
 
     try:
@@ -495,9 +582,12 @@ def delete_training(train_id: str, current_user: dict = Depends(get_current_user
     if not _has_training_record(real_vn, train_id):
         raise HTTPException(status_code=404, detail="训练数据不存在")
 
+    if role not in {"admin", "platform_admin"} and "train_kb_sql" not in policies:
+        raise HTTPException(status_code=403, detail="无权删除训练数据")
     result = real_vn.remove_training_data(id=train_id)
     if result is False:
         raise HTTPException(status_code=404, detail="训练数据不存在或已被删除")
+    bump_rag_knowledge_revision()
     return {"status": "success"}
 
 
@@ -509,7 +599,7 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
     校验会召回相关表结构，并调用当前租户默认大模型检查规则冲突、
     口径缺失、SQL 语法错误和数据源方言冲突。
     """
-    if current_user.get("role") != "admin":
+    if current_user.get("role") not in {"admin", "platform_admin"}:
         raise HTTPException(status_code=403, detail="仅管理员可以执行知识库自动校验")
 
     kind = (req.kind or "").strip().lower()
@@ -521,7 +611,12 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
     if not tenant:
         raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
 
-    real_vn = ensure_vn_instance(tenant_id, db)
+    try:
+        real_vn = ensure_vn_instance(tenant_id, db)
+    except HTTPException:
+        if current_user.get("role") != "platform_admin":
+            raise
+        real_vn = None
     platform_settings = get_platform_settings(db)
     settings = get_effective_tenant_settings(tenant.settings if tenant else None, platform_settings)
     saved_llms = settings.get("saved_llms", [])
@@ -531,7 +626,11 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
         raise HTTPException(status_code=400, detail="未检测到默认大模型配置，请先在中央控制台添加模型")
     client = OpenAI(api_key=target_llm["api_key"], base_url=target_llm["base_url"])
     model = target_llm["model"]
-    dialect = real_vn.config.get("dialect") or app_state.active_db_types.get(tenant_id) or "mysql"
+    dialect = (
+        (real_vn.config.get("dialect") if real_vn is not None else "")
+        or app_state.active_db_types.get(tenant_id)
+        or "generic"
+    )
 
     try:
         if kind == "docs":
@@ -540,10 +639,22 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
                 _training_records(get_business_kb_instance(tenant_id), "documentation"),
             )
         else:
-            rows = _merge_training_rows(
-                _training_records(get_global_sql_kb_instance(), "sql"),
-                _training_records(real_vn, "sql"),
-            )
+            global_rows = _training_records(get_global_sql_kb_instance(), "sql")
+            if current_user.get("role") == "platform_admin":
+                global_rows = [
+                    {**row, "_sql_store": "global"} for row in global_rows
+                    if str((row.get("metadata") or {}).get("scope") or "").lower() == "global"
+                ]
+                local_rows = []
+            else:
+                global_rows = [
+                    {**row, "_sql_store": "global"} for row in global_rows
+                    if _can_mutate_sql_metadata(row.get("metadata") or {}, current_user)
+                ]
+                local_rows = [
+                    {**row, "_sql_store": "local"} for row in _training_records(real_vn, "sql")
+                ]
+            rows = _merge_training_rows(global_rows, local_rows)
         if not rows:
             return {"kind": kind, "dialect": dialect, "items": []}
 
@@ -560,7 +671,7 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
                 item = {"id": item_id, "question": str(row.get("question", "")), "sql": item_sql}
                 query_text = f"{item.get('question', '')}\n{item_sql}"
 
-            related_ddl = _related_ddl_for_item(real_vn, query_text, item_sql)
+            related_ddl = _related_ddl_for_item(real_vn, query_text, item_sql) if real_vn is not None else []
             local_findings = _local_sql_findings(item_sql, dialect) if kind == "sqls" else []
             validation = _call_validation_llm(
                 client=client,
@@ -572,6 +683,30 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
                 local_findings=local_findings,
             )
 
+            if kind == "sqls" and item_id:
+                review_status = {
+                    "pass": "approved",
+                    "warning": "pending",
+                    "fail": "rejected",
+                }.get(str(validation.get("status") or "").lower(), "pending")
+                target_vn = get_global_sql_kb_instance() if row.get("_sql_store") == "global" else real_vn
+                existing_metadata = get_sql_experience_metadata(target_vn, item_id)
+                referenced_tables = extract_sql_table_names(item_sql)
+                ddl_docs = _load_ddl_docs_from_training_data(real_vn) if real_vn is not None else []
+                current_fingerprint = schema_fingerprint(ddl_docs, referenced_tables)
+                set_sql_experience_metadata(target_vn, item_id, {
+                    "scope": existing_metadata.get("scope") or "tenant",
+                    "tenant_id": existing_metadata.get("tenant_id") or tenant_id,
+                    "db_name": existing_metadata.get("db_name") or app_state.active_db_names.get(tenant_id, ""),
+                    "data_source_id": existing_metadata.get("data_source_id") or settings.get("default_data_source_id") or "*",
+                    "dialect": existing_metadata.get("dialect") or str(dialect).lower(),
+                    "schema_fingerprint": current_fingerprint or existing_metadata.get("schema_fingerprint") or "",
+                    "schema_tables": ",".join(sorted(referenced_tables)),
+                    "schema_version": current_fingerprint or "unknown",
+                    "review_status": review_status,
+                    "validated_at": datetime.utcnow().isoformat() + "Z",
+                })
+
             results.append({
                 **item,
                 "status": validation["status"],
@@ -581,6 +716,8 @@ def validate_knowledge_base(req: KnowledgeValidationRequest, current_user: dict 
                 "related_ddl_count": len(related_ddl),
             })
 
+        if kind == "sqls" and results:
+            bump_rag_knowledge_revision()
         record = _save_validation_record(
             db=db,
             tenant=tenant,
@@ -668,13 +805,20 @@ async def train_business_rule(req: DocRequest, current_user: dict = Depends(get_
     try:
         # 按作用域添加前缀标记，用于后续检索时的权限过滤
         scope = (req.scope or "global").lower()
+        if scope not in {"tenant", "personal", "global"}:
+            raise HTTPException(status_code=400, detail="业务规则作用域无效")
+        if scope == "global" and current_user.get("role") != "platform_admin":
+            raise HTTPException(status_code=403, detail="仅平台管理员可以录入全局业务规则")
         prefix = f"[TENANT:{tenant_id}]" if scope in ("tenant", "personal") else "[GLOBAL]"
         final_text = f"{prefix} {req.content.strip()}"
 
         business_vn = get_global_business_kb_instance() if scope not in ("tenant", "personal") else get_business_kb_instance(tenant_id)
         business_vn.train(documentation=final_text)
+        bump_rag_knowledge_revision()
         scope_label = "企业" if scope in ("tenant", "personal") else "全局"
         return {"status": "success", "message": f"成功将{scope_label}业务规则录入 AI 大脑"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"录入失败: {str(e)}")
 
@@ -694,14 +838,38 @@ async def search_knowledge_base(q: str, current_user: dict = Depends(get_current
         real_vn = ensure_vn_instance(tenant_id, db)
         global_sql_vn = get_global_sql_kb_instance()
         local_rows = _training_records(real_vn, "sql")
-        global_rows = _training_records(global_sql_vn, "sql")
+        global_rows = [
+            {**row, "store_scope": "global"} for row in _training_records(global_sql_vn, "sql")
+            if _sql_metadata_visible(row.get("metadata") or {}, current_user)
+        ]
+        local_rows = [{**row, "store_scope": "local"} for row in local_rows]
         training_rows = _merge_training_rows(global_rows, local_rows)
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        settings = get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
+        dialect = str(real_vn.config.get("dialect") or app_state.active_db_types.get(tenant_id) or "generic").lower()
+        data_source_id = str(settings.get("default_data_source_id") or "")
+        ddl_docs = _load_ddl_docs_from_training_data(real_vn)
         similar_sqls = merge_sql_search_items(
-            global_sql_vn.get_similar_question_sql(q) or [],
-            real_vn.get_similar_question_sql(q) or [],
+            retrieve_similar_question_sql(
+                global_sql_vn, q, store_scope="global", tenant_id=tenant_id,
+                data_source_id=data_source_id, dialect=dialect,
+            ),
+            retrieve_similar_question_sql(real_vn, q, store_scope="local"),
+        )
+        similar_sqls = filter_sql_items_by_applicability(
+            similar_sqls, tenant_id=tenant_id,
+            db_name=app_state.active_db_names.get(tenant_id, ""), dialect=dialect,
+            current_schema_fingerprint=schema_fingerprint(ddl_docs),
+            data_source_id=data_source_id, current_ddl=ddl_docs,
         )
         sql_keyword_corpus = build_sql_search_corpus(training_rows)
         similar_sqls = merge_sql_search_items(similar_sqls, sql_keyword_corpus)
+        similar_sqls = filter_sql_items_by_applicability(
+            similar_sqls, tenant_id=tenant_id,
+            db_name=app_state.active_db_names.get(tenant_id, ""), dialect=dialect,
+            current_schema_fingerprint=schema_fingerprint(ddl_docs),
+            data_source_id=data_source_id, current_ddl=ddl_docs,
+        )
         similar_sqls = filter_sql_items_by_relevance(q, similar_sqls)
         results = []
         for i, item in enumerate(similar_sqls):

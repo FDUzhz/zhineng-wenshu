@@ -2,6 +2,8 @@
 
 import re
 import json
+import hashlib
+import logging
 
 import sqlglot
 from sqlglot import exp
@@ -9,6 +11,238 @@ from sqlglot import exp
 from services.ddl_utils import normalize_legacy_ddl_comments
 
 from services.query_context import RetrievedContext
+
+
+DEFAULT_VECTOR_MAX_DISTANCE = 1.2
+DEFAULT_SQL_MIN_RELEVANCE = 0.35
+logger = logging.getLogger(__name__)
+
+
+def schema_fingerprint(ddl_docs: list[str] | str, table_names: set[str] | None = None) -> str:
+    """Return a stable fingerprint, optionally limited to referenced tables."""
+    if isinstance(ddl_docs, str):
+        docs = _split_ddl_statements(ddl_docs)
+    else:
+        docs = [normalize_legacy_ddl_comments(str(doc or "")).strip() for doc in ddl_docs or []]
+    wanted = {str(name).lower().split(".")[-1] for name in (table_names or set()) if name}
+    if wanted:
+        docs = [doc for doc in docs if extract_table_names_from_ddl(doc) & wanted]
+    normalized = "\n".join(sorted(" ".join(doc.split()).lower() for doc in docs if doc))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16] if normalized else ""
+
+
+def _first_query_row(value) -> list:
+    if not isinstance(value, list) or not value:
+        return []
+    return list(value[0]) if isinstance(value[0], list) else list(value)
+
+
+def _query_collection_with_distances(
+    vn_instance,
+    collection_attr: str,
+    question: str,
+    *,
+    n_results: int = 20,
+    where: dict | None = None,
+) -> list[dict]:
+    """Query Chroma directly so callers can enforce a real distance cutoff."""
+    collection = getattr(vn_instance, collection_attr, None)
+    if collection is None or not hasattr(collection, "query"):
+        return []
+    count = collection.count() if hasattr(collection, "count") else n_results
+    if not count:
+        return []
+    query_args = dict(
+        query_embeddings=[vn_instance.generate_embedding(question)],
+        n_results=max(1, min(int(n_results), int(count))),
+        include=["documents", "distances", "metadatas"],
+    )
+    if where:
+        query_args["where"] = where
+    result = collection.query(**query_args)
+    documents = _first_query_row((result or {}).get("documents"))
+    distances = _first_query_row((result or {}).get("distances"))
+    metadatas = _first_query_row((result or {}).get("metadatas"))
+    ids = _first_query_row((result or {}).get("ids"))
+    rows = []
+    for index, document in enumerate(documents):
+        try:
+            distance = float(distances[index])
+        except (IndexError, TypeError, ValueError):
+            distance = None
+        rows.append({
+            "id": str(ids[index]) if index < len(ids) else "",
+            "document": str(document or ""),
+            "distance": distance,
+            "metadata": metadatas[index] if index < len(metadatas) and isinstance(metadatas[index], dict) else {},
+            "distance_metric": str((getattr(collection, "metadata", None) or {}).get("hnsw:space") or "l2").lower(),
+        })
+    return rows
+
+
+def retrieve_related_ddl(
+    vn_instance,
+    question: str,
+    *,
+    n_results: int = 20,
+    max_distance: float = DEFAULT_VECTOR_MAX_DISTANCE,
+):
+    """Retrieve DDL candidates and discard weak Chroma vector matches."""
+    collection = getattr(vn_instance, "ddl_collection", None)
+    if collection is not None and hasattr(collection, "query"):
+        try:
+            rows = _query_collection_with_distances(
+                vn_instance, "ddl_collection", question, n_results=n_results
+            )
+            return [
+                row["document"] for row in rows
+                if row["distance"] is not None and row["distance"] <= max_distance
+            ]
+        except Exception as exc:
+            logger.warning("DDL vector retrieval failed closed: %s", exc)
+            return []
+    try:
+        return vn_instance.get_related_ddl(question) or []
+    except Exception as exc:
+        logger.warning("Legacy DDL retrieval failed: %s", exc)
+        return []
+
+
+def _sql_applicability_where(*, tenant_id: str, data_source_id: str, dialect: str) -> dict:
+    clauses = [
+        {"review_status": {"$eq": "approved"}},
+        {"$or": [
+            {"scope": {"$eq": "global"}},
+            {"$and": [
+                {"scope": {"$eq": "tenant"}},
+                {"tenant_id": {"$eq": str(tenant_id)}},
+            ]},
+        ]},
+    ]
+    if data_source_id:
+        clauses.append({"$or": [
+            {"data_source_id": {"$eq": str(data_source_id)}},
+            {"data_source_id": {"$eq": "*"}},
+        ]})
+    normalized_dialect = str(dialect or "").strip().lower()
+    if normalized_dialect:
+        clauses.append({"$or": [
+            {"dialect": {"$eq": normalized_dialect}},
+            {"dialect": {"$eq": "generic"}},
+        ]})
+    return {"$and": clauses}
+
+
+def _distance_relevance(distance, metric: str) -> float:
+    try:
+        value = float(distance)
+    except (TypeError, ValueError):
+        return 0.0
+    metric = str(metric or "l2").lower()
+    if metric in {"cosine", "ip"}:
+        return max(0.0, min(1.0, 1.0 - value))
+    return max(0.0, min(1.0, 1.0 - value / 2.0))
+
+
+def retrieve_similar_question_sql(
+    vn_instance,
+    question: str,
+    *,
+    n_results: int = 20,
+    max_distance: float = DEFAULT_VECTOR_MAX_DISTANCE,
+    store_scope: str = "local",
+    tenant_id: str = "",
+    data_source_id: str = "",
+    dialect: str = "",
+) -> list[dict]:
+    """Retrieve SQL examples with distance and persisted applicability metadata."""
+    collection = getattr(vn_instance, "sql_collection", None)
+    if collection is not None and hasattr(collection, "query"):
+        try:
+            where = _sql_applicability_where(
+                tenant_id=tenant_id,
+                data_source_id=data_source_id,
+                dialect=dialect,
+            ) if store_scope == "global" else None
+            rows = _query_collection_with_distances(
+                vn_instance, "sql_collection", question, n_results=n_results, where=where
+            )
+            items = []
+            for row in rows:
+                if row["distance"] is None or row["distance"] > max_distance:
+                    continue
+                try:
+                    parsed = json.loads(row["document"])
+                except Exception:
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                items.append({
+                    "id": row["id"],
+                    "question": str(parsed.get("question") or ""),
+                    "sql": str(parsed.get("sql") or parsed.get("content") or ""),
+                    "metadata": row["metadata"],
+                    "vector_distance": row["distance"],
+                    "vector_relevance": _distance_relevance(row["distance"], row["distance_metric"]),
+                    "distance_metric": row["distance_metric"],
+                    "store_scope": store_scope,
+                })
+            return items
+        except Exception as exc:
+            logger.warning("SQL vector retrieval failed closed (%s): %s", store_scope, exc)
+            return []
+    try:
+        return [{**item, "store_scope": store_scope} for item in (vn_instance.get_similar_question_sql(question) or [])]
+    except Exception as exc:
+        logger.warning("Legacy SQL retrieval failed (%s): %s", store_scope, exc)
+        return []
+
+
+def upsert_sql_experience(vn_instance, question: str, sql: str, metadata: dict) -> str:
+    """Persist a SQL document and its applicability metadata atomically."""
+    collection = getattr(vn_instance, "sql_collection", None)
+    document = json.dumps({"question": question, "sql": sql}, ensure_ascii=False)
+    identity = "|".join(str(metadata.get(key) or "") for key in (
+        "scope", "tenant_id", "data_source_id", "dialect"
+    ))
+    item_id = "sql-" + hashlib.sha256(f"{identity}|{document}".encode("utf-8")).hexdigest()[:24]
+    if collection is not None and hasattr(collection, "upsert"):
+        clean = {str(key): value for key, value in metadata.items() if value is not None}
+        collection.upsert(
+            ids=[item_id], documents=[document],
+            embeddings=[vn_instance.generate_embedding(document)], metadatas=[clean],
+        )
+        return item_id
+    created_id = vn_instance.train(question=question, sql=sql)
+    try:
+        set_sql_experience_metadata(vn_instance, str(created_id or ""), metadata)
+    except Exception:
+        if created_id:
+            vn_instance.remove_training_data(id=str(created_id))
+        raise
+    return str(created_id or "")
+
+
+def set_sql_experience_metadata(vn_instance, item_id: str, metadata: dict) -> None:
+    """Attach applicability metadata to a Vanna SQL training document."""
+    collection = getattr(vn_instance, "sql_collection", None)
+    if not item_id or collection is None or not hasattr(collection, "update"):
+        raise RuntimeError("SQL collection does not support metadata updates")
+    clean = {str(key): value for key, value in metadata.items() if value is not None}
+    collection.update(ids=[str(item_id)], metadatas=[clean])
+
+
+def get_sql_experience_metadata(vn_instance, item_id: str) -> dict:
+    """Read metadata for one SQL training document, if the store supports it."""
+    collection = getattr(vn_instance, "sql_collection", None)
+    if not item_id or collection is None:
+        return {}
+    try:
+        result = collection.get(ids=[str(item_id)], include=["metadatas"])
+        metadatas = list((result or {}).get("metadatas") or [])
+        return dict(metadatas[0]) if metadatas and isinstance(metadatas[0], dict) else {}
+    except Exception:
+        return {}
 
 
 def _coerce_text(value) -> str:
@@ -254,11 +488,16 @@ def build_sql_search_corpus(training_rows: list[dict]) -> list[dict]:
         sql = (row.get("sql") or row.get("content") or "").strip()
         if not question and not sql:
             continue
-        corpus.append({
+        item = {
             "id": str(row.get("id", "")),
             "question": question,
             "sql": sql,
-        })
+        }
+        if isinstance(row.get("metadata"), dict) and row.get("metadata"):
+            item["metadata"] = row["metadata"]
+        if row.get("store_scope"):
+            item["store_scope"] = str(row["store_scope"])
+        corpus.append(item)
     return corpus
 
 
@@ -283,6 +522,99 @@ def merge_sql_search_items(*item_lists: list[dict]) -> list[dict]:
     return merged
 
 
+def filter_sql_items_by_applicability(
+    items: list[dict],
+    *,
+    tenant_id: str,
+    db_name: str,
+    dialect: str,
+    current_schema_fingerprint: str,
+    data_source_id: str = "",
+    current_ddl: list[str] | str | None = None,
+) -> list[dict]:
+    """Hard-filter SQL experiences by scope, database, dialect and schema.
+
+    Legacy records from the current data-source store remain safe because that
+    store is already isolated by tenant and source. Unscoped legacy records in
+    the platform-global store are deliberately excluded from online prompting;
+    they remain visible in knowledge-base administration for migration.
+    """
+    applicable = []
+    normalized_dialect = str(dialect or "").strip().lower()
+    normalized_db = str(db_name or "").strip().lower()
+    normalized_source_id = str(data_source_id or "").strip()
+    for item in items or []:
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        store_scope = str(item.get("store_scope") or "local").lower()
+        if not metadata:
+            if store_scope == "local":
+                applicable.append(item)
+            continue
+
+        if str(metadata.get("review_status") or "").lower() != "approved":
+            continue
+        scope = str(metadata.get("scope") or "tenant").lower()
+        owner_tenant = str(metadata.get("tenant_id") or "")
+        if scope != "global" and owner_tenant != str(tenant_id or ""):
+            continue
+        item_db = str(metadata.get("db_name") or "").strip().lower()
+        if item_db not in {"", "*", normalized_db}:
+            continue
+        item_source_id = str(metadata.get("data_source_id") or "").strip()
+        if item_source_id and item_source_id not in {"*", normalized_source_id}:
+            continue
+        item_dialect = str(metadata.get("dialect") or "").strip().lower()
+        if item_dialect not in {"", "generic", normalized_dialect}:
+            continue
+        item_schema = str(metadata.get("schema_fingerprint") or "")
+        schema_tables = {
+            name.strip().lower() for name in str(metadata.get("schema_tables") or "").split(",") if name.strip()
+        }
+        if item_schema:
+            comparable_fingerprint = (
+                schema_fingerprint(current_ddl or [], schema_tables)
+                if schema_tables and current_ddl is not None
+                else current_schema_fingerprint
+            )
+            if comparable_fingerprint and item_schema != comparable_fingerprint:
+                continue
+        applicable.append(item)
+    return applicable
+
+
+def rerank_sql_items(
+    query: str,
+    items: list[dict],
+    *,
+    max_items: int = 3,
+    min_relevance: float = DEFAULT_SQL_MIN_RELEVANCE,
+) -> list[dict]:
+    """Rerank vector SQL candidates against the current question."""
+    normalized_query = normalize_question_text(query)
+    ranked = []
+    for index, item in enumerate(items or []):
+        question = str(item.get("question") or "").strip()
+        if not question:
+            continue
+        lexical = _normalized_query_coverage(query, question)
+        exact = normalize_question_text(question) == normalized_query
+        has_vector_evidence = item.get("vector_relevance") is not None or item.get("vector_distance") is not None
+        vector_relevance = item.get("vector_relevance")
+        if vector_relevance is None and has_vector_evidence:
+            vector_relevance = _distance_relevance(
+                item.get("vector_distance"), item.get("distance_metric") or "l2"
+            )
+        relevance = 1.0 if exact else (
+            0.55 * lexical + 0.45 * float(vector_relevance or 0.0)
+            if has_vector_evidence else lexical
+        )
+        if relevance < min_relevance:
+            continue
+        ranked.append((relevance, lexical, -index, {**item, "retrieval_relevance": round(relevance, 3)}))
+    ranked.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    return [row[3] for row in ranked[:max_items]]
+
+
 def _filter_rule_docs_by_scope(docs: list[str], username: str, tenant_id: str | None = None) -> list[str]:
     """Filter docs by tenant/user/global scope."""
     valid_docs = []
@@ -304,13 +636,19 @@ def _filter_rule_docs_by_scope(docs: list[str], username: str, tenant_id: str | 
     return valid_docs
 
 
-def _collection_payload(collection) -> tuple[list, list]:
-    data = collection.get()
+def _collection_payload(collection) -> tuple[list, list, list]:
+    try:
+        data = collection.get(include=["documents", "metadatas"])
+    except TypeError:
+        data = collection.get()
     documents = list((data or {}).get("documents") or [])
     ids = list((data or {}).get("ids") or [])
     if len(ids) < len(documents):
         ids.extend("" for _ in range(len(documents) - len(ids)))
-    return documents, ids
+    metadatas = list((data or {}).get("metadatas") or [])
+    if len(metadatas) < len(documents):
+        metadatas.extend({} for _ in range(len(documents) - len(metadatas)))
+    return documents, ids, metadatas
 
 
 def load_training_records_from_collections(vn_instance, training_type: str | None = None) -> list[dict]:
@@ -331,14 +669,15 @@ def load_training_records_from_collections(vn_instance, training_type: str | Non
         collection = getattr(vn_instance, "sql_collection", None)
         if collection is not None:
             try:
-                documents, ids = _collection_payload(collection)
-                for doc, item_id in zip(documents, ids):
+                documents, ids, metadatas = _collection_payload(collection)
+                for doc, item_id, metadata in zip(documents, ids, metadatas):
                     raw_doc = str(doc or "").strip()
                     row = {
                         "id": item_id,
                         "question": "",
                         "content": raw_doc,
                         "training_data_type": "sql",
+                        "metadata": metadata if isinstance(metadata, dict) else {},
                     }
                     try:
                         parsed = json.loads(raw_doc)
@@ -357,7 +696,7 @@ def load_training_records_from_collections(vn_instance, training_type: str | Non
         collection = getattr(vn_instance, "ddl_collection", None)
         if collection is not None:
             try:
-                documents, ids = _collection_payload(collection)
+                documents, ids, _ = _collection_payload(collection)
                 for doc, item_id in zip(documents, ids):
                     content = normalize_legacy_ddl_comments(str(doc or "").strip())
                     if not content:
@@ -376,7 +715,7 @@ def load_training_records_from_collections(vn_instance, training_type: str | Non
         collection = getattr(vn_instance, "documentation_collection", None)
         if collection is not None:
             try:
-                documents, ids = _collection_payload(collection)
+                documents, ids, _ = _collection_payload(collection)
                 records.extend({
                     "id": item_id,
                     "question": "",

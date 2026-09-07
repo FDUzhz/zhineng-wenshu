@@ -1666,7 +1666,8 @@ export default function MainWorkspace({
                 query_summary,
                 context_resolution,
                 result_analysis,
-                performance
+                performance,
+                error
               } = data;
 
               const finalSystemMessage = {
@@ -1675,6 +1676,7 @@ export default function MainWorkspace({
                 title: title,
                 message: replyMsg,
                 sql: sql,
+                error: error || null,
                 data: Array.isArray(resultData) ? resultData : currentAnalysis.dataReady?.data || null,
                 artifact_data_state: Array.isArray(resultData) ? 'inline' : currentAnalysis.dataReady?.artifact_data_state,
                 chart_suggestion: chart_suggestion,

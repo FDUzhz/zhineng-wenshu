@@ -36,6 +36,7 @@ from services.rag_retriever import (
     _filter_rule_docs_by_scope,
     build_matched_rules_prompt,
     hybrid_retrieve_rule_docs,
+    retrieve_related_ddl,
 )
 from core.logging import get_logger
 from core.config import get_default_tenant_settings
@@ -317,6 +318,9 @@ class ComplexQueryEngine:
         self.rag_ddl_top_k = max(1, min(
             int(self.settings.get("rag_ddl_top_k", default_ddl_top_k)), 20
         ))
+        self.rag_vector_max_distance = max(
+            0.01, min(float(self.settings.get("rag_vector_max_distance", 1.2)), 4.0)
+        )
 
     # =========================================================
     #  LLM 调用辅助
@@ -819,7 +823,11 @@ class ComplexQueryEngine:
         )
         vector_ddl_started = time.monotonic()
         mark_phase("rag.ddl_vector")
-        vector_ddl = self.tenant_vn.get_related_ddl(query) or ""
+        vector_ddl = retrieve_related_ddl(
+            self.tenant_vn,
+            query,
+            max_distance=self.rag_vector_max_distance,
+        )
         logger.info(
             "complex_subtask_rag_ddl_vector_finished",
             analysis_run_id=self.analysis_run_id,
@@ -844,8 +852,6 @@ class ComplexQueryEngine:
             ddl_chars=len(related_ddl or ""),
             ddl_table_count=len(re.findall(r"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\b", related_ddl or "", re.IGNORECASE)),
         )
-        ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
-
         # 为子任务独立召回业务规则（混合检索 + 范围过滤，不 monkey-patch 单例）
         matched_rules_prompt = ""
         top_rules = []
@@ -918,6 +924,11 @@ class ComplexQueryEngine:
                 max_items=self.rag_ddl_top_k,
                 supplemental_table_names=rule_supplemental_tables,
             )
+
+        # The rule/preferred-table pass above can materially change the DDL.
+        # Build the prompt section only after that pass so SQL generation sees
+        # the same schema that validation and tenant-isolation checks use.
+        ddl_section = f"\n【当前任务涉及的表结构参考】\n{related_ddl}\n" if related_ddl else ""
 
         if not related_ddl:
             return self._failed_sub_task_result(

@@ -132,6 +132,7 @@ def select_relevant_sources(
     if not allowed:
         return [], None
 
+    candidate_limit = max(12, min(int(max_sources), 20))
     candidate_payload = [{
         "source_key": item.get("source_key"),
         "business_name": item.get("display_name"),
@@ -139,7 +140,7 @@ def select_relevant_sources(
         "columns": item.get("selection_columns", [])[:30],
         "required_by_rule": str(item.get("source_key", "")).lower().split(".")[-1]
             in {str(name).lower().split(".")[-1] for name in forced_tables},
-    } for item in allowed[:12]]
+    } for item in allowed[:candidate_limit]]
     max_relevant_fields = max(1, min(int(max_relevant_fields), 30))
     prompt = f"""
 你是企业数据分析系统中的“来源与字段选择器”。你的任务是从候选表中快速找出回答用户问题真正需要的最小表集合，并为每张表挑出最相关的展示字段。

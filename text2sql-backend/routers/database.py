@@ -1069,6 +1069,27 @@ def update_system_settings(req: SystemSettingsRequest, current_user: dict = Depe
             if not 1 <= rag_ddl_top_k <= 20:
                 raise HTTPException(status_code=400, detail="DDL 召回数量必须在 1 到 20 之间")
             settings["rag_ddl_top_k"] = rag_ddl_top_k
+        if req.rag_max_selected_sources is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置最大业务来源数")
+            max_selected_sources = int(req.rag_max_selected_sources)
+            if not 1 <= max_selected_sources <= 20:
+                raise HTTPException(status_code=400, detail="最大业务来源数必须在 1 到 20 之间")
+            settings["rag_max_selected_sources"] = max_selected_sources
+        if req.rag_vector_max_distance is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置向量距离阈值")
+            vector_max_distance = float(req.rag_vector_max_distance)
+            if not 0.0 < vector_max_distance <= 4.0:
+                raise HTTPException(status_code=400, detail="向量最大距离必须在 0 到 4 之间")
+            settings["rag_vector_max_distance"] = vector_max_distance
+        if req.rag_sql_min_relevance is not None:
+            if current_user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="仅系统管理员可配置 SQL 经验相关度阈值")
+            sql_min_relevance = float(req.rag_sql_min_relevance)
+            if not 0.0 <= sql_min_relevance <= 1.0:
+                raise HTTPException(status_code=400, detail="SQL 经验最低相关度必须在 0 到 1 之间")
+            settings["rag_sql_min_relevance"] = sql_min_relevance
         if req.analysis_source_preview_max_columns is not None:
             if current_user.get("role") != "admin":
                 raise HTTPException(status_code=403, detail="仅系统管理员可配置来源预览字段数量")

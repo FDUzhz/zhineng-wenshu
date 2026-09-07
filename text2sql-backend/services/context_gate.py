@@ -4,13 +4,13 @@ import json
 import re
 
 
-def compact_history_for_context_gate(history: list, max_turns: int = 4, include_sql: bool = True) -> str:
+def compact_history_for_context_gate(history: list, max_turns: int = 4, include_sql: bool = False) -> str:
     """Build bounded, business-facing context for query rewriting.
 
     Keep the original user wording, the previously resolved standalone
-    question and a business summary of executed SQL.  Raw SQL is deliberately
-    excluded: it adds tokens and can bias a follow-up toward implementation
-    details instead of the user's intended business question.
+    question and a business summary of executed SQL.  The default compact
+    context only exposes whether SQL exists.  Raw SQL is included solely when
+    a caller has already decided that the current turn is an SQL-repair turn.
     """
     if not history:
         return ""
@@ -49,6 +49,11 @@ def compact_history_for_context_gate(history: list, max_turns: int = 4, include_
                 current_turn.append(f"独立化问题: {standalone_question[:240]}")
             if query_summary:
                 current_turn.append(f"已执行查询的业务摘要: {query_summary[:320]}")
+            raw_sql = str(m.get("sql") or "").strip()
+            if raw_sql:
+                current_turn.append("已生成SQL: 是")
+                if include_sql:
+                    current_turn.append(f"已生成SQL内容:\n{raw_sql[:6000]}")
     if current_turn:
         turn_items.append(current_turn)
 
@@ -56,6 +61,43 @@ def compact_history_for_context_gate(history: list, max_turns: int = 4, include_
     for turn in turn_items[-max_turns:]:
         items.extend(turn)
     return "\n".join(items)
+
+
+def get_latest_successful_sql_context(history: list) -> dict | None:
+    """Return the latest successfully completed SQL turn for a follow-up.
+
+    The frontend already returns the structured assistant/system message.  We
+    deliberately extract only the latest SQL-bearing turn.  Messages carrying
+    an execution error are excluded so a failed candidate is never promoted to
+    conversational memory.
+    """
+    if not history:
+        return None
+
+    latest_user_question = ""
+    candidates = []
+    for message in history:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "")
+        if role == "user":
+            latest_user_question = str(message.get("content") or "").strip()
+            continue
+        if role != "system":
+            continue
+        sql = str(message.get("sql") or "").strip()
+        if not sql or message.get("error") or message.get("is_pseudo_sql"):
+            continue
+        candidates.append({
+            "question": str(
+                message.get("standalone_question") or latest_user_question
+            ).strip()[:500],
+            # Bound the optional follow-up context independently from chat
+            # history so a pathological old query cannot dominate the prompt.
+            "sql": sql[:8000],
+            "message_id": str(message.get("id") or ""),
+        })
+    return candidates[-1] if candidates else None
 
 
 def _result_digest_for_message(m: dict, max_samples: int = 3) -> str:
@@ -144,8 +186,8 @@ def resolve_conversational_query(client, model: str, query: str, context: str) -
     The result is deliberately limited to a small, auditable contract.  It is
     a query-planning aid, never an authorization or SQL-safety control.
 
-    This resolver only classifies questions that need a NEW database query
-    (independent / follow_up / clarify).  Whether a question can instead be
+    This resolver classifies ordinary new queries and business follow-ups.
+    Whether a question can instead be
     answered from the already-returned data is decided separately by
     :func:`classify_result_answerable`.
     """

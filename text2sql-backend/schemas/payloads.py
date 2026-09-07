@@ -30,6 +30,8 @@ class TrainRequest(BaseModel):
     """
     question: str
     sql: str
+    scope: str = "tenant"
+    dialect: Optional[str] = None
 
 
 class TrainTablesRequest(BaseModel):
@@ -174,6 +176,9 @@ class SystemSettingsRequest(BaseModel):
     planner_llm_id: Optional[str] = None
     preview_semantic_llm_id: Optional[str] = None
     rag_ddl_top_k: Optional[int] = None
+    rag_max_selected_sources: Optional[int] = None
+    rag_vector_max_distance: Optional[float] = None
+    rag_sql_min_relevance: Optional[float] = None
     analysis_source_preview_max_columns: Optional[int] = None
     analysis_run_enabled: Optional[bool] = None
     analysis_auto_reasoning: Optional[bool] = None

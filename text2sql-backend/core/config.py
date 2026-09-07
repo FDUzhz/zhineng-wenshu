@@ -70,6 +70,9 @@ def get_default_tenant_settings():
         "preview_semantic_llm_id": "",          # 样本字段语义模型（空值时优先选 Flash，再回退规划模型）
         "preview_semantic_timeout_sec": 25,       # 样本字段语义解析的独立超时预算
         "rag_ddl_top_k": 8,                    # 每次 RAG 最多召回的 DDL 表数
+        "rag_max_selected_sources": 8,          # SQL 生成前最多保留的业务来源数（与预览线程数解耦）
+        "rag_vector_max_distance": 1.2,          # Chroma 向量最大距离，超过即视为弱相关
+        "rag_sql_min_relevance": 0.35,           # 标准 SQL 经验进入提示词的最低相关度
         "analysis_source_preview_max_columns": 12,  # 中间数据源预览最多展示字段数
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID

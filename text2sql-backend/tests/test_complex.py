@@ -290,6 +290,7 @@ def test_queued_subtask_budget_starts_when_worker_starts(monkeypatch):
 
 def test_subtask_uses_configured_ddl_count_and_disables_optional_review(monkeypatch):
     tenant_vn = MagicMock()
+    tenant_vn.ddl_collection = None
     tenant_vn.get_related_ddl.return_value = """CREATE TABLE one (id INT);
 CREATE TABLE two (id INT);
 CREATE TABLE three (id INT);"""
@@ -419,6 +420,39 @@ def test_subtask_passes_preferred_tables_as_supplemental(monkeypatch):
     )
 
     assert any({"pref_a", "pref_b"} <= (call or set()) for call in supplemental_calls)
+
+
+def test_subtask_prompt_uses_ddl_after_preferred_table_supplement(monkeypatch):
+    """补表后的 DDL 必须进入生成提示，不能只供后续技术校验使用。"""
+    from routers import complex_engine as ce
+
+    tenant_vn = MagicMock()
+    tenant_vn.get_related_ddl.return_value = "CREATE TABLE initial_table (id INT);"
+    tenant_vn.get_related_documentation.return_value = []
+    engine = _make_engine(settings={"rag_ddl_top_k": 8, "analysis_llm_sql_review_enabled": False})
+    engine.tenant_vn = tenant_vn
+    engine.preferred_table_names = {"required_table"}
+    engine._ddl_corpus_cache = ["CREATE TABLE required_table (id INT);"]
+    engine._keyword_docs_cache = []
+
+    def fake_hybrid(query, vector_ddl, ddl_corpus, max_items=8, supplemental_table_names=None):
+        if supplemental_table_names:
+            return "CREATE TABLE required_table (id INT);"
+        return "CREATE TABLE initial_table (id INT);"
+
+    captured = {}
+    monkeypatch.setattr(ce, "hybrid_retrieve_ddl", fake_hybrid)
+    monkeypatch.setattr(ce, "run_sql_generation_pipeline", lambda **kwargs: captured.update(kwargs) or {
+        "sql": "SELECT 1", "data": [], "chart_suggestion": "table",
+        "thought_process": "", "error": None, "token_usage": {}, "timings": [],
+    })
+
+    engine.execute_single_sub_task(
+        {"id": 1, "title": "t", "query": "查询", "dependencies": [], "execution": "sql"}
+    )
+
+    assert "required_table" in captured["full_prompt"]
+    assert "initial_table" not in captured["full_prompt"]
 
 
 # ==========================================================================

@@ -6,6 +6,7 @@ from services.context_gate import (
     build_resolver_context,
     classify_result_answerable,
     compact_history_for_context_gate,
+    get_latest_successful_sql_context,
     resolve_conversational_query,
 )
 
@@ -39,6 +40,31 @@ def test_compact_history_prefers_structured_query_and_business_summary():
     assert "独立化问题: 统计 2025 年各城市支付金额" in text
     assert "已执行查询的业务摘要: 已按城市汇总支付金额并排序" in text
     assert "SELECT should_not_be_in_context" not in text
+    assert "已生成SQL: 是" in text
+
+
+def test_compact_history_only_includes_raw_sql_when_requested():
+    history = [
+        {"role": "user", "content": "统计扫码量"},
+        {"role": "system", "sql": "SELECT COUNT(*) FROM scans"},
+    ]
+
+    compact = compact_history_for_context_gate(history, include_sql=False)
+    repair_context = compact_history_for_context_gate(history, include_sql=True)
+
+    assert "SELECT COUNT(*) FROM scans" not in compact
+    assert "SELECT COUNT(*) FROM scans" in repair_context
+
+
+def test_get_latest_successful_sql_context_skips_failed_sql_turn():
+    context = get_latest_successful_sql_context([
+        {"id": "u1", "role": "user", "content": "第一问"},
+        {"id": "a1", "role": "system", "sql": "SELECT 1"},
+        {"id": "u2", "role": "user", "content": "第二问"},
+        {"id": "a2", "role": "system", "sql": "SELECT broken", "error": "execution failed"},
+    ])
+
+    assert context == {"question": "第一问", "sql": "SELECT 1", "message_id": "a1"}
 
 
 def test_resolver_returns_auditable_follow_up_plan():
@@ -56,6 +82,24 @@ def test_resolver_returns_auditable_follow_up_plan():
     assert result["action"] == "follow_up"
     assert result["standalone_question"] == "统计 2026 年上海市支付金额"
     assert result["inherited"] == ["指标：支付金额"]
+
+
+def test_resolver_treats_previous_sql_correction_as_follow_up():
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content='''
+        {"action":"follow_up","standalone_question":"统计近半年用户扫码量", "inherited":["时间：近半年"], "overridden":["统计口径：扫码次数"], "clarification":""}
+    '''))]
+    client = MagicMock()
+    client.chat.completions.create.return_value = response
+
+    result = resolve_conversational_query(
+        client,
+        "test-model",
+        "上一条 SQL 不应该对用户去重",
+        "用户: 统计近半年用户扫码量\n已生成SQL: 是",
+    )
+
+    assert result["action"] == "follow_up"
 
 
 def test_classify_result_answerable_true_with_operation():

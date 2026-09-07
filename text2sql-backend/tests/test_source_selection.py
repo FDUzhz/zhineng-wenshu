@@ -41,6 +41,20 @@ def test_llm_narrows_rag_candidates_to_minimum_relevant_set():
     assert all(item["status"] == "selected" for item in selected)
 
 
+def test_configured_source_limit_above_twelve_reaches_the_llm_candidate_payload():
+    candidates = [
+        {"source_key": f"table_{index}", "display_name": f"表{index}", "selection_columns": ["id"]}
+        for index in range(15)
+    ]
+    client = _client('{"sources":[{"source_key":"table_14","confidence":0.9}]}')
+
+    selected, _ = select_relevant_sources(
+        client=client, model="test", question="查询目标表", candidates=candidates, max_sources=20,
+    )
+
+    assert [item["source_key"] for item in selected] == ["table_14"]
+
+
 def test_single_rag_candidate_is_still_judged_by_llm():
     candidates = [
         {"source_key": "orders", "display_name": "订单", "selection_columns": ["amount"]},

@@ -120,7 +120,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
     try {
       if (editingResource?.id) await axios.delete(`${API_BASE}/api/training/${editingResource.id}`);
       if (resourceModal === 'sql') {
-        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql });
+        await axios.post(`${API_BASE}/api/training`, { question: values.question, sql: values.sql, scope: 'global' });
       } else {
         await axios.post(`${API_BASE}/api/train_doc`, { content: values.content, scope: 'global' });
       }
@@ -199,7 +199,7 @@ export default function PlatformAdmin({ currentUser, onLogout }) {
         if (isSql) {
           const question = String(row['典型提问'] || row.question || '').trim();
           const sql = String(row['标准 SQL'] || row.sql || row.content || '').trim();
-          if (question && sql) await axios.post(`${API_BASE}/api/training`, { question, sql });
+          if (question && sql) await axios.post(`${API_BASE}/api/training`, { question, sql, scope: 'global' });
         } else {
           const content = String(row['规则内容'] || row.content || '').trim();
           if (content) await axios.post(`${API_BASE}/api/train_doc`, { content, scope: 'global' });

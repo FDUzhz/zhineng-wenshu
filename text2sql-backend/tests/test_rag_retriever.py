@@ -11,6 +11,7 @@ from services.rag_retriever import (
     extract_table_names_from_ddl,
     _load_ddl_docs_from_training_data,
     filter_rule_docs_by_relevance,
+    filter_sql_items_by_applicability,
     filter_similar_sql_items,
     filter_sql_items_by_relevance,
     hybrid_retrieve_ddl,
@@ -18,6 +19,11 @@ from services.rag_retriever import (
     load_training_records_from_collections,
     merge_sql_search_items,
     rank_ddl_candidates,
+    rerank_sql_items,
+    retrieve_related_ddl,
+    retrieve_similar_question_sql,
+    schema_fingerprint,
+    upsert_sql_experience,
 )
 
 
@@ -27,6 +33,26 @@ class _FakeCollection:
 
     def get(self):
         return {"documents": self._documents, "ids": [str(i) for i, _ in enumerate(self._documents)]}
+
+
+class _FakeQueryCollection:
+    def __init__(self, documents, distances, metadatas=None):
+        self.documents = documents
+        self.distances = distances
+        self.metadatas = metadatas or [{} for _ in documents]
+        self.query_kwargs = None
+
+    def count(self):
+        return len(self.documents)
+
+    def query(self, **kwargs):
+        self.query_kwargs = kwargs
+        return {
+            "documents": [self.documents],
+            "distances": [self.distances],
+            "metadatas": [self.metadatas],
+            "ids": [[str(i) for i in range(len(self.documents))]],
+        }
 
 
 def test_hybrid_retrieve_ddl_merges_vector_and_keyword_matches():
@@ -419,3 +445,165 @@ def test_query_context_trace_hides_isolation_customer_id():
     trace = ctx.to_trace()
     assert "isolation_customer_id" not in trace
     assert trace["active_db_type"] == "clickhouse"
+
+
+def test_scored_ddl_retrieval_drops_vector_results_beyond_distance_cutoff():
+    class FakeVn:
+        ddl_collection = _FakeQueryCollection(
+            ["CREATE TABLE relevant (id INT);", "CREATE TABLE noise (id INT);"],
+            [0.4, 1.8],
+        )
+
+        @staticmethod
+        def generate_embedding(_question):
+            return [0.1, 0.2]
+
+    assert retrieve_related_ddl(FakeVn(), "订单", max_distance=1.2) == [
+        "CREATE TABLE relevant (id INT);"
+    ]
+
+
+def test_scored_sql_retrieval_keeps_distance_and_metadata():
+    document = '{"question":"本月订单数","sql":"SELECT count(*) FROM orders"}'
+
+    class FakeVn:
+        sql_collection = _FakeQueryCollection(
+            [document], [0.3], [{"scope": "tenant", "tenant_id": "t1"}]
+        )
+
+        @staticmethod
+        def generate_embedding(_question):
+            return [0.1, 0.2]
+
+    items = retrieve_similar_question_sql(FakeVn(), "订单数", store_scope="global")
+
+    assert items[0]["question"] == "本月订单数"
+    assert items[0]["vector_distance"] == 0.3
+    assert items[0]["metadata"]["tenant_id"] == "t1"
+
+
+def test_global_sql_ann_query_prefilters_scope_owner_source_dialect_and_review():
+    document = '{"question":"订单数","sql":"SELECT count(*) FROM orders"}'
+
+    class FakeVn:
+        sql_collection = _FakeQueryCollection([document], [0.2])
+
+        @staticmethod
+        def generate_embedding(_question):
+            return [0.1]
+
+    retrieve_similar_question_sql(
+        FakeVn(), "订单数", store_scope="global", tenant_id="t1",
+        data_source_id="source-a", dialect="clickhouse",
+    )
+
+    where_text = str(FakeVn.sql_collection.query_kwargs["where"])
+    assert "review_status" in where_text
+    assert "t1" in where_text
+    assert "source-a" in where_text
+    assert "clickhouse" in where_text
+
+
+def test_vector_query_error_fails_closed_instead_of_returning_unthresholded_items():
+    class BrokenCollection:
+        def count(self):
+            return 1
+
+        def query(self, **_kwargs):
+            raise RuntimeError("vector store unavailable")
+
+    class FakeVn:
+        sql_collection = BrokenCollection()
+
+        @staticmethod
+        def generate_embedding(_question):
+            return [0.1]
+
+        @staticmethod
+        def get_similar_question_sql(_question):
+            raise AssertionError("unsafe fallback must not run")
+
+    assert retrieve_similar_question_sql(FakeVn(), "订单数") == []
+
+
+def test_global_sql_experience_requires_matching_applicability_metadata():
+    base = {"question": "订单数", "sql": "SELECT count(*) FROM orders", "store_scope": "global"}
+    items = [
+        dict(base),
+        {**base, "metadata": {"scope": "tenant", "tenant_id": "other", "db_name": "db", "dialect": "clickhouse", "review_status": "approved"}},
+        {**base, "metadata": {"scope": "tenant", "tenant_id": "t1", "db_name": "other_db", "dialect": "clickhouse", "review_status": "approved"}},
+        {**base, "metadata": {"scope": "tenant", "tenant_id": "t1", "db_name": "db", "dialect": "mysql", "review_status": "approved"}},
+        {**base, "metadata": {"scope": "tenant", "tenant_id": "t1", "db_name": "db", "dialect": "clickhouse", "schema_fingerprint": "old", "review_status": "approved"}},
+        {**base, "metadata": {"scope": "tenant", "tenant_id": "t1", "db_name": "db", "dialect": "clickhouse", "schema_fingerprint": "v1", "review_status": "rejected"}},
+        {**base, "metadata": {"scope": "tenant", "tenant_id": "t1", "db_name": "db", "dialect": "clickhouse", "schema_fingerprint": "v1", "review_status": "approved"}},
+    ]
+
+    filtered = filter_sql_items_by_applicability(
+        items,
+        tenant_id="t1",
+        db_name="db",
+        dialect="clickhouse",
+        current_schema_fingerprint="v1",
+    )
+
+    assert len(filtered) == 1
+    assert filtered[0]["metadata"]["schema_fingerprint"] == "v1"
+
+
+def test_legacy_local_sql_experience_remains_compatible():
+    item = {"question": "订单数", "sql": "SELECT count(*) FROM orders", "store_scope": "local"}
+
+    assert filter_sql_items_by_applicability(
+        [item], tenant_id="t1", db_name="db", dialect="sqlite", current_schema_fingerprint="v1"
+    ) == [item]
+
+
+def test_sql_reranking_prefers_more_specific_question_over_input_order():
+    items = [
+        {"question": "本月会员数", "sql": "SELECT count(*) FROM members"},
+        {"question": "本月活跃会员趋势", "sql": "SELECT count(*) FROM member_activity"},
+    ]
+
+    ranked = rerank_sql_items("本月活跃会员数是多少", items, min_relevance=0.2)
+
+    assert ranked[0]["question"] == "本月活跃会员趋势"
+
+
+def test_schema_fingerprint_is_independent_of_training_order():
+    ddl_a = "CREATE TABLE a (id INT);"
+    ddl_b = "CREATE TABLE b (id INT);"
+
+    assert schema_fingerprint([ddl_a, ddl_b]) == schema_fingerprint([ddl_b, ddl_a])
+
+
+def test_table_scoped_schema_fingerprint_ignores_unrelated_table_changes():
+    orders = "CREATE TABLE orders (id INT);"
+    users_v1 = "CREATE TABLE users (id INT);"
+    users_v2 = "CREATE TABLE users (id INT, name TEXT);"
+
+    assert schema_fingerprint([orders, users_v1], {"orders"}) == schema_fingerprint(
+        [orders, users_v2], {"orders"}
+    )
+
+
+def test_sql_experience_upsert_writes_document_and_metadata_atomically():
+    class Collection:
+        def upsert(self, **kwargs):
+            self.kwargs = kwargs
+
+    class FakeVn:
+        sql_collection = Collection()
+
+        @staticmethod
+        def generate_embedding(_document):
+            return [0.1]
+
+    vn = FakeVn()
+    item_id = upsert_sql_experience(
+        vn, "订单数", "SELECT count(*) FROM orders",
+        {"scope": "tenant", "tenant_id": "t1", "review_status": "pending"},
+    )
+
+    assert item_id.startswith("sql-")
+    assert vn.sql_collection.kwargs["metadatas"][0]["review_status"] == "pending"
+    assert "订单数" in vn.sql_collection.kwargs["documents"][0]

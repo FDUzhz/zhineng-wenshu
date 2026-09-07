@@ -194,6 +194,7 @@ RAG_SIMILAR_CACHE_TTL_SEC = int(os.getenv("RAG_SIMILAR_CACHE_TTL_SEC", "300"))
 cache_lock = Lock()
 exact_sql_cache = {}     # 精确 SQL 缓存: {cache_key: {"sql": str, "source": str, "ts": float}}
 rag_similar_cache = {}   # RAG 相似问题缓存: {cache_key: {"items": list, "ts": float}}
+rag_knowledge_revision = 0
 
 
 def normalize_question_text(text: str) -> str:
@@ -363,9 +364,9 @@ def get_cached_rag_similar(cache_key: str):
     with cache_lock:
         _prune_expired_cache(rag_similar_cache, RAG_SIMILAR_CACHE_TTL_SEC, now_ts)
         hit = rag_similar_cache.get(cache_key)
-        if not hit:
+        if not hit or hit.get("revision") != rag_knowledge_revision:
+            rag_similar_cache.pop(cache_key, None)
             return None
-        hit["ts"] = now_ts
         return hit.get("items")
 
 
@@ -373,7 +374,21 @@ def set_cached_rag_similar(cache_key: str, items: list):
     """将 RAG 相似问题结果写入缓存。"""
     now_ts = time.time()
     with cache_lock:
-        rag_similar_cache[cache_key] = {"items": items or [], "ts": now_ts}
+        rag_similar_cache[cache_key] = {
+            "items": items or [],
+            "ts": now_ts,
+            "revision": rag_knowledge_revision,
+        }
+
+
+def bump_rag_knowledge_revision() -> int:
+    """Invalidate all derived SQL/RAG caches after a knowledge mutation."""
+    global rag_knowledge_revision
+    with cache_lock:
+        rag_knowledge_revision += 1
+        rag_similar_cache.clear()
+        exact_sql_cache.clear()
+        return rag_knowledge_revision
 
 
 def invalidate_question_caches(cache_key: str):

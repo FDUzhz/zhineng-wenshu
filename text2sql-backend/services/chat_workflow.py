@@ -56,7 +56,11 @@ from services.analysis.source_selection import (
     select_relevant_sources_fast,
 )
 from services.business_kb_migration import get_migrated_source_ids, mark_source_migrated
-from services.context_gate import compact_history_for_context_gate, resolve_conversational_query
+from services.context_gate import (
+    compact_history_for_context_gate,
+    get_latest_successful_sql_context,
+    resolve_conversational_query,
+)
 from services.query_context import QueryContext, QueryTrace, RetrievedContext
 from services.rag_retriever import (
     _filter_rule_docs_by_scope,
@@ -70,16 +74,21 @@ from services.rag_retriever import (
     estimate_rule_retrieval_quality,
     estimate_similar_sql_quality,
     extract_table_names_from_ddl,
-    filter_sql_items_by_relevance,
+    filter_sql_items_by_applicability,
     filter_similar_sql_items,
     hybrid_retrieve_ddl,
     hybrid_retrieve_rule_docs,
     merge_sql_search_items,
+    rerank_sql_items,
+    retrieve_related_ddl,
+    retrieve_similar_question_sql,
+    schema_fingerprint,
 )
 from services.sql_execution import ExecutionCancelledError, execute_sql_with_timeout
 from services.streaming import normalize_legacy_event
 from services.sql_generation import (
     ENABLE_RULE_STRICT_TABLE_CHECK,
+    SQL_GENERATION_SYSTEM_PROMPT,
     SQL_EXECUTOR,
     _elapsed_ms,
     _filter_ddl_to_tables,
@@ -104,7 +113,6 @@ from services.sql_generation import (
 # future answer engines can reuse the same safety and observability boundary.
 from services.chat_support import (
     SOURCE_PREVIEW_EXECUTOR,
-    SOURCE_PREVIEW_MAX_WORKERS,
     _brief_rule_name,
     _get_source_error_message,
     _join_preview,
@@ -658,6 +666,16 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             "正在识别与问题相关的数据来源…",
         )
         rag_ddl_top_k = max(1, min(int(tenant_settings.get("rag_ddl_top_k", 8)), 20))
+        rag_max_selected_sources = max(
+            1,
+            min(int(tenant_settings.get("rag_max_selected_sources", rag_ddl_top_k)), 20),
+        )
+        rag_vector_max_distance = max(
+            0.01, min(float(tenant_settings.get("rag_vector_max_distance", 1.2)), 4.0)
+        )
+        rag_sql_min_relevance = max(
+            0.0, min(float(tenant_settings.get("rag_sql_min_relevance", 0.35)), 1.0)
+        )
         source_preview_max_columns = max(
             1, min(int(tenant_settings.get("analysis_source_preview_max_columns", 12)), 30)
         )
@@ -903,6 +921,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         # 决定是否为追问。首轮问题无需额外模型调用。
         actual_search_query = request.query
         context_str = ""
+        previous_sql_context = None
         context_resolution = {
             "action": "independent",
             "inherited": [],
@@ -935,9 +954,14 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         planner_llm["model"],
                     ),
                 )
+            if context_resolution.get("action") == "follow_up":
+                previous_sql_context = get_latest_successful_sql_context(request.history)
             context_resolution_public = {
                 key: context_resolution.get(key)
-                for key in ("action", "standalone_question", "inherited", "overridden", "clarification", "fallback", "error")
+                for key in (
+                    "action", "standalone_question", "inherited", "overridden",
+                    "clarification", "fallback", "error",
+                )
             }
             actual_search_query = context_resolution.get("standalone_question") or request.query
             query_trace.add("context_resolution", {
@@ -947,6 +971,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 "fallback": bool(context_resolution.get("fallback")),
                 "error": str(context_resolution.get("error") or "")[:200],
                 "history_count": len(request.history or []),
+                "previous_sql_included": previous_sql_context is not None,
                 "elapsed_ms": _elapsed_ms(resolution_start),
             })
             if context_resolution.get("action") == "clarify":
@@ -985,13 +1010,15 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 if _cg_action == "independent"
                 else (
                     f"已从历史继承 {len(_cg_inherited)} 项业务上下文（{_join_preview(_cg_inherited)}）"
-                    f"{f'，并覆盖 {len(_cg_overridden)} 项旧值' if _cg_overridden else ''}，按追问处理。"
+                    f"{f'，并覆盖 {len(_cg_overridden)} 项旧值' if _cg_overridden else ''}"
+                    f"{'，已附带最近一条成功 SQL' if previous_sql_context else ''}，按追问处理。"
                 )
             ),
             {
                 "action": _cg_action,
                 "inherited": _cg_inherited,
                 "overridden": _cg_overridden,
+                "previous_sql_included": previous_sql_context is not None,
             },
         )
         query_context.rewritten_query = actual_search_query
@@ -1150,17 +1177,6 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
               · 近一年下界：`DATE_SUB(NOW(), INTERVAL 1 YEAR)`
               · 今天：`CURDATE()`，昨天：`DATE_SUB(CURDATE(), INTERVAL 1 DAY)`"""
 
-            # ---- 系统级 Prompt 组件 ----
-            # 业务逻辑防坑指南
-            domain_prompt = """
-            【专属业务逻辑防坑指南（极其重要）】
-            1. 活动参与有效性：只要查询涉及到 `afe_activity_record`，必须强制追加条件：`(IsRebate = 0 OR IsRebate IS NULL)` 过滤返利。
-            2. ParticipantId 陷阱：只有当 `afe_activity` 表的 `SuitableTarget = 'Customer'` 时，`ParticipantId` 才是会员ID (`mka_memberses.Id`)。如果是其他角色，绝不可关联会员表！
-            3. 首购判定红线：判断首购【禁止】使用扫码表或活动表（系统没有 IsFirstBuy 字段）。首购时间必须且只能通过 `fls_firstbuy_member` 表的 `MIN(CreatedAt)` 聚合得出！
-            4. 积分与余额口径：计算会员可用积分余额必须使用主表 `TotalPoints - UsePoints`。统计积分增减【次数】时，去 `mka_integraldetails` 表按 `PointType` (0=收入, 1=支出) 统计，绝不能用积分流水去累加算余额！
-            5. 【复杂嵌套与别名红线】：当你需要使用 UNION ALL 将多张表合并为一个派生表（Subquery）时，在最外层的 SELECT 或 WHERE 中，【禁止】再使用底层物理表的别名（如 i.UserId 或 a.ParticipantId），你必须直接使用派生表向外暴露的字段名！
-            """
-
             # 数据物理隔离红线
             isolation_prompt = f"""
             【租户隔离（P0）】
@@ -1168,46 +1184,22 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             子查询中的实体表也要保持隔离，OR 业务条件必须加括号。系统执行前还会通过 AST 自动注入并复核该条件。
             """
 
-            # 智能意图路由与反脑补指令
-            current_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # 只保留业务时区下的日期，避免秒级时间戳每次改写 prompt。
+            current_date_str = datetime.datetime.now().strftime("%Y-%m-%d")
             clarify_instruction = f"""
             {isolation_prompt}
-            {domain_prompt}
 
             【时间规则】
-            当前系统时间：{current_time_str}。仅用于理解相对时间，禁止把该时间戳硬编码进 SQL。
+            当前业务日期（Asia/Taipei）：{current_date_str}。仅用于理解相对时间，禁止把该日期硬编码进 SQL。
 
             - 【相对时间词 → 必须用 SQL 动态函数】：当用户使用"今天"、"本月"、"今年"、"昨天"、"近N天"、"最近N个月"、"近一年"等相对时间词时，
               必须使用当前数据库（{active_db_type}）的原生动态时间函数，范例如下：{time_func_examples}
             - 【用户明确指定日期 → 可以使用固定值】：当用户在问题中说了具体日期（如"查询2024年1月的数据"、"统计3月15日到4月20日"），直接使用该具体日期即可。
             绝不能用你训练知识中的旧时间（如2024年）代替用户未指定的时间范围！
 
-            【SQL / 澄清路由】
-            1. SQL生成绝对优先：如果用户的提问包含"查询"、"统计"、"计算"、"分布情况"、"排名"、"对比"等，不管问题多长、多复杂，这都是一个标准的数据库查询请求，你【必须】正常生成可执行的 SQL！
-            2. 拒绝无数据的小作文：【仅当】用户明确使用诸如"根据上方数据写报告"、"总结一下刚才的结果"、"深度分析上面表格文字"等词汇时，你才允许输出伪 SQL 进行引导：
-               SELECT 'CHAT: 为了保证分析的深度与准确性，请您点击该数据卡片右上角的【AI 深度分析】按钮，系统会将数据全量喂给专门的分析引擎为您出具报告。'
-            3. 词义字面映射：提问中如果存在可以通过数据库表结构(Schema)推导的词，请直接生成正常 SQL，不要反问！
-            4. 抽象指标拦截（最高优先级）：当提问中包含【极度抽象的业务评价指标（如：流失、活跃、沉睡、高价值、翘客等）】，且你在下方的业务规则字典中找不到它的计算公式，或者缺乏具体的定义（例如：到底多少天没购买才算"流失"？）时，你【必须强制】输出伪 SQL 反问其业务定义。
-               格式示例：SELECT 'CLARIFY: 请问您对【该指标】的准确业务定义是什么？（例如：超过90天未购买、积分大于5000等）'
-            5. 规则优先级：带有 [TENANT:{tenant_id}] 的企业规则优先级高于 [GLOBAL] 全局规则！
-            6. 触发警报：当且仅当满足第 4 条时，强制输出伪 SQL：
-               SELECT 'CLARIFY: 请问您对【该抽象指标】的准确定义是什么？'
-            7. 【时间参数缺失反问】：如果用户查询的是高复杂度的业务指标（如复购、首购），且参考规则明确要求时间过滤，但在用户的提问中【完全没有包含】任何时间限制时，允许反问时间。
-               如果用户的提问中【已经包含】了明确的时间词汇（如：近一个月、今年、所有历史等），需要按照当前时间推断，你【禁止】触发此条时间反问！如果此时你依然觉得缺少信息，请回头检查是否应该触发第 4 条（抽象指标拦截）去询问业务定义！
-
-            【输出约束（用于快速、安全执行）】
-            先在内部完成业务口径、字段、关联和时间范围判断；不要输出思考过程、解释或 Markdown。
-            除非需要按上述规则发起 CLARIFY/CHAT，否则只输出一条可执行的 SELECT/WITH SQL。
-            用户可见的取数计划由系统根据已确认来源、校验结果和执行轨迹生成，不能把未校验草稿当成结论。
-
-            【SQL 输出约束】
+            【当前数据库方言与展示约束】
             {dialect_rule}
             {final_output_alias_rule}
-            - 【用户指标完整性】：用户明确要求的指标必须全部返回。如果用户同时询问次数、数量、人数、金额等多个指标，可以在同一条 SQL 中返回多个数值列；前端不适合画图时使用表格展示，不得为了图表渲染删除用户要求的指标。
-            - 【聚合嵌套红线】：当你需要统计"满足某类聚合特征的对象总数"时，【绝对禁止】在同一层 SELECT 中同时使用 COUNT(DISTINCT 对象) 和 HAVING 聚合特征！你【必须】使用嵌套结构：内层子查询负责 GROUP BY 和 HAVING 筛选，最外层主查询负责 COUNT 总计。
-            - 【全局衍生指标换算铁律】：如果查询"占比"、"比例"、"某某率"，你【必须】自己在 SQL 中进行除法运算！
-               a. 必须合并为单列输出，使用格式 `ROUND(分子 / 分母, 4) AS 指标名`。
-               b. 禁止在 SQL 中乘以 100！必须保留 4 位小数（例如 0.0002 代表 0.02%），若你在 SQL 中乘 100 会导致图表数据放大一百倍的严重错误！
             """
 
             # 获取相关表 DDL
@@ -1215,18 +1207,44 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             # 直接命中正确的表。解决方案：先从知识库里找最相似的 SQL 示例，这些示例
             # 已经编码了"业务问题 → 正确表"的映射。用示例里的表名作为 DDL 检索的补充
             # 线索，打破 filter_similar_sql_items 的循环依赖。
-            _early_sql_items: list = []
-            if not getattr(request, 'force_refresh', False):
-                _early_sql_items = get_cached_rag_similar(question_cache_key) or []
-                if not _early_sql_items:
-                    try:
-                        _early_sql_items = merge_sql_search_items(
-                            global_sql_vn.get_similar_question_sql(actual_search_query) or [],
-                            tenant_vn.get_similar_question_sql(actual_search_query) or [],
-                        )
-                        set_cached_rag_similar(question_cache_key, _early_sql_items)
-                    except Exception:
-                        _early_sql_items = []
+            ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
+            current_schema_fingerprint = schema_fingerprint(ddl_corpus)
+            _early_sql_items = (
+                None
+                if getattr(request, "force_refresh", False)
+                else get_cached_rag_similar(question_cache_key)
+            )
+            if _early_sql_items is None:
+                try:
+                    _early_sql_items = merge_sql_search_items(
+                        retrieve_similar_question_sql(
+                            tenant_vn,
+                            actual_search_query,
+                            max_distance=rag_vector_max_distance,
+                            store_scope="local",
+                        ),
+                        retrieve_similar_question_sql(
+                            global_sql_vn,
+                            actual_search_query,
+                            max_distance=rag_vector_max_distance,
+                            store_scope="global",
+                            tenant_id=tenant_id,
+                            data_source_id=active_source_id,
+                            dialect=active_db_type,
+                        ),
+                    )
+                    set_cached_rag_similar(question_cache_key, _early_sql_items)
+                except Exception:
+                    _early_sql_items = []
+            _early_sql_items = filter_sql_items_by_applicability(
+                _early_sql_items or [],
+                tenant_id=tenant_id,
+                db_name=active_db_name,
+                dialect=active_db_type,
+                current_schema_fingerprint=current_schema_fingerprint,
+                data_source_id=active_source_id,
+                current_ddl=ddl_corpus,
+            )
 
             # 两个独立来源并行补充，互为保障：
             # 来源A：命中的业务规则文档里显式标注的表名（人工编写、语义明确，
@@ -1236,10 +1254,11 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             _rule_supplemental_tables.update(forced_table_candidates or set())
             # 来源B：已匹配的 SQL 示例里引用的表名（直接编码"问题→表"映射，
             #        弥补规则文档未明确提及、但历史 SQL 用过的表）
-            _relevant_early_sql_items = filter_sql_items_by_relevance(
+            _relevant_early_sql_items = rerank_sql_items(
                 actual_search_query,
                 _early_sql_items,
                 max_items=3,
+                min_relevance=rag_sql_min_relevance,
             )
             _sql_supplemental_tables = collect_tables_from_sql_examples(
                 _relevant_early_sql_items,
@@ -1254,8 +1273,11 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             )
 
             ddl_start = time.time()
-            vector_related_ddl = tenant_vn.get_related_ddl(actual_search_query)
-            ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
+            vector_related_ddl = retrieve_related_ddl(
+                tenant_vn,
+                actual_search_query,
+                max_distance=rag_vector_max_distance,
+            )
             related_ddl = hybrid_retrieve_ddl(
                 query=actual_search_query,
                 vector_ddl=vector_related_ddl or "",
@@ -1344,7 +1366,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                     candidates=all_source_candidates,
                     forced_tables=forced_table_candidates,
                     forbidden_tables=forbidden_table_candidates,
-                    max_sources=SOURCE_PREVIEW_MAX_WORKERS,
+                    max_sources=rag_max_selected_sources,
                     max_relevant_fields=source_preview_max_columns,
                 )
             except asyncio.CancelledError:
@@ -1798,22 +1820,42 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             # 正常情况下不再把历史全文重复送给 SQL Generator。仅 resolver fallback 时保留，
             # 作为兼容兜底，避免异常情况下丢失追问语义。
             sql_context_str = context_str if context_resolution.get("fallback") else ""
+            previous_sql_section = ""
+            if previous_sql_context is not None:
+                previous_sql_section = f"""
+【上一轮成功查询（追问参考）】
+上一轮问题：{previous_sql_context.get('question') or '（未记录）'}
+上一轮 SQL：
+<previous_sql>
+{previous_sql_context.get('sql')}
+</previous_sql>
+
+用户本轮追问：{request.query}
+请结合上一轮 SQL 理解已有口径和实现，保留未被本轮覆盖的条件，再生成完整的新 SQL；不得未经校验直接执行原 SQL。
+"""
             final_query = (
+                f"{clarify_instruction}\n"
                 f"{ddl_reminder}\n"
                 f"{matched_rules_prompt}\n"
                 f"{template_guidance}\n"
-                f"{clarify_instruction}\n"
-                f"{context_str}\n"
+                f"{sql_context_str}\n"
+                f"{previous_sql_section}\n"
                 f"基于上述信息，请回答当前最新问题: {actual_search_query}"
             )
 
-            # 保存完整 prompt 供前端展示
-            sql_generation_prompt = final_query
+            # 保存完整的分角色 prompt 供授权调试用户查看。
+            sql_generation_prompt = (
+                f"【SYSTEM】\n{SQL_GENERATION_SYSTEM_PROMPT}\n\n【USER】\n{final_query}"
+            )
 
             # ====== 复杂问题多智能体管线 ======
             # 简单问题（_run_simple_fast 已在来源精选处判定）直接走常规 SQL 路径，
             # 避免 planner/decomposer LLM 开销；多步骤模板强制走复杂管线。
-            if tenant_settings.get("enable_complex_planner", True) and not _run_simple_fast:
+            if (
+                tenant_settings.get("enable_complex_planner", True)
+                and not _run_simple_fast
+                and previous_sql_context is None
+            ):
                 try:
                     from routers.complex_engine import ComplexQueryEngine
                     engine = ComplexQueryEngine(
@@ -1848,7 +1890,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         )
                     complex_start = time.time()
                     complex_result = await asyncio.to_thread(
-                        engine.run, actual_search_query, context_str, sql_related_ddl or "",
+                        engine.run, actual_search_query, sql_context_str, sql_related_ddl or "",
                         matched_rules_text=matched_rules_prompt + template_guidance,
                         on_progress=emit_threadsafe,
                         on_event=emit_analysis_event_threadsafe,
@@ -1956,6 +1998,9 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 print("[强制刷新] 接收到重试指令，无视内存精确缓存，触发深度思考！")
                 invalidate_question_caches(question_cache_key)
                 cached_sql = None
+            elif context_resolution.get("action") == "follow_up":
+                # 追问必须经过携带上一轮 SQL 的生成过程，精确缓存不得绕过上下文。
+                cached_sql = None
             else:
                 # 一级缓存：精确 SQL 缓存
                 cached_sql = get_cached_exact_sql(question_cache_key)
@@ -1992,18 +2037,46 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 if similar_items is None:
                     try:
                         similar_items = merge_sql_search_items(
-                            global_sql_vn.get_similar_question_sql(actual_search_query) or [],
-                            tenant_vn.get_similar_question_sql(actual_search_query) or [],
+                            retrieve_similar_question_sql(
+                                tenant_vn,
+                                actual_search_query,
+                                max_distance=rag_vector_max_distance,
+                                store_scope="local",
+                            ),
+                            retrieve_similar_question_sql(
+                                global_sql_vn,
+                                actual_search_query,
+                                max_distance=rag_vector_max_distance,
+                                store_scope="global",
+                                tenant_id=tenant_id,
+                                data_source_id=active_source_id,
+                                dialect=active_db_type,
+                            ),
                         )
                     except Exception:
                         similar_items = []
                     set_cached_rag_similar(question_cache_key, similar_items)
                 raw_similar_count = len(similar_items or [])
+                similar_items = filter_sql_items_by_applicability(
+                    similar_items or [],
+                    tenant_id=tenant_id,
+                    db_name=active_db_name,
+                    dialect=active_db_type,
+                    current_schema_fingerprint=current_schema_fingerprint,
+                    data_source_id=active_source_id,
+                    current_ddl=ddl_corpus,
+                )
                 similar_items = filter_similar_sql_items(
                     similar_items=similar_items or [],
-                    current_ddl=related_ddl or "",
+                    current_ddl=sql_related_ddl or "",
                     dialect=active_db_type,
+                    max_items=20,
+                )
+                similar_items = rerank_sql_items(
+                    actual_search_query,
+                    similar_items,
                     max_items=3,
+                    min_relevance=rag_sql_min_relevance,
                 )
                 retrieved_context.similar_items = similar_items or []
 
@@ -2087,7 +2160,10 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 max_limit=tenant_settings.get("max_limit", 500),
                 timeout_sec=float(tenant_settings.get("timeout", 30)),
                 enable_isolation_injection=True,
-                pre_generated_sql=cached_sql,
+                # 追问不得命中旧答案并跳过上下文生成。
+                pre_generated_sql=(
+                    None if context_resolution.get("action") == "follow_up" else cached_sql
+                ),
                 forced_table_candidates=forced_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
                 forbidden_table_candidates=forbidden_table_candidates if ENABLE_RULE_STRICT_TABLE_CHECK else None,
                 # 生成 prompt 用收窄后的表源（full_prompt 里已含 sql_related_ddl），
@@ -2101,6 +2177,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 cancellation_probe=lambda: is_run_interrupted(
                     request.analysis_run_id, tenant_id, username
                 ),
+                system_prompt=SQL_GENERATION_SYSTEM_PROMPT,
             )
             query_trace.add("sql_pipeline_finished", {
                 "error": bool(pipeline_result.get("error")),
@@ -2142,7 +2219,10 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 },
             )
 
-            sql_generation_prompt = final_query + similar_sql_hint
+            sql_generation_prompt = (
+                f"【SYSTEM】\n{SQL_GENERATION_SYSTEM_PROMPT}\n\n"
+                f"【USER】\n{final_query}{similar_sql_hint}"
+            )
 
             # ---- 处理 CLARIFY / CHAT 伪 SQL ----
             if pipeline_result["is_pseudo_sql"]:
