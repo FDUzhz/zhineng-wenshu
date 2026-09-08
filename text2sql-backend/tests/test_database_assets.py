@@ -6,7 +6,11 @@ import sqlglot
 from sqlglot import exp
 
 from core.state import app_state
+from core.config import get_default_tenant_settings
+from core.models import TableSemanticCard
+from routers import database as database_router
 from routers.database import _build_table_ddl_map, get_database_tables
+from schemas.payloads import SemanticCardBatchGenerateRequest
 
 
 def test_build_table_ddl_map_includes_mysql_table_comment():
@@ -63,3 +67,32 @@ def test_get_database_tables_uses_clickhouse_table_comment():
     assert result["tables"] == [
         {"name": "orders", "comment": "订单主表", "type": "table"},
     ]
+
+
+def test_batch_semantic_card_generation_skips_existing_cards_by_default(
+    test_db, test_tenant, monkeypatch,
+):
+    assert get_default_tenant_settings()["semantic_card_batch_regenerate_existing"] is False
+    test_db.add(TableSemanticCard(
+        id="existing-orders-card",
+        tenant_id="test_tenant",
+        data_source_id="",
+        table_name="orders",
+        card_json={"business_name": "订单"},
+    ))
+    test_db.commit()
+
+    def unexpected_llm_call(_settings):
+        raise AssertionError("all selected tables already have cards; the LLM must not be called")
+
+    monkeypatch.setattr(database_router, "_semantic_card_llm", unexpected_llm_call)
+    result = asyncio.run(database_router.generate_table_semantic_cards_batch(
+        SemanticCardBatchGenerateRequest(tables=["orders"]),
+        current_user={"tenant_id": "test_tenant", "username": "admin", "role": "admin"},
+        db=test_db,
+    ))
+
+    assert result["success_count"] == 0
+    assert result["skipped_count"] == 1
+    assert result["failed_count"] == 0
+    assert result["results"][0]["status"] == "skipped"

@@ -17,30 +17,78 @@ import asyncio
 import pandas as pd
 import re
 import json
+import uuid
+import datetime
 from openai import OpenAI
 from vanna.chromadb.chromadb_vector import deterministic_uuid
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
 
-from schemas.payloads import DBConnectRequest, TrainTablesRequest, DataSourceSwitchRequest, SystemSettingsRequest
+from schemas.payloads import (
+    DBConnectRequest, TrainTablesRequest, DataSourceSwitchRequest, SystemSettingsRequest,
+    SemanticCardGenerateRequest, SemanticCardBatchGenerateRequest, SemanticCardUpdateRequest,
+)
 from core.state import app_state
 from core.vanna_custom import CustomizedVanna
 from core.tenant_isolation import resolve_tenant_customer_id
 from core.security import get_current_user
 
 from core.db import get_db
-from core.models import Tenant
+from core.models import Tenant, TableSemanticCard
 from core.config import get_default_tenant_settings, get_effective_tenant_settings, get_platform_settings, DATA_DIR
 from services.business_kb_migration import migrate_source_documentation_once
+from services.chat_support import bump_rag_knowledge_revision
 from services.sql_execution import install_cancellable_runner
 from services.ddl_utils import ddl_has_columns, render_create_table_ddl
 from services.rag_retriever import extract_table_names_from_ddl, load_training_records_from_collections
+from services.table_semantic_cards import (
+    build_semantic_card_prompt,
+    enrich_ddl_with_semantic_card,
+    extract_json_object,
+    normalize_semantic_card,
+)
 
 router = APIRouter()
 
 
 def _tenant_effective_settings(db: Session, tenant: Tenant | None) -> dict:
     return get_effective_tenant_settings(tenant.settings if tenant else None, get_platform_settings(db))
+
+
+def _active_source_id(tenant: Tenant | None) -> str:
+    return str(((tenant.settings or {}) if tenant else {}).get("default_data_source_id") or "")
+
+
+def _require_asset_permission(current_user: dict, db: Session, tenant: Tenant | None):
+    settings = _tenant_effective_settings(db, tenant)
+    policies = settings.get("rbac_policies", {}).get(current_user.get("role", ""), [])
+    if current_user.get("role") != "admin" and "manage_asset" not in policies:
+        raise HTTPException(status_code=403, detail="无权管理数据资产语义卡片")
+
+
+def _serialize_semantic_card(record: TableSemanticCard) -> dict:
+    return {
+        "id": record.id,
+        **normalize_semantic_card(record.card_json, table_name=record.table_name),
+        "data_source_id": record.data_source_id,
+        "generated_by": record.generated_by,
+        "model_name": record.model_name or "",
+        "updated_at": record.updated_at.isoformat() + "Z" if record.updated_at else None,
+    }
+
+
+def _replace_table_ddl(tenant_vn, table_name: str, enriched_ddl: str) -> str:
+    """Replace all remembered DDL variants for one table with the latest card-enriched DDL."""
+    normalized = str(table_name or "").lower()
+    previous_rows = load_training_records_from_collections(tenant_vn, "ddl")
+    # Write the new document first. If embedding/upsert fails, the last usable
+    # schema remains available instead of leaving a retrieval gap.
+    new_id = _train_ddl_with_upsert(tenant_vn, enriched_ddl)
+    for row in previous_rows:
+        names = extract_table_names_from_ddl(row.get("content", ""))
+        if normalized in names and row.get("id") and str(row["id"]) != str(new_id):
+            tenant_vn.remove_training_data(id=str(row["id"]))
+    return new_id
 
 # 向后兼容：确保旧版 app_state 对象具有必需的属性
 if not hasattr(app_state, 'active_db_names'):
@@ -747,6 +795,10 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
             app_state.active_db_types[tenant_id] = "sqlite"
 
     tenant.settings = settings
+    db.query(TableSemanticCard).filter(
+        TableSemanticCard.tenant_id == tenant_id,
+        TableSemanticCard.data_source_id == source_id,
+    ).delete(synchronize_session=False)
     db.commit()
     if deleted_was_default and new_sources:
         migrate_source_documentation_once(
@@ -766,8 +818,351 @@ def delete_data_source(source_id: str, current_user: dict = Depends(get_current_
     }
 
 
+@router.get("/api/table_semantic_cards")
+def list_table_semantic_cards(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    _require_asset_permission(current_user, db, tenant)
+    source_id = _active_source_id(tenant)
+    records = db.query(TableSemanticCard).filter(
+        TableSemanticCard.tenant_id == tenant_id,
+        TableSemanticCard.data_source_id == source_id,
+    ).order_by(TableSemanticCard.table_name.asc()).all()
+    return {"cards": [_serialize_semantic_card(item) for item in records]}
+
+
+@router.get("/api/table_semantic_cards/{table_name}")
+def get_table_semantic_card(
+    table_name: str,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    _require_asset_permission(current_user, db, tenant)
+    record = db.query(TableSemanticCard).filter(
+        TableSemanticCard.tenant_id == tenant_id,
+        TableSemanticCard.data_source_id == _active_source_id(tenant),
+        TableSemanticCard.table_name == table_name,
+    ).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="该表尚未生成业务语义卡片")
+    return {"card": _serialize_semantic_card(record)}
+
+
+def _upsert_semantic_card_record(
+    db: Session,
+    tenant_id: str,
+    source_id: str,
+    table_name: str,
+    card: dict,
+    *,
+    generated_by: str,
+    model_name: str = "",
+) -> TableSemanticCard:
+    record = db.query(TableSemanticCard).filter(
+        TableSemanticCard.tenant_id == tenant_id,
+        TableSemanticCard.data_source_id == source_id,
+        TableSemanticCard.table_name == table_name,
+    ).first()
+    now = datetime.datetime.utcnow()
+    if record is None:
+        record = TableSemanticCard(
+            id=f"tsc_{uuid.uuid4().hex}", tenant_id=tenant_id,
+            data_source_id=source_id, table_name=table_name, created_at=now,
+        )
+        db.add(record)
+    record.card_json = normalize_semantic_card(card, table_name=table_name)
+    record.generated_by = generated_by
+    record.model_name = model_name
+    record.updated_at = now
+    db.commit()
+    db.refresh(record)
+    return record
+
+
+def _semantic_card_business_docs(tenant_id: str, username: str, query: str) -> list[str]:
+    """Retrieve only the business knowledge relevant to this table."""
+    try:
+        from routers.knowledge import get_business_kb_instance, get_global_business_kb_instance
+        from services.rag_retriever import _filter_rule_docs_by_scope, filter_rule_docs_by_relevance
+        docs = []
+        docs.extend(get_global_business_kb_instance().get_related_documentation(question=query) or [])
+        docs.extend(get_business_kb_instance(tenant_id).get_related_documentation(question=query) or [])
+        docs = _filter_rule_docs_by_scope(docs, username, tenant_id)
+        filtered = filter_rule_docs_by_relevance(query, docs)[:8]
+        # Table/column names often have no lexical overlap with business terms.
+        # Preserve scoped vector hits when the keyword gate would discard all
+        # knowledge, otherwise card generation would silently ignore the KB.
+        return filtered or list(dict.fromkeys(docs))[:8]
+    except Exception:
+        return []
+
+
+def _index_semantic_card(tenant_id: str, table_name: str, card: dict) -> str:
+    tenant_vn = app_state.get_vn(tenant_id)
+    ddl_map = _build_table_ddl_map(tenant_vn, [table_name], tenant_id)
+    ddl = ddl_map.get(table_name, "")
+    if not ddl_has_columns(ddl, tenant_vn.config.get("dialect", "")):
+        raise HTTPException(status_code=400, detail="数据源未返回可用的表结构")
+    return _replace_table_ddl(tenant_vn, table_name, enrich_ddl_with_semantic_card(ddl, card))
+
+
+def _semantic_card_llm(settings: dict) -> tuple[dict, OpenAI]:
+    llms = settings.get("saved_llms") or []
+    default_id = settings.get("default_llm_id") or ""
+    target = next((item for item in llms if item.get("id") == default_id), None) or (llms[0] if llms else None)
+    if not target:
+        raise HTTPException(status_code=400, detail="未配置可用的大模型")
+    timeout = max(10.0, min(float(settings.get("llm_timeout_sec", 100)), 180.0))
+    return target, OpenAI(
+        api_key=target["api_key"], base_url=target["base_url"],
+        timeout=timeout, max_retries=0,
+    )
+
+
+async def _generate_semantic_card_content(
+    *,
+    tenant_id: str,
+    username: str,
+    table_name: str,
+    target: dict,
+    client: OpenAI,
+) -> dict:
+    tenant_vn = app_state.get_vn(tenant_id)
+    ddl_map = await asyncio.to_thread(_build_table_ddl_map, tenant_vn, [table_name], tenant_id)
+    ddl = ddl_map.get(table_name, "")
+    if not ddl_has_columns(ddl, tenant_vn.config.get("dialect", "")):
+        raise ValueError("未读取到可用的表结构")
+    knowledge_query = f"{table_name} {ddl[:5000]}"
+    docs = await asyncio.to_thread(
+        _semantic_card_business_docs, tenant_id, username, knowledge_query
+    )
+    prompt = build_semantic_card_prompt(table_name, ddl, docs)
+
+    def call_llm():
+        response = client.chat.completions.create(
+            model=target["model"],
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+        )
+        return normalize_semantic_card(
+            extract_json_object(response.choices[0].message.content or ""),
+            table_name=table_name,
+        )
+
+    return await asyncio.to_thread(call_llm)
+
+
+@router.post("/api/table_semantic_cards/generate")
+async def generate_table_semantic_card(
+    req: SemanticCardGenerateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+    _require_asset_permission(current_user, db, tenant)
+    table_name = str(req.table_name or "").strip()
+    if not table_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name):
+        raise HTTPException(status_code=400, detail="表名不合法")
+
+    settings = _tenant_effective_settings(db, tenant)
+    target, client = _semantic_card_llm(settings)
+    try:
+        card = await _generate_semantic_card_content(
+            tenant_id=tenant_id,
+            username=str(current_user.get("username") or ""),
+            table_name=table_name,
+            target=target,
+            client=client,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"业务语义生成失败：{str(exc)[:300]}")
+    record = _upsert_semantic_card_record(
+        db, tenant_id, _active_source_id(tenant), table_name, card,
+        generated_by="llm", model_name=str(target.get("model") or ""),
+    )
+    try:
+        await asyncio.to_thread(_index_semantic_card, tenant_id, table_name, card)
+        index_status = "updated"
+        bump_rag_knowledge_revision()
+    except Exception as exc:
+        index_status = "failed"
+        index_warning = str(exc)[:300]
+    return {
+        "card": _serialize_semantic_card(record),
+        "index_status": index_status,
+        **({"warning": index_warning} if index_status == "failed" else {}),
+    }
+
+
+@router.post("/api/table_semantic_cards/generate_batch")
+async def generate_table_semantic_cards_batch(
+    req: SemanticCardBatchGenerateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Generate cards concurrently, then persist and index every successful table."""
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+    _require_asset_permission(current_user, db, tenant)
+
+    tables = []
+    seen = set()
+    for raw_name in req.tables or []:
+        table_name = str(raw_name or "").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name):
+            raise HTTPException(status_code=400, detail=f"表名不合法：{table_name or '(空)'}")
+        if table_name.lower() not in seen:
+            seen.add(table_name.lower())
+            tables.append(table_name)
+    if not tables:
+        raise HTTPException(status_code=400, detail="请选择要生成语义卡片的表")
+    if len(tables) > 50:
+        raise HTTPException(status_code=400, detail="单次最多批量生成 50 张表")
+
+    settings = _tenant_effective_settings(db, tenant)
+    regenerate_existing = bool(settings.get("semantic_card_batch_regenerate_existing", False))
+    source_id = _active_source_id(tenant)
+    existing_cards = {
+        item.table_name.lower(): item
+        for item in db.query(TableSemanticCard).filter(
+            TableSemanticCard.tenant_id == tenant_id,
+            TableSemanticCard.data_source_id == source_id,
+            TableSemanticCard.table_name.in_(tables),
+        ).all()
+    }
+    tables_to_generate = [
+        table_name for table_name in tables
+        if regenerate_existing or table_name.lower() not in existing_cards
+    ]
+
+    target = None
+    client = None
+    if tables_to_generate:
+        target, client = _semantic_card_llm(settings)
+    semaphore = asyncio.Semaphore(3)
+    username = str(current_user.get("username") or "")
+
+    async def generate_one(table_name: str) -> dict:
+        async with semaphore:
+            try:
+                card = await _generate_semantic_card_content(
+                    tenant_id=tenant_id, username=username, table_name=table_name,
+                    target=target, client=client,
+                )
+                return {"table_name": table_name, "card": card}
+            except Exception as exc:
+                return {"table_name": table_name, "error": str(exc)[:300]}
+
+    generated = await asyncio.gather(*(generate_one(table_name) for table_name in tables_to_generate))
+    generated_by_table = {item["table_name"].lower(): item for item in generated}
+    results = []
+    index_updated = False
+    for table_name in tables:
+        existing = existing_cards.get(table_name.lower())
+        if existing is not None and not regenerate_existing:
+            results.append({
+                "table_name": table_name,
+                "status": "skipped",
+                "reason": "该表已有业务语义卡片，当前配置不重新生成",
+                "card": _serialize_semantic_card(existing),
+            })
+            continue
+        item = generated_by_table[table_name.lower()]
+        if item.get("error"):
+            results.append({**item, "status": "failed"})
+            continue
+        card = item["card"]
+        try:
+            record = _upsert_semantic_card_record(
+                db, tenant_id, source_id, table_name, card,
+                generated_by="llm", model_name=str(target.get("model") or ""),
+            )
+        except Exception as exc:
+            db.rollback()
+            results.append({"table_name": table_name, "status": "failed", "error": f"保存失败：{str(exc)[:260]}"})
+            continue
+        try:
+            await asyncio.to_thread(_index_semantic_card, tenant_id, table_name, card)
+            index_status = "updated"
+            index_updated = True
+            warning = None
+        except Exception as exc:
+            index_status = "failed"
+            warning = str(exc)[:300]
+        results.append({
+            "table_name": table_name,
+            "status": "success",
+            "card": _serialize_semantic_card(record),
+            "index_status": index_status,
+            **({"warning": warning} if warning else {}),
+        })
+    if index_updated:
+        bump_rag_knowledge_revision()
+    success_count = sum(item.get("status") == "success" for item in results)
+    skipped_count = sum(item.get("status") == "skipped" for item in results)
+    failed_count = sum(item.get("status") == "failed" for item in results)
+    index_failed_count = sum(
+        item.get("status") == "success" and item.get("index_status") == "failed"
+        for item in results
+    )
+    return {
+        "total": len(tables),
+        "success_count": success_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "index_failed_count": index_failed_count,
+        "results": results,
+    }
+
+
+@router.put("/api/table_semantic_cards/{table_name}")
+async def update_table_semantic_card(
+    table_name: str,
+    req: SemanticCardUpdateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+    _require_asset_permission(current_user, db, tenant)
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table_name or "")):
+        raise HTTPException(status_code=400, detail="表名不合法")
+    card = normalize_semantic_card(req.model_dump(), table_name=table_name)
+    record = _upsert_semantic_card_record(
+        db, tenant_id, _active_source_id(tenant), table_name, card,
+        generated_by="manual",
+    )
+    try:
+        await asyncio.to_thread(_index_semantic_card, tenant_id, table_name, card)
+        index_status = "updated"
+        bump_rag_knowledge_revision()
+    except Exception as exc:
+        index_status = "failed"
+        index_warning = str(exc)[:300]
+    return {
+        "card": _serialize_semantic_card(record),
+        "index_status": index_status,
+        **({"warning": index_warning} if index_status == "failed" else {}),
+    }
+
+
 @router.get("/api/tables")
-async def get_database_tables(current_user: dict = Depends(get_current_user)):
+async def get_database_tables(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     获取当前数据源的所有表列表。
 
@@ -827,6 +1222,17 @@ async def get_database_tables(current_user: dict = Depends(get_current_user)):
         except Exception:
             pass
 
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first() if hasattr(db, "query") else None
+        cards = db.query(TableSemanticCard).filter(
+            TableSemanticCard.tenant_id == tenant_id,
+            TableSemanticCard.data_source_id == _active_source_id(tenant),
+        ).all() if hasattr(db, "query") else []
+        cards_by_table = {item.table_name.lower(): _serialize_semantic_card(item) for item in cards}
+        for item in tables:
+            card = cards_by_table.get(str(item.get("name") or "").lower())
+            if card:
+                item["semantic_card"] = card
+                item["has_semantic_card"] = True
         return {"tables": tables, "trained_tables": trained_tables}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"拉取失败: {str(e)}")
@@ -886,6 +1292,15 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
     if not target_llm:
         raise HTTPException(status_code=400, detail="未检测到大模型配置，请先在中央控制台添加模型！")
 
+    source_id = _active_source_id(tenant)
+    semantic_cards = {
+        item.table_name.lower(): item.card_json
+        for item in db.query(TableSemanticCard).filter(
+            TableSemanticCard.tenant_id == tenant_id,
+            TableSemanticCard.data_source_id == source_id,
+        ).all()
+    }
+
     def _train():
         tenant_vn = app_state.get_vn(tenant_id)
         # 使用租户配置的 LLM 而非全局 client
@@ -933,7 +1348,10 @@ async def train_selected_tables(req: TrainTablesRequest, current_user: dict = De
                 })
                 continue
             try:
-                ddl_id = _train_ddl_with_upsert(tenant_vn, ddl_str)
+                enriched_ddl = enrich_ddl_with_semantic_card(
+                    ddl_str, semantic_cards.get(str(t_name).lower())
+                )
+                ddl_id = _train_ddl_with_upsert(tenant_vn, enriched_ddl)
                 trained_count += 1
                 trained_tables.append({"table": t_name, "id": ddl_id})
             except Exception as e:

@@ -9,6 +9,7 @@ from services.rag_retriever import (
     estimate_rule_retrieval_quality,
     estimate_similar_sql_quality,
     extract_table_names_from_ddl,
+    extract_ranked_table_names_from_ddl,
     _load_ddl_docs_from_training_data,
     filter_rule_docs_by_relevance,
     filter_sql_items_by_applicability,
@@ -21,8 +22,10 @@ from services.rag_retriever import (
     rank_ddl_candidates,
     rerank_sql_items,
     retrieve_related_ddl,
+    retrieve_related_ddl_multi_intent,
     retrieve_similar_question_sql,
     schema_fingerprint,
+    split_parallel_business_intents,
     upsert_sql_experience,
 )
 
@@ -79,6 +82,12 @@ def test_hybrid_retrieve_ddl_accepts_vanna_list_output():
 
     assert "mka_memberses" in ddl
     assert "member_login" in ddl
+
+
+def test_extract_ranked_table_names_preserves_ddl_order():
+    ddl = "CREATE TABLE z_orders (id INT);\nCREATE VIEW a_clients AS SELECT 1;"
+
+    assert extract_ranked_table_names_from_ddl(ddl) == ["z_orders", "a_clients"]
 
 
 def test_load_ddl_docs_reads_ddl_collection_when_training_data_is_broken():
@@ -607,3 +616,29 @@ def test_sql_experience_upsert_writes_document_and_metadata_atomically():
     assert item_id.startswith("sql-")
     assert vn.sql_collection.kwargs["metadatas"][0]["review_status"] == "pending"
     assert "订单数" in vn.sql_collection.kwargs["documents"][0]
+
+
+def test_parallel_business_intents_keep_full_context_and_focus_each_metric():
+    queries = split_parallel_business_intents("各经销商本月入库、出库、调拨、退货数量汇总")
+
+    assert queries[0] == "各经销商本月入库、出库、调拨、退货数量汇总"
+    assert any("重点业务项：出库" in query for query in queries)
+    assert any("重点业务项：调拨" in query for query in queries)
+
+
+def test_multi_intent_retrieval_fuses_ranked_results():
+    class FakeVn:
+        ddl_collection = _FakeQueryCollection(
+            ["CREATE TABLE instore (id INT)", "CREATE TABLE outstore (id INT)"],
+            [0.2, 0.3],
+        )
+
+        @staticmethod
+        def generate_embedding(_question):
+            return [0.1]
+
+    result = retrieve_related_ddl_multi_intent(
+        FakeVn(), "入库、出库数量", max_distance=1.0
+    )
+
+    assert result == ["CREATE TABLE instore (id INT)", "CREATE TABLE outstore (id INT)"]

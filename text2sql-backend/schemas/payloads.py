@@ -46,6 +46,29 @@ class TrainTablesRequest(BaseModel):
     tables: list[str]
 
 
+class SemanticCardGenerateRequest(BaseModel):
+    """为指定表基于当前 DDL 和业务知识生成语义卡片。"""
+    table_name: str
+
+
+class SemanticCardBatchGenerateRequest(BaseModel):
+    """批量生成并自动保存多张表的语义卡片。"""
+    tables: list[str]
+
+
+class SemanticCardUpdateRequest(BaseModel):
+    """人工修订表语义卡片。"""
+    business_name: str = ""
+    description: str = ""
+    grain: str = ""
+    aliases: list[str] = Field(default_factory=list)
+    use_cases: list[str] = Field(default_factory=list)
+    exclusions: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    joins: list[str] = Field(default_factory=list)
+
+
 class DocRequest(BaseModel):
     """业务规则文档录入请求。
 

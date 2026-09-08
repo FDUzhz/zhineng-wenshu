@@ -178,8 +178,15 @@ export default function App() {
 
   const [availableTables, setAvailableTables] = useState([]);
   const [selectedTables, setSelectedTables] = useState([]);
+  const [trainedTables, setTrainedTables] = useState([]);
   const [assetSchemaModal, setAssetSchemaModal] = useState({ open: false, name: '', ddl: '' });
+  const [semanticCardModal, setSemanticCardModal] = useState({ open: false, tableName: '', card: null });
+  const [isGeneratingSemanticCard, setIsGeneratingSemanticCard] = useState(false);
+  const [isBatchGeneratingSemanticCards, setIsBatchGeneratingSemanticCards] = useState(false);
+  const [isSavingSemanticCard, setIsSavingSemanticCard] = useState(false);
   const [assetSearchText, setAssetSearchText] = useState(''); 
+  const [isBatchTableImportVisible, setIsBatchTableImportVisible] = useState(false);
+  const [batchTableImportText, setBatchTableImportText] = useState('');
   const assetRequestRef = useRef(null);
   const kbImportInputRef = useRef(null);
   const [savedDataSources, setSavedDataSources] = useState([]);
@@ -220,6 +227,7 @@ export default function App() {
   const [isAssetModalVisible, setIsAssetModalVisible] = useState(false);
   const [isLlmModalVisible, setIsLlmModalVisible] = useState(false);
   const [isAddLlmModalVisible, setIsAddLlmModalVisible] = useState(false);
+  const [editingLlm, setEditingLlm] = useState(null);
   const [isKBModalVisible, setIsKBModalVisible] = useState(false);
   const [isAddKBModalVisible, setIsAddKBModalVisible] = useState(false);
   const [isEditKBModalVisible, setIsEditKBModalVisible] = useState(false);
@@ -242,13 +250,26 @@ export default function App() {
   const [configForm] = Form.useForm();
   const [llmForm] = Form.useForm();
   const [addLlmForm] = Form.useForm();
+  const [editLlmForm] = Form.useForm();
 
   const [securityForm] = Form.useForm();
   const [addUserForm] = Form.useForm();
   const [addKBForm] = Form.useForm();
   const [editKBForm] = Form.useForm();
   const [showOnlySelected, setShowOnlySelected] = useState(false);
+  const [assetPage, setAssetPage] = useState(1);
+  const [assetPageSize, setAssetPageSize] = useState(8);
   const selectedConnectDbType = Form.useWatch('db_type', configForm) || 'mysql';
+
+  useEffect(() => {
+    if (!editingLlm) return;
+    editLlmForm.setFieldsValue({
+      name: editingLlm.name,
+      model: editingLlm.model,
+      base_url: editingLlm.base_url,
+      api_key: ''
+    });
+  }, [editingLlm, editLlmForm]);
 
   const fetchSystemSettings = async () => {
     try {
@@ -710,6 +731,43 @@ export default function App() {
     } catch { message.error(`添加失败`); }
   };
 
+  const openEditLlmModal = (llm) => {
+    if (llm.id.startsWith('env_llm_')) return;
+    setEditingLlm(llm);
+  };
+
+  const closeEditLlmModal = () => {
+    setEditingLlm(null);
+    editLlmForm.resetFields();
+  };
+
+  const handleEditLlm = async (values) => {
+    if (!editingLlm) return;
+
+    try {
+      const tenantId = currentUser?.tenant_id || 'default_tenant';
+      const updatedValues = { ...values };
+      if (!updatedValues.api_key) delete updatedValues.api_key;
+
+      const updatedLlms = savedLlms.map(llm => (
+        llm.id === editingLlm.id
+          ? { ...llm, ...updatedValues, id: editingLlm.id }
+          : llm
+      ));
+
+      await axios.post(`${API_BASE}/api/system_settings`, {
+        saved_llms: updatedLlms,
+        tenant_id: tenantId
+      });
+
+      setSavedLlms(updatedLlms);
+      message.success('模型节点已更新');
+      closeEditLlmModal();
+    } catch (error) {
+      message.error(`修改失败: ${error.response?.data?.detail || error.message}`);
+    }
+  };
+
   const handleDeleteLlm = async (targetId) => {
     try {
       const tenantId = currentUser?.tenant_id || 'default_tenant';
@@ -820,6 +878,7 @@ export default function App() {
                   setIsAssetModalVisible(true);
                   setAvailableTables(tableRes.data.tables || []);
                   setSelectedTables([]);
+                  setTrainedTables([]);
                 }
               });
             } 
@@ -900,6 +959,7 @@ export default function App() {
               setIsAssetModalVisible(true);
               setAvailableTables(tableRes.data.tables || []);
               setSelectedTables([]);
+              setTrainedTables([]);
               message.info({ content: "这是一个全新数据库！请勾选核心表同步，以便 AI 精准分析并生成推荐问题！", duration: 6 });
             } 
             // else {
@@ -935,10 +995,12 @@ export default function App() {
     if (!dbToCheck || dbToCheck.includes('示例')) return message.warning("请先连接真实业务数据库！");
 
     setAssetSearchText('');
+    setAssetPage(1);
     setIsAssetModalVisible(true);
     setIsAssetLoading(true);
     setAvailableTables([]);
     setSelectedTables([]);
+    setTrainedTables([]);
 
     const currentRequestId = `${dbToCheck}_${Date.now()}`;
     assetRequestRef.current = currentRequestId;
@@ -948,7 +1010,10 @@ export default function App() {
       if (assetRequestRef.current !== currentRequestId) return;
 
       setAvailableTables(res.data.tables);
-      if (res.data.trained_tables) setSelectedTables(res.data.trained_tables);
+      if (res.data.trained_tables) {
+        setSelectedTables(res.data.trained_tables);
+        setTrainedTables(res.data.trained_tables);
+      }
     } catch {
       if (assetRequestRef.current === currentRequestId) message.error("拉取数据库表结构失败");
     } finally {
@@ -956,22 +1021,40 @@ export default function App() {
     }
   };
 
-  const handleTrainTables = async () => {
+  const syncAssetTables = async (tables, { closeBatchImport = false } = {}) => {
     setIsTrainingAssets(true);
     try {
-      await axios.post(`${API_BASE}/api/train_tables`, { tables: selectedTables });
-      setIsTrainingAssets(false); 
+      const response = await axios.post(`${API_BASE}/api/train_tables`, { tables });
+      if (response.data?.status === 'failed') {
+        throw new Error(response.data?.message || '未成功同步任何表');
+      }
+      const syncedTables = Array.isArray(response.data?.trained_tables)
+        ? response.data.trained_tables.map(item => item.table).filter(Boolean)
+        : tables;
+      setSelectedTables(syncedTables);
+      setTrainedTables(syncedTables);
+      if (closeBatchImport) {
+        setIsBatchTableImportVisible(false);
+        setBatchTableImportText('');
+      }
+      setIsTrainingAssets(false);
       setIsAssetModalVisible(false);
-      
-      message.loading({ content: '资产挂载成功！AI 正在为您阅读表结构并生成专属推荐问题，请稍候...', key: 'refreshSugg', duration: 0 });
+
+      const failedCount = response.data?.failed_tables?.length || 0;
+      const syncMessage = failedCount
+        ? `已同步 ${response.data?.trained_count || 0} 张表，${failedCount} 张表失败。正在更新推荐问题...`
+        : '资产同步成功！AI 正在为您阅读表结构并生成专属推荐问题，请稍候...';
+      message.loading({ content: syncMessage, key: 'refreshSugg', duration: 0 });
       axios.post(`${API_BASE}/api/refresh_suggestions`, {})
         .then(() => message.success({ content: '推荐问题更新成功', key: 'refreshSugg', duration: 3 }))
         .catch(() => message.error({ content: '自动更新失败，请稍后重试', key: 'refreshSugg', duration: 4 }));
-    } catch {
+    } catch (error) {
       setIsTrainingAssets(false);
-      message.error(`同步失败`);
+      message.error(error.response?.data?.detail || error.message || '同步失败');
     }
   };
+
+  const handleTrainTables = () => syncAssetTables(selectedTables);
 
   const fetchAssetSchemas = async (tables) => {
     const res = await axios.post(`${API_BASE}/api/table_schemas`, { tables });
@@ -989,6 +1072,133 @@ export default function App() {
       setAssetSchemaModal({ open: false, name: '', ddl: '' });
     } finally {
       setIsAssetSchemaLoading(false);
+    }
+  };
+
+  const emptySemanticCard = (tableName = '') => ({
+    table_name: tableName,
+    business_name: '', description: '', grain: '', aliases: [], use_cases: [],
+    exclusions: [], metrics: [], dimensions: [], joins: []
+  });
+
+  const openSemanticCard = async (record) => {
+    const tableName = record.name || record.object_name || record.table_name;
+    if (record.semantic_card) {
+      setSemanticCardModal({ open: true, tableName, card: { ...emptySemanticCard(tableName), ...record.semantic_card } });
+      return;
+    }
+    try {
+      const res = await axios.get(`${API_BASE}/api/table_semantic_cards/${encodeURIComponent(tableName)}`);
+      setSemanticCardModal({ open: true, tableName, card: { ...emptySemanticCard(tableName), ...res.data.card } });
+    } catch (error) {
+      if (error.response?.status === 404) {
+        setSemanticCardModal({ open: true, tableName, card: emptySemanticCard(tableName) });
+      } else {
+        message.error(error.response?.data?.detail || '读取业务语义卡片失败');
+      }
+    }
+  };
+
+  const generateSemanticCard = async (record) => {
+    const tableName = record.name || record.object_name || record.table_name;
+    setSemanticCardModal(current => ({ ...current, tableName }));
+    setIsGeneratingSemanticCard(true);
+    try {
+      const res = await axios.post(`${API_BASE}/api/table_semantic_cards/generate`, { table_name: tableName });
+      const card = res.data.card;
+      setAvailableTables(items => items.map(item => item.name === tableName
+        ? { ...item, semantic_card: card, has_semantic_card: true }
+        : item));
+      setKbData(items => items.map(item => item.object_name === tableName
+        ? { ...item, semantic_card: card }
+        : item));
+      setSemanticCardModal({ open: true, tableName, card: { ...emptySemanticCard(tableName), ...card } });
+      if (res.data.index_status === 'failed') {
+        message.warning(res.data.warning || '卡片已保存，但向量索引更新失败');
+      } else {
+        message.success('业务语义卡片已生成并写入 RAG 索引');
+      }
+    } catch (error) {
+      message.error(error.response?.data?.detail || '生成业务语义卡片失败');
+    } finally {
+      setIsGeneratingSemanticCard(false);
+    }
+  };
+
+  const generateSemanticCardsBatch = async () => {
+    if (!selectedTables.length) return message.warning('请先勾选核心表');
+    if (selectedTables.length > 50) return message.warning('单次最多批量生成 50 张表');
+    setIsBatchGeneratingSemanticCards(true);
+    try {
+      const res = await axios.post(`${API_BASE}/api/table_semantic_cards/generate_batch`, { tables: selectedTables });
+      const successfulCards = new Map(
+        (res.data.results || [])
+          .filter(item => item.status === 'success' && item.card)
+          .map(item => [item.table_name, item.card])
+      );
+      setAvailableTables(items => items.map(item => successfulCards.has(item.name)
+        ? { ...item, semantic_card: successfulCards.get(item.name), has_semantic_card: true }
+        : item));
+      setKbData(items => items.map(item => successfulCards.has(item.object_name)
+        ? { ...item, semantic_card: successfulCards.get(item.object_name) }
+        : item));
+      const failures = (res.data.results || []).filter(item => item.status !== 'success');
+      const skipped = failures.filter(item => item.status === 'skipped');
+      const actualFailures = failures.filter(item => item.status !== 'skipped');
+      const indexWarnings = (res.data.results || []).filter(item => item.status === 'success' && item.index_status === 'failed');
+      if (actualFailures.length || indexWarnings.length) {
+        Modal.warning({
+          title: `批量生成完成：新生成 ${res.data.success_count ?? 0} 张，跳过 ${skipped.length} 张，失败 ${actualFailures.length} 张，索引待重试 ${indexWarnings.length} 张`,
+          content: (
+            <div style={{ maxHeight: 260, overflowY: 'auto' }}>
+              {actualFailures.map(item => <div key={item.table_name}><strong>{item.table_name}</strong>：{item.error || '生成失败'}</div>)}
+              {indexWarnings.map(item => <div key={`index_${item.table_name}`}><strong>{item.table_name}</strong>：卡片已保存，但 RAG 索引更新失败，{item.warning || '请稍后重试'}</div>)}
+            </div>
+          )
+        });
+      } else {
+        message.success(`批量处理完成：新生成 ${res.data.success_count ?? 0} 张，跳过已有卡片 ${skipped.length} 张`);
+      }
+    } catch (error) {
+      message.error(error.response?.data?.detail || '批量生成业务语义卡片失败');
+    } finally {
+      setIsBatchGeneratingSemanticCards(false);
+    }
+  };
+
+  const updateSemanticCardField = (field, value) => {
+    setSemanticCardModal(current => ({
+      ...current,
+      card: { ...(current.card || emptySemanticCard(current.tableName)), [field]: value }
+    }));
+  };
+
+  const saveSemanticCard = async () => {
+    const { tableName, card } = semanticCardModal;
+    if (!String(card?.business_name || '').trim()) return message.warning('请填写业务名称');
+    setIsSavingSemanticCard(true);
+    try {
+      const payload = { ...card };
+      delete payload.id;
+      delete payload.table_name;
+      delete payload.data_source_id;
+      delete payload.generated_by;
+      delete payload.model_name;
+      delete payload.updated_at;
+      const res = await axios.put(`${API_BASE}/api/table_semantic_cards/${encodeURIComponent(tableName)}`, payload);
+      const saved = res.data.card;
+      setAvailableTables(items => items.map(item => item.name === tableName
+        ? { ...item, semantic_card: saved, has_semantic_card: true }
+        : item));
+      setKbData(items => items.map(item => item.object_name === tableName
+        ? { ...item, semantic_card: saved }
+        : item));
+      setSemanticCardModal({ open: true, tableName, card: saved });
+      message.success(res.data.index_status === 'updated' ? '卡片已保存并更新 RAG 索引' : '卡片已保存，索引更新待重试');
+    } catch (error) {
+      message.error(error.response?.data?.detail || '保存业务语义卡片失败');
+    } finally {
+      setIsSavingSemanticCard(false);
     }
   };
 
@@ -1732,7 +1942,8 @@ export default function App() {
   const processedTables = React.useMemo(() => {
     const { include, exclude } = parseAssetSearchText(assetSearchText);
     let result = availableTables.filter(t => {
-      const haystack = `${t.name || ''} ${t.comment || ''}`.toLowerCase();
+      const card = t.semantic_card || {};
+      const haystack = `${t.name || ''} ${t.comment || ''} ${card.business_name || ''} ${(card.aliases || []).join(' ')}`.toLowerCase();
       const includeMatched = include.length === 0 || include.every(keyword => haystack.includes(keyword));
       const excludeMatched = exclude.some(keyword => haystack.includes(keyword));
       return includeMatched && !excludeMatched;
@@ -1754,6 +1965,56 @@ export default function App() {
 
     return result;
   }, [availableTables, assetSearchText, showOnlySelected, selectedTables]);
+
+  const batchTableImportPlan = React.useMemo(() => {
+    const inputNames = Array.from(new Set(
+      batchTableImportText
+        .replace(/\\_/g, '_')
+        .split(/[\s,，;；]+/)
+        .map(name => name.trim().replace(/^[`'"]+|[`'"]+$/g, '').replace(/^\[+/, '').replace(/\]+$/, ''))
+        .filter(Boolean)
+    ));
+    const availableByName = new Map(
+      availableTables.map(item => [String(item.name).toLowerCase(), item.name])
+    );
+    const matched = [];
+    const unknown = [];
+    const matchedKeys = new Set();
+    inputNames.forEach(name => {
+      const actualName = availableByName.get(name.toLowerCase());
+      if (!actualName) {
+        unknown.push(name);
+      } else if (!matchedKeys.has(actualName.toLowerCase())) {
+        matchedKeys.add(actualName.toLowerCase());
+        matched.push(actualName);
+      }
+    });
+
+    const targetKeys = new Set(matched.map(name => name.toLowerCase()));
+    const trainedKeys = new Set(trainedTables.map(name => String(name).toLowerCase()));
+    return {
+      inputCount: inputNames.length,
+      matched,
+      unknown,
+      additions: matched.filter(name => !trainedKeys.has(name.toLowerCase())),
+      removals: trainedTables.filter(name => !targetKeys.has(String(name).toLowerCase())),
+    };
+  }, [availableTables, batchTableImportText, trainedTables]);
+
+  const openBatchTableImport = () => {
+    setBatchTableImportText('');
+    setIsBatchTableImportVisible(true);
+  };
+
+  const handleBatchTableImport = () => {
+    if (!batchTableImportPlan.matched.length || batchTableImportPlan.unknown.length) return;
+    syncAssetTables(batchTableImportPlan.matched, { closeBatchImport: true });
+  };
+
+  useEffect(() => {
+    const lastPage = Math.max(1, Math.ceil(processedTables.length / assetPageSize));
+    setAssetPage(currentPage => Math.min(currentPage, lastPage));
+  }, [processedTables.length, assetPageSize]);
 
   // 自定义跨页全选（当前搜索结果）
   const handleSelectAllFiltered = () => {
@@ -2275,8 +2536,15 @@ export default function App() {
                   columns={[
                     { title: '类型', dataIndex: 'object_type', width: '10%', render: value => value === 'view' ? <Tag color="purple">视图</Tag> : <Tag color="geekblue">表</Tag> },
                     { title: '名称', dataIndex: 'object_name', width: '18%', render: text => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{text || '-'}</span> },
-                    { title: '记录 ID', dataIndex: 'id', width: '20%', render: text => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{text}</span> },
-                    { title: 'DDL', dataIndex: 'content', width: '52%', render: text => <ExpandableContent text={text} /> },
+                    { title: '记录 ID', dataIndex: 'id', width: '18%', render: text => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{text}</span> },
+                    { title: 'DDL', dataIndex: 'content', width: '42%', render: text => <ExpandableContent text={text} /> },
+                    {
+                      title: '业务语义', width: '20%', render: (_, record) => record.semantic_card ? (
+                        <Button size="small" type="link" icon={<EyeOutlined />} onClick={() => openSemanticCard(record)}>
+                          {record.semantic_card.business_name || '查看卡片'}
+                        </Button>
+                      ) : <Tag>未生成</Tag>
+                    },
                   ]}
                 />
               </div>
@@ -2401,6 +2669,12 @@ export default function App() {
             <span style={{ color: '#888' }}>已选中 {selectedTables?.length || 0} 张核心表</span>
             <Space>
               <Button icon={<DownloadOutlined />} loading={isExportingAssets} disabled={!selectedTables?.length} onClick={handleExportSelectedAssets}>导出勾选资产结构</Button>
+              <Button
+                icon={<BulbOutlined />}
+                loading={isBatchGeneratingSemanticCards}
+                disabled={!selectedTables?.length || isTrainingAssets}
+                onClick={generateSemanticCardsBatch}
+              >批量生成语义卡片</Button>
               <Button onClick={() => setIsAssetModalVisible(false)}>稍后配置</Button>
               <Button type="primary" loading={isTrainingAssets} onClick={handleTrainTables}>将勾选的表结构同步给 AI</Button>
             </Space>
@@ -2415,17 +2689,24 @@ export default function App() {
             placeholder="搜索表名或说明，如：lgs -rep" 
             allowClear 
             value={assetSearchText} 
-            onChange={(e) => setAssetSearchText(e.target.value)} 
+            onChange={(e) => {
+              setAssetSearchText(e.target.value);
+              setAssetPage(1);
+            }}
             style={{ width: 240 }}
           />
           <span style={{ color: '#667085', fontSize: 12 }}>
             支持排除词：输入 `lgs -rep` 表示包含 lgs 且排除 rep
           </span>
-          <Checkbox checked={showOnlySelected} onChange={e => setShowOnlySelected(e.target.checked)}>
+          <Checkbox checked={showOnlySelected} onChange={e => {
+            setShowOnlySelected(e.target.checked);
+            setAssetPage(1);
+          }}>
             仅看已同步
           </Checkbox>
           <div style={{ flex: 1 }} />
           <Space>
+            <Button icon={<UploadOutlined />} onClick={openBatchTableImport} size="small" disabled={isAssetLoading || isTrainingAssets}>批量导入选择</Button>
             <Button onClick={handleSelectAllFiltered} size="small" type="primary" ghost>全选 (跨页)</Button>
             <Button onClick={handleDeselectAllFiltered} size="small" danger>取消全选</Button>
           </Space>
@@ -2434,20 +2715,105 @@ export default function App() {
           size="small" 
           dataSource={processedTables} 
           rowKey="name" 
-          pagination={{ pageSize: 8 }} 
+          pagination={{
+            current: assetPage,
+            pageSize: assetPageSize,
+            total: processedTables.length,
+            showSizeChanger: true,
+            pageSizeOptions: ['8', '16', '32', '64'],
+            showTotal: total => `共 ${total} 张资产`,
+            onChange: (page, pageSize) => {
+              setAssetPage(pageSize === assetPageSize ? page : 1);
+              setAssetPageSize(pageSize);
+            },
+          }}
           rowSelection={{ selectedRowKeys: selectedTables, onChange: setSelectedTables, preserveSelectedRowKeys: true }}
           loading={isAssetLoading}
           locale={{ emptyText: isAssetLoading ? '正在嗅探底层成百上千张表及视图，这可能需要几十秒，请耐心等待...' : '未找到相关表数据' }}
           columns={[
-            { title: '资产名称', dataIndex: 'name', width: '40%', render: (t, record) => (
+            { title: '资产名称', dataIndex: 'name', width: '28%', render: (t, record) => (
               <Button type="link" icon={<EyeOutlined />} onClick={() => handleViewAssetSchema(record)} style={{ padding: 0, height: 'auto', fontFamily: 'monospace', fontSize: '14px', fontWeight: 700 }}>
                 {t}
               </Button>
             ) },
-            { title: '资产类型', dataIndex: 'type', width: '20%', render: type => (type === 'view' ? <Tag color="purple">数据视图</Tag> : <Tag color="cyan">实体表</Tag>) },
-            { title: '业务说明', dataIndex: 'comment', width: '40%', render: t => <span style={{ color: '#888', fontSize: '13px' }}>{t || '-'}</span> },
+            { title: '资产类型', dataIndex: 'type', width: '14%', render: type => (type === 'view' ? <Tag color="purple">数据视图</Tag> : <Tag color="cyan">实体表</Tag>) },
+            { title: '业务说明', dataIndex: 'comment', width: '25%', render: t => <span style={{ color: '#888', fontSize: '13px' }}>{t || '-'}</span> },
+            {
+              title: '业务语义卡片', width: '33%', render: (_, record) => (
+                <Space size={4} wrap>
+                  {record.semantic_card && (
+                    <Button size="small" type="link" icon={<EyeOutlined />} onClick={() => openSemanticCard(record)}>
+                      查看/修改
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    icon={<BulbOutlined />}
+                    loading={isGeneratingSemanticCard && semanticCardModal.tableName === record.name}
+                    disabled={!selectedTables.includes(record.name) || isBatchGeneratingSemanticCards}
+                    onClick={() => generateSemanticCard(record)}
+                  >
+                    {record.semantic_card ? '重新生成' : '自动生成'}
+                  </Button>
+                </Space>
+              )
+            },
           ]}
         />
+      </Modal>
+
+      <Modal
+        title="批量导入表名并同步 Vanna"
+        open={isBatchTableImportVisible}
+        onCancel={() => {
+          if (!isTrainingAssets) {
+            setIsBatchTableImportVisible(false);
+            setBatchTableImportText('');
+          }
+        }}
+        onOk={handleBatchTableImport}
+        okText="确认同步"
+        cancelText="取消"
+        confirmLoading={isTrainingAssets}
+        okButtonProps={{
+          danger: batchTableImportPlan.removals.length > 0,
+          disabled: !batchTableImportPlan.matched.length || batchTableImportPlan.unknown.length > 0,
+        }}
+        closable={!isTrainingAssets}
+        maskClosable={!isTrainingAssets}
+        width={680}
+      >
+        <div style={{ color: '#666', fontSize: 13, marginBottom: 12 }}>
+          每行一个表名，也支持使用空格、逗号或分号分隔。确认后，Vanna 中的表结构将与此名单完全一致。
+        </div>
+        <Input.TextArea
+          value={batchTableImportText}
+          onChange={event => setBatchTableImportText(event.target.value)}
+          placeholder={'例如：\norders\norder_items\ncustomers'}
+          autoSize={{ minRows: 10, maxRows: 18 }}
+          disabled={isTrainingAssets}
+          style={{ fontFamily: 'monospace', fontSize: 13 }}
+        />
+        {batchTableImportPlan.inputCount > 0 && (
+          <div style={{ marginTop: 14, padding: 12, borderRadius: 8, background: '#fafafa', border: '1px solid #f0f0f0' }}>
+            <Space wrap>
+              <Tag color="blue">有效表 {batchTableImportPlan.matched.length}</Tag>
+              <Tag color="green">将新增 {batchTableImportPlan.additions.length}</Tag>
+              <Tag color={batchTableImportPlan.removals.length ? 'orange' : 'default'}>将移除 {batchTableImportPlan.removals.length}</Tag>
+              <Tag color={batchTableImportPlan.unknown.length ? 'red' : 'default'}>未知表 {batchTableImportPlan.unknown.length}</Tag>
+            </Space>
+            {batchTableImportPlan.unknown.length > 0 && (
+              <div style={{ marginTop: 10, color: '#cf1322', fontSize: 13, wordBreak: 'break-all' }}>
+                以下表在当前数据源中不存在，请修正后再同步：{batchTableImportPlan.unknown.join('、')}
+              </div>
+            )}
+            {batchTableImportPlan.removals.length > 0 && batchTableImportPlan.unknown.length === 0 && (
+              <div style={{ marginTop: 10, color: '#ad6800', fontSize: 13, wordBreak: 'break-all' }}>
+                将从 Vanna 排除：{batchTableImportPlan.removals.join('、')}
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
 
       <Modal
@@ -2463,6 +2829,50 @@ export default function App() {
           autoSize={{ minRows: 12, maxRows: 24 }}
           style={{ fontFamily: 'monospace', fontSize: 13 }}
         />
+      </Modal>
+
+      <Modal
+        title={`业务语义卡片：${semanticCardModal.tableName}`}
+        open={semanticCardModal.open}
+        onCancel={() => setSemanticCardModal({ open: false, tableName: '', card: null })}
+        onOk={saveSemanticCard}
+        okText="保存并更新 RAG 索引"
+        confirmLoading={isSavingSemanticCard}
+        width={820}
+        destroyOnClose
+      >
+        <div style={{ marginBottom: 16, padding: 12, background: '#f6ffed', border: '1px solid #b7eb8f', borderRadius: 8, color: '#52734d' }}>
+          该内容会与物理 DDL 一起参与向量检索。请重点校对数据粒度、适用问题、不适用问题和常用关联。
+        </div>
+        <Form layout="vertical">
+          <Row gutter={16}>
+            <Col span={10}>
+              <Form.Item label="业务名称" required>
+                <Input value={semanticCardModal.card?.business_name || ''} onChange={e => updateSemanticCardField('business_name', e.target.value)} />
+              </Form.Item>
+            </Col>
+            <Col span={14}>
+              <Form.Item label="数据粒度">
+                <Input value={semanticCardModal.card?.grain || ''} onChange={e => updateSemanticCardField('grain', e.target.value)} placeholder="例如：每行代表一次防伪码查询" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item label="业务含义">
+            <Input.TextArea rows={2} value={semanticCardModal.card?.description || ''} onChange={e => updateSemanticCardField('description', e.target.value)} />
+          </Form.Item>
+          {[
+            ['aliases', '业务别名'], ['use_cases', '适用问题'], ['exclusions', '不适用问题'],
+            ['metrics', '可支持指标'], ['dimensions', '可用维度'], ['joins', '常用关联']
+          ].map(([field, label]) => (
+            <Form.Item key={field} label={`${label}（每行一项）`}>
+              <Input.TextArea
+                rows={2}
+                value={(semanticCardModal.card?.[field] || []).join('\n')}
+                onChange={e => updateSemanticCardField(field, e.target.value.split('\n'))}
+              />
+            </Form.Item>
+          ))}
+        </Form>
       </Modal>
 
       {/* ==================== 中央系统控制台 ==================== */}
@@ -2551,9 +2961,14 @@ export default function App() {
                   { title: '操作', key: 'action', width: '20%', align: 'center', render: (_, record) => {
                       const isEnvNode = record.id.startsWith('env_llm_');
                       return (
-                        <Popconfirm title="确定彻底移除此节点？" onConfirm={() => handleDeleteLlm(record.id)} disabled={record.id === defaultLlmId || isEnvNode}>
-                          <Button danger type="text" icon={<DeleteOutlined />} size="small" disabled={record.id === defaultLlmId || isEnvNode}>删除</Button>
-                        </Popconfirm>
+                        <Space size={0}>
+                          <Tooltip title={isEnvNode ? '环境变量注入的节点不可修改' : '修改模型节点'}>
+                            <Button type="text" icon={<EditOutlined />} size="small" disabled={isEnvNode} onClick={() => openEditLlmModal(record)}>修改</Button>
+                          </Tooltip>
+                          <Popconfirm title="确定彻底移除此节点？" onConfirm={() => handleDeleteLlm(record.id)} disabled={record.id === defaultLlmId || isEnvNode}>
+                            <Button danger type="text" icon={<DeleteOutlined />} size="small" disabled={record.id === defaultLlmId || isEnvNode}>删除</Button>
+                          </Popconfirm>
+                        </Space>
                       );
                     }
                   }
@@ -2697,6 +3112,20 @@ export default function App() {
                     tooltip="为保证 OpenAI 官方 SDK 路由兼容，非特殊情况请务必以 /v1 结尾"
                   ><Input placeholder="如: https://api.deepseek.com/v1" /></Form.Item>
                   <Form.Item label="API Key" name="api_key" rules={[{ required: true }]}><Input.Password placeholder="安全密钥" /></Form.Item>
+                </Form>
+              </Modal>
+
+              <Modal title="修改 AI 模型节点" open={Boolean(editingLlm)} onOk={() => editLlmForm.submit()} onCancel={closeEditLlmModal} destroyOnClose>
+                <Form form={editLlmForm} layout="vertical" onFinish={handleEditLlm}>
+                  <Form.Item label="展示别名" name="name" rules={[{ required: true, whitespace: true }]}><Input placeholder="如: 通义千问 Max" /></Form.Item>
+                  <Form.Item label="模型调用名" name="model" rules={[{ required: true, whitespace: true }]}><Input placeholder="如: qwen-max" /></Form.Item>
+                  <Form.Item
+                    label="Base URL"
+                    name="base_url"
+                    rules={[{ required: true, whitespace: true }]}
+                    tooltip="为保证 OpenAI 官方 SDK 路由兼容，非特殊情况请务必以 /v1 结尾"
+                  ><Input placeholder="如: https://api.deepseek.com/v1" /></Form.Item>
+                  <Form.Item label="API Key" name="api_key" extra="留空将保留当前密钥"><Input.Password placeholder="输入新密钥以替换当前密钥" /></Form.Item>
                 </Form>
               </Modal>
             </div>

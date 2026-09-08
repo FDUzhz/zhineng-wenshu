@@ -24,6 +24,32 @@ class Tenant(Base):
     settings = Column(JSON, default={})                             # 租户全局配置（LLM 列表、RBAC 策略等），JSON 灵活存储
 
 
+class TableSemanticCard(Base):
+    """业务表语义卡片。
+
+    卡片按租户、数据源和物理表名隔离，作为 DDL 向量文档的业务语义补充。
+    card_json 保留结构化字段，便于前端编辑和后续扩展。
+    """
+    __tablename__ = "table_semantic_cards"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "data_source_id", "table_name",
+            name="uq_table_semantic_card_source_table",
+        ),
+        Index("ix_table_semantic_cards_source", "tenant_id", "data_source_id"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(50), ForeignKey("tenants.id"), nullable=False, index=True)
+    data_source_id = Column(String(200), nullable=False, default="", index=True)
+    table_name = Column(String(300), nullable=False)
+    card_json = Column(JSON, nullable=False, default=dict)
+    generated_by = Column(String(20), nullable=False, default="llm")
+    model_name = Column(String(200), default="")
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+
+
 class User(Base):
     """
     用户模型。

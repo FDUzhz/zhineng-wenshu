@@ -73,6 +73,7 @@ from services.rag_retriever import (
     estimate_retrieval_confidence,
     estimate_rule_retrieval_quality,
     estimate_similar_sql_quality,
+    extract_ranked_table_names_from_ddl,
     extract_table_names_from_ddl,
     filter_sql_items_by_applicability,
     filter_similar_sql_items,
@@ -80,7 +81,7 @@ from services.rag_retriever import (
     hybrid_retrieve_rule_docs,
     merge_sql_search_items,
     rerank_sql_items,
-    retrieve_related_ddl,
+    retrieve_related_ddl_multi_intent,
     retrieve_similar_question_sql,
     schema_fingerprint,
 )
@@ -1273,7 +1274,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             )
 
             ddl_start = time.time()
-            vector_related_ddl = retrieve_related_ddl(
+            vector_related_ddl = retrieve_related_ddl_multi_intent(
                 tenant_vn,
                 actual_search_query,
                 max_distance=rag_vector_max_distance,
@@ -1305,7 +1306,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 "table_count": len(extract_table_names_from_ddl(related_ddl or "")),
                 "elapsed_ms": _elapsed_ms(ddl_start),
             })
-            _retrieved_tables = sorted(extract_table_names_from_ddl(related_ddl or ""))
+            _retrieved_tables = extract_ranked_table_names_from_ddl(related_ddl or "")
             _isolation_tables = sorted(extract_tables_with_column_from_ddl(related_ddl or ""))
             await emit_task(
                 "ddl_retrieved",

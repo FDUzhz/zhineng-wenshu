@@ -209,8 +209,9 @@ def _extract_sql_tables(sql: str) -> set[str]:
     return tables
 
 
-def _extract_prompt_ddl_tables(prompt: str) -> set[str]:
-    tables: set[str] = set()
+def _extract_prompt_ddl_table_ranking(prompt: str) -> list[str]:
+    tables: list[str] = []
+    seen: set[str] = set()
     if not prompt:
         return tables
     for match in re.finditer(
@@ -223,8 +224,15 @@ def _extract_prompt_ddl_tables(prompt: str) -> set[str]:
         if "." in name:
             name = name.split(".")[-1].strip("`\"[]")
         if name:
-            tables.add(name.lower())
+            normalized = name.lower()
+            if normalized not in seen:
+                seen.add(normalized)
+                tables.append(normalized)
     return tables
+
+
+def _extract_prompt_ddl_tables(prompt: str) -> set[str]:
+    return set(_extract_prompt_ddl_table_ranking(prompt))
 
 
 def _collect_prompt_records(raw_data: dict) -> list[dict]:
@@ -316,15 +324,26 @@ def _build_prompt_diagnostics_payload(
     standard_tables = _extract_sql_tables(standard_sql)
     ai_tables = _extract_sql_tables(generated_sql)
     prompt_tables: set[str] = set()
+    prompt_table_rankings: list[list[str]] = []
     matched_rules_count = 0
     for record in prompt_records:
-        prompt_tables.update(_extract_prompt_ddl_tables(record.get("prompt") or ""))
+        ranking = _extract_prompt_ddl_table_ranking(record.get("prompt") or "")
+        prompt_table_rankings.append(ranking)
+        prompt_tables.update(ranking)
         matched_rules_count += len(record.get("matched_rules") or [])
 
     missing_standard_tables = sorted(standard_tables - prompt_tables)
     ai_tables_not_in_prompt = sorted(ai_tables - prompt_tables)
     ai_tables_not_in_gold = sorted(ai_tables - standard_tables)
     gold_tables_not_in_ai = sorted(standard_tables - ai_tables)
+    trace_ranking = []
+    for event in raw_data.get("query_trace") or []:
+        if event.get("stage") != "ddl_retrieved":
+            continue
+        values = (event.get("detail") or {}).get("tables") or []
+        if values:
+            trace_ranking = list(dict.fromkeys(str(value).lower() for value in values if value))
+            break
 
     return {
         "mode": raw_data.get("mode") or "simple",
@@ -333,6 +352,11 @@ def _build_prompt_diagnostics_payload(
         "standard_tables": sorted(standard_tables),
         "ai_tables": sorted(ai_tables),
         "prompt_ddl_tables": sorted(prompt_tables),
+        # A single SQL-generation prompt has a meaningful DDL order. Complex
+        # mode merges multiple independently retrieved prompts, so no global
+        # Top-K order is claimed there.
+        "prompt_ddl_tables_ranked": trace_ranking,
+        "retrieval_ranking_source": "query_trace.ddl_retrieved" if trace_ranking else "",
         "missing_standard_tables_in_prompt": missing_standard_tables,
         "ai_tables_not_in_prompt": ai_tables_not_in_prompt,
         "ai_tables_not_in_standard_sql": ai_tables_not_in_gold,

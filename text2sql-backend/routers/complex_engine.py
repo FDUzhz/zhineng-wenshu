@@ -36,7 +36,7 @@ from services.rag_retriever import (
     _filter_rule_docs_by_scope,
     build_matched_rules_prompt,
     hybrid_retrieve_rule_docs,
-    retrieve_related_ddl,
+    retrieve_related_ddl_multi_intent,
 )
 from core.logging import get_logger
 from core.config import get_default_tenant_settings
@@ -823,7 +823,7 @@ class ComplexQueryEngine:
         )
         vector_ddl_started = time.monotonic()
         mark_phase("rag.ddl_vector")
-        vector_ddl = retrieve_related_ddl(
+        vector_ddl = retrieve_related_ddl_multi_intent(
             self.tenant_vn,
             query,
             max_distance=self.rag_vector_max_distance,

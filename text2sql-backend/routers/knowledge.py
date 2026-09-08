@@ -21,7 +21,7 @@ from schemas.payloads import TrainRequest, DocRequest, KnowledgeValidationReques
 from core.state import app_state
 from core.security import get_current_user
 from core.db import get_db
-from core.models import Tenant
+from core.models import Tenant, TableSemanticCard
 from core.tenant_isolation import resolve_tenant_customer_id
 from core.config import get_default_tenant_settings, get_effective_tenant_settings, get_platform_settings
 
@@ -461,6 +461,16 @@ async def get_training_data(
             if _sql_metadata_visible(row.get("metadata") or {}, current_user)
         ]
         source_records = _training_records(real_vn) if real_vn is not None else []
+        semantic_cards = {}
+        if include_schema and tenant is not None:
+            source_id = str((tenant.settings or {}).get("default_data_source_id") or "")
+            semantic_cards = {
+                item.table_name.lower(): item.card_json
+                for item in db.query(TableSemanticCard).filter(
+                    TableSemanticCard.tenant_id == tenant_id,
+                    TableSemanticCard.data_source_id == source_id,
+                ).all()
+            }
         for row in _merge_training_rows(visible_global_sql, source_records):
             if row.get("training_data_type") == "ddl" and not include_schema:
                 continue
@@ -468,6 +478,9 @@ async def get_training_data(
                 continue
             if not include_schema and str(row.get("content", "")).strip().upper().startswith("CREATE"):
                 continue
+            if row.get("training_data_type") == "ddl":
+                object_name = str(row.get("object_name") or "").lower()
+                row = {**row, "semantic_card": semantic_cards.get(object_name)}
             records.append(row)
 
         return records

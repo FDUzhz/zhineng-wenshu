@@ -77,6 +77,7 @@ def get_default_tenant_settings():
         "saved_data_sources": [],               # 数据源连接配置列表
         "default_data_source_id": "",           # 当前激活的数据源 ID
         "business_kb_migrated_source_ids": [],  # 已迁移到共享业务知识库的数据源 ID
+        "semantic_card_batch_regenerate_existing": False,  # 批量生成时是否覆盖已有语义卡片
         "analysis_run_enabled": True,            # 当前产品默认开启，管理员可按租户快速回退
         "analysis_auto_reasoning": True,
         "analysis_adaptive_replan": False,

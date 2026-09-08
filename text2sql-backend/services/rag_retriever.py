@@ -108,6 +108,94 @@ def retrieve_related_ddl(
         return []
 
 
+PARALLEL_BUSINESS_SEPARATORS = re.compile(r"\s*(?:、|，|,|/|以及|并且|和|及)\s*")
+
+
+def split_parallel_business_intents(question: str, max_intents: int = 6) -> list[str]:
+    """Build focused retrieval queries for enumerated business items.
+
+    The original question is always retained. Focused variants repeat the full
+    context and add one highlighted item, so shared dimensions/time constraints
+    are not lost while dense retrieval can still see every parallel metric.
+    """
+    text = " ".join(str(question or "").split()).strip()
+    if not text:
+        return []
+    parts = [part.strip(" ？?;；") for part in PARALLEL_BUSINESS_SEPARATORS.split(text)]
+    parts = [part for part in parts if 0 < len(part) <= 40]
+    if len(parts) < 2 or len(parts) > max_intents:
+        return [text]
+    # A conjunction in a long sentence is not necessarily an indicator list.
+    # Require at least two compact branches; the complete query remains first.
+    compact = [part for part in parts if len(part) <= 18]
+    if len(compact) < 2:
+        return [text]
+    focused = [text]
+    seen = {text}
+    for part in compact[:max_intents]:
+        query = f"{text} 重点业务项：{part}"
+        if query not in seen:
+            seen.add(query)
+            focused.append(query)
+    return focused
+
+
+def retrieve_related_ddl_multi_intent(
+    vn_instance,
+    question: str,
+    *,
+    n_results: int = 20,
+    max_distance: float = DEFAULT_VECTOR_MAX_DISTANCE,
+) -> list[str]:
+    """Fuse DDL vector results from the full question and parallel sub-intents."""
+    queries = split_parallel_business_intents(question)
+    if len(queries) <= 1:
+        return retrieve_related_ddl(
+            vn_instance, question, n_results=n_results, max_distance=max_distance
+        )
+
+    collection = getattr(vn_instance, "ddl_collection", None)
+    if collection is None or not hasattr(collection, "query"):
+        merged = []
+        seen = set()
+        for query in queries:
+            for doc in retrieve_related_ddl(
+                vn_instance, query, n_results=n_results, max_distance=max_distance
+            ):
+                if doc not in seen:
+                    seen.add(doc)
+                    merged.append(doc)
+        return merged[:n_results]
+
+    try:
+        result_sets = []
+        for query in queries:
+            rows = _query_collection_with_distances(
+                vn_instance, "ddl_collection", query, n_results=n_results
+            )
+            result_sets.append([
+                row["document"] for row in rows
+                if row.get("distance") is not None and row["distance"] <= max_distance
+            ])
+        # Round-robin rank fusion guarantees that every metric can contribute
+        # a top candidate before generic tables consume the candidate budget.
+        merged = []
+        seen = set()
+        max_depth = max((len(items) for items in result_sets), default=0)
+        for rank in range(max_depth):
+            for items in result_sets:
+                if rank >= len(items) or items[rank] in seen:
+                    continue
+                seen.add(items[rank])
+                merged.append(items[rank])
+                if len(merged) >= n_results:
+                    return merged
+        return merged
+    except Exception as exc:
+        logger.warning("multi-intent DDL retrieval failed closed: %s", exc)
+        return []
+
+
 def _sql_applicability_where(*, tenant_id: str, data_source_id: str, dialect: str) -> dict:
     clauses = [
         {"review_status": {"$eq": "approved"}},
@@ -868,6 +956,25 @@ def extract_table_names_from_ddl(ddl_text: str) -> set[str]:
         normalized = _normalize_source_name(match.group(1))
         if normalized:
             names.add(normalized)
+    return names
+
+
+def extract_ranked_table_names_from_ddl(ddl_text: str) -> list[str]:
+    """Extract table/view names in document order, preserving retrieval rank."""
+    text = _coerce_text(ddl_text)
+    names = []
+    seen = set()
+    for match in re.finditer(
+        DDL_SOURCE_PATTERN + r"\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        r"(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?"
+        r"[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        name = _normalize_source_name(match.group(1))
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
     return names
 
 
