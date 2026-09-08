@@ -405,7 +405,10 @@ def test_subtask_passes_preferred_tables_as_supplemental(monkeypatch):
 
     supplemental_calls = []
 
-    def fake_hybrid(query, vector_ddl, ddl_corpus, max_items=8, supplemental_table_names=None):
+    def fake_hybrid(
+        query, vector_ddl, ddl_corpus, max_items=8,
+        supplemental_table_names=None, required_table_names=None,
+    ):
         supplemental_calls.append(set(supplemental_table_names or set()))
         return vector_ddl or "CREATE TABLE one (id INT);"
 
@@ -435,7 +438,10 @@ def test_subtask_prompt_uses_ddl_after_preferred_table_supplement(monkeypatch):
     engine._ddl_corpus_cache = ["CREATE TABLE required_table (id INT);"]
     engine._keyword_docs_cache = []
 
-    def fake_hybrid(query, vector_ddl, ddl_corpus, max_items=8, supplemental_table_names=None):
+    def fake_hybrid(
+        query, vector_ddl, ddl_corpus, max_items=8,
+        supplemental_table_names=None, required_table_names=None,
+    ):
         if supplemental_table_names:
             return "CREATE TABLE required_table (id INT);"
         return "CREATE TABLE initial_table (id INT);"

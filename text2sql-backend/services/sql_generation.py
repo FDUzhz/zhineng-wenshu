@@ -1063,7 +1063,7 @@ def extract_rule_table_constraints(docs: list[str]) -> tuple[set[str], set[str]]
     forbidden_tables = set()
     table_token_pattern = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*)\s*表")
     positive_markers = re.compile(r"(必须|只能|务必|一律|仅可|应当|需要)")
-    negative_markers = re.compile(r"(严禁|禁止|不得|不能|不可|避免)")
+    negative_markers = re.compile(r"(严禁|禁止|不得|不能|不可|避免|不要|不使用)")
 
     for raw_doc in docs or []:
         for clause in re.split(r"[，,;；。\n]", str(raw_doc or "")):
@@ -1114,7 +1114,11 @@ def extract_forced_table_candidates(docs: list[str]) -> set[str]:
     return required_tables
 
 
-def extract_rule_referenced_tables(docs: list[str], max_docs: int = 8) -> set[str]:
+def extract_rule_referenced_tables(
+    docs: list[str],
+    max_docs: int = 8,
+    available_table_names: set[str] | None = None,
+) -> set[str]:
     """
     Extract physical table names mentioned by matched business rules.
 
@@ -1125,17 +1129,31 @@ def extract_rule_referenced_tables(docs: list[str], max_docs: int = 8) -> set[st
     if not docs:
         return set()
 
+    scoped_docs = list(docs or [])[:max_docs]
+    available = (
+        {_normalize_sql_table_name(name) for name in available_table_names if name}
+        if available_table_names is not None
+        else None
+    )
     tables = set()
     table_token_pattern = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*)\s*表")
-    for raw_doc in (docs or [])[:max_docs]:
+    for raw_doc in scoped_docs:
         doc = (raw_doc or "").strip()
         if not doc:
             continue
         for match in table_token_pattern.finditer(doc):
             table_name = (match.group(1) or match.group(2) or "").strip()
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name):
-                tables.add(table_name.lower())
-    return tables
+            normalized = _normalize_sql_table_name(table_name)
+            if (
+                re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name)
+                and (available is None or normalized in available)
+            ):
+                tables.add(normalized)
+    # A table cited only as a prohibited alternative is negative evidence, not
+    # a retrieval bridge. Keeping it here previously injected known-wrong tables
+    # into the DDL candidate pool.
+    _, forbidden = extract_rule_table_constraints(scoped_docs)
+    return tables - forbidden
 
 
 def extract_sql_table_names(sql: str) -> set[str]:

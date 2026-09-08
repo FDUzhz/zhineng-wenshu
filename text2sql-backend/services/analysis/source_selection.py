@@ -9,11 +9,13 @@ import sqlglot
 from sqlglot import exp
 
 from services.ddl_utils import normalize_legacy_ddl_comments
+from services.table_semantic_cards import semantic_card_from_ddl
 
 
 def enrich_source_candidates(ddl: str, candidates: list[dict], dialect: str = "") -> list[dict]:
     """Attach bounded column context for selection without exposing it publicly."""
     columns_by_table: dict[str, list[str]] = {}
+    cards_by_table: dict[str, dict] = {}
     parse_ddl = normalize_legacy_ddl_comments(ddl or "")
     for statement in sqlglot.parse(parse_ddl, read=dialect or None, error_level="ignore"):
         if not isinstance(statement, exp.Create):
@@ -25,12 +27,27 @@ def enrich_source_candidates(ddl: str, candidates: list[dict], dialect: str = ""
             columns_by_table[name] = [
                 column.name for column in statement.find_all(exp.ColumnDef) if column.name
             ][:30]
+    for block in re.split(r"(?=\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\b)", ddl or "", flags=re.I):
+        match = re.search(
+            r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\s+"
+            r"(?:IF\s+NOT\s+EXISTS\s+)?(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?"
+            r"[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"\]]?",
+            block,
+            flags=re.I,
+        )
+        if match:
+            name = match.group(1).lower()
+            card = semantic_card_from_ddl(block, table_name=name)
+            if any(card.get(field) for field in ("business_name", "description", "use_cases", "exclusions", "metrics", "dimensions", "joins")):
+                cards_by_table[name] = card
     enriched = []
     for candidate in candidates:
         key = str(candidate.get("source_key") or "")
+        normalized_key = key.lower().split(".")[-1]
         enriched.append({
             **candidate,
-            "selection_columns": columns_by_table.get(key.lower().split(".")[-1], []),
+            "selection_columns": columns_by_table.get(normalized_key, []),
+            "semantic_card": cards_by_table.get(normalized_key, {}),
         })
     return enriched
 
@@ -135,9 +152,14 @@ def select_relevant_sources(
     candidate_limit = max(12, min(int(max_sources), 20))
     candidate_payload = [{
         "source_key": item.get("source_key"),
-        "business_name": item.get("display_name"),
+        "business_name": (item.get("semantic_card") or {}).get("business_name") or item.get("display_name"),
         "source_type": item.get("source_type"),
         "columns": item.get("selection_columns", [])[:30],
+        "semantic_card": {
+            key: (item.get("semantic_card") or {}).get(key)
+            for key in ("description", "grain", "aliases", "use_cases", "exclusions", "metrics", "dimensions", "joins")
+            if (item.get("semantic_card") or {}).get(key)
+        },
         "required_by_rule": str(item.get("source_key", "")).lower().split(".")[-1]
             in {str(name).lower().split(".")[-1] for name in forced_tables},
     } for item in allowed[:candidate_limit]]
@@ -152,6 +174,7 @@ def select_relevant_sources(
 1. 先拆解用户问题中的业务对象、指标、维度、筛选条件、时间条件和关联关系，再逐表判断。
 2. 只选择真正参与取数、过滤、分组、排序、关联或业务口径计算的表。
 3. 必需的关联桥表必须保留；只提供无关描述、技术审计或重复信息的表必须排除。
+   语义卡中 exclusions 命中当前问题时必须排除该表，除非它同时被 required_by_rule 明确要求。
 4. 最多选择 {max_sources} 张；一张表足够时只选一张。
 5. 只能使用候选中的 source_key，禁止创造表名；只能使用对应 columns 中原样存在的字段名。
 6. relevant_fields 最多返回 {max_relevant_fields} 个，按相关性从高到低排列：

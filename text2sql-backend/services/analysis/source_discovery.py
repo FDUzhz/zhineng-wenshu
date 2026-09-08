@@ -46,6 +46,12 @@ def _ddl_sources(ddl: str, dialect: str = "") -> list[tuple[str, str, str]]:
             cursor += 1
         name = "".join(name_parts).strip("`\"[]")
         table_comment = _comment_text(tokens, index)
+        # sqlglot can attach a block comment located after the previous
+        # statement's semicolon to this CREATE token. A semantic-card block
+        # therefore belongs to the preceding table and must never become the
+        # next table's display name.
+        if table_comment.lstrip().startswith("业务语义卡片"):
+            table_comment = ""
         # ClickHouse/MySQL table comments are written after the table's closing
         # parenthesis as ``COMMENT '中文名称'``.  Do not treat a column-level
         # ``COMMENT`` inside that parenthesis as the table description: doing so

@@ -8,6 +8,21 @@ import re
 
 CARD_LIST_FIELDS = ("aliases", "use_cases", "exclusions", "metrics", "dimensions", "joins")
 CARD_TEXT_FIELDS = ("business_name", "description", "grain")
+CARD_LABELS = {
+    "业务名称": "business_name",
+    "业务含义": "description",
+    "数据粒度": "grain",
+    "业务别名": "aliases",
+    "适用问题": "use_cases",
+    "不适用问题": "exclusions",
+    "可支持指标": "metrics",
+    "可用维度": "dimensions",
+    "常用关联": "joins",
+}
+SEMANTIC_CARD_BLOCK = re.compile(
+    r"/\*\s*业务语义卡片\s*(?P<body>.*?)\*/",
+    flags=re.DOTALL,
+)
 
 
 def normalize_semantic_card(value: dict | None, *, table_name: str = "") -> dict:
@@ -65,6 +80,32 @@ def enrich_ddl_with_semantic_card(ddl: str, card: dict | None) -> str:
         return str(ddl or "").strip()
     safe = text.replace("*/", "* /")
     return f"{str(ddl or '').strip()}\n/* 业务语义卡片\n{safe}\n*/"
+
+
+def semantic_card_from_ddl(ddl: str, *, table_name: str = "") -> dict:
+    """Recover the structured semantic card appended to one DDL document."""
+    match = SEMANTIC_CARD_BLOCK.search(str(ddl or ""))
+    if not match:
+        return normalize_semantic_card(None, table_name=table_name)
+
+    raw: dict[str, object] = {"table_name": table_name}
+    for line in match.group("body").splitlines():
+        label, separator, value = line.partition("：")
+        field = CARD_LABELS.get(label.strip()) if separator else None
+        if not field:
+            continue
+        value = value.strip()
+        raw[field] = (
+            [item.strip() for item in value.split("、") if item.strip()]
+            if field in CARD_LIST_FIELDS
+            else value
+        )
+    return normalize_semantic_card(raw, table_name=table_name)
+
+
+def strip_semantic_card_from_ddl(ddl: str) -> str:
+    """Remove card text when physical DDL needs to be scored independently."""
+    return SEMANTIC_CARD_BLOCK.sub("", str(ddl or "")).strip()
 
 
 def extract_json_object(text: str) -> dict:

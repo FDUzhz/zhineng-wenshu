@@ -57,3 +57,20 @@ def test_source_discovery_tokenizes_incomplete_clickhouse_comment_ddl():
     sources = discover_sources_from_ddl(ddl, can_view_physical=True, dialect="clickhouse")
 
     assert [(source["source_key"], source["source_type"]) for source in sources] == [("mka_memberses", "table")]
+
+
+def test_semantic_card_after_previous_table_does_not_become_next_table_name():
+    ddl = """CREATE TABLE fls_firstbuy_member (MemberId INT)
+/* 首购会员表 */;
+/* 业务语义卡片
+业务名称：首购会员明细表
+适用问题：首购会员数
+*/
+
+CREATE TABLE mka_member_different_store_record (MemberId INT)
+/* 会员跨店记录表 */;"""
+
+    sources = discover_sources_from_ddl(ddl, can_view_physical=True, dialect="clickhouse")
+
+    assert sources[0]["display_name"] == "首购会员表"
+    assert sources[1]["display_name"] == "会员跨店记录表"

@@ -66,7 +66,9 @@ from services.rag_retriever import (
     _filter_rule_docs_by_scope,
     _load_ddl_docs_from_training_data,
     _load_keyword_docs_from_training_data,
+    build_ddl_log_payload,
     build_matched_rules_prompt,
+    build_rule_log_payload,
     build_similar_sql_hint,
     collect_tables_from_sql_examples,
     estimate_ddl_retrieval_quality,
@@ -1063,16 +1065,52 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         try:
             # 召回并过滤业务规则（直接调用过滤逻辑，不 monkey-patch 单例）
             rules_start = time.time()
+            logger.info(
+                "rag_rule_retrieval_input",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                keyword_corpus_count=len(keyword_docs_cache),
+                configured_top_k=8,
+                prompt_top_k=3,
+            )
             _raw_docs = []
             _raw_docs.extend(global_business_kb_vn.get_related_documentation(question=actual_search_query) or [])
             _raw_docs.extend(business_kb_vn.get_related_documentation(question=actual_search_query) or [])
             _valid_vector_docs = _filter_rule_docs_by_scope(_raw_docs, username, tenant_id)
+            logger.info(
+                "rag_rule_vector_output",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                raw_rule_count=len(_raw_docs),
+                **build_rule_log_payload(
+                    _valid_vector_docs,
+                    query=actual_search_query,
+                    vector_docs=_valid_vector_docs,
+                ),
+            )
             matched_rule_docs = hybrid_retrieve_rule_docs(
                 query=actual_search_query,
                 vector_docs=_valid_vector_docs,
                 keyword_corpus_docs=keyword_docs_cache,
                 max_items=8,
             ) or []
+            logger.info(
+                "rag_rule_hybrid_output",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                prompt_top_k=3,
+                **build_rule_log_payload(
+                    matched_rule_docs,
+                    query=actual_search_query,
+                    vector_docs=_valid_vector_docs,
+                ),
+            )
             retrieved_context.rule_docs = matched_rule_docs
             forced_table_candidates = set()
             forbidden_table_candidates = set()
@@ -1209,6 +1247,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             # 已经编码了"业务问题 → 正确表"的映射。用示例里的表名作为 DDL 检索的补充
             # 线索，打破 filter_similar_sql_items 的循环依赖。
             ddl_corpus = _load_ddl_docs_from_training_data(tenant_vn)
+            available_ddl_tables = extract_table_names_from_ddl("\n\n".join(ddl_corpus))
             current_schema_fingerprint = schema_fingerprint(ddl_corpus)
             _early_sql_items = (
                 None
@@ -1251,7 +1290,11 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             # 来源A：命中的业务规则文档里显式标注的表名（人工编写、语义明确，
             #        此时 matched_rule_docs 已检索完毕，直接可用）。包含强规则候选表，
             #        避免规则要求使用某表但 DDL 向量召回因注释稀疏漏掉该表。
-            _rule_supplemental_tables = extract_rule_referenced_tables(prompt_rule_docs, max_docs=3)
+            _rule_supplemental_tables = extract_rule_referenced_tables(
+                prompt_rule_docs,
+                max_docs=3,
+                available_table_names=available_ddl_tables,
+            )
             _rule_supplemental_tables.update(forced_table_candidates or set())
             # 来源B：已匹配的 SQL 示例里引用的表名（直接编码"问题→表"映射，
             #        弥补规则文档未明确提及、但历史 SQL 用过的表）
@@ -1266,6 +1309,9 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 active_db_type,
             )
             _supplemental_tables = _rule_supplemental_tables | _sql_supplemental_tables
+            _required_supplemental_tables = (
+                set(forced_table_candidates or set()) | _sql_supplemental_tables
+            ) & available_ddl_tables
             _supplemental_evidence_quality = max(
                 retrieved_context.retrieval_quality.get("rules", 0.0)
                 if _rule_supplemental_tables else 0.0,
@@ -1274,10 +1320,32 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             )
 
             ddl_start = time.time()
+            logger.info(
+                "rag_ddl_retrieval_input",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                configured_top_k=rag_ddl_top_k,
+                vector_max_distance=rag_vector_max_distance,
+                ddl_corpus_count=len(ddl_corpus),
+                rule_supplemental_tables=sorted(_rule_supplemental_tables),
+                sql_supplemental_tables=sorted(_sql_supplemental_tables),
+                required_supplemental_tables=sorted(_required_supplemental_tables),
+            )
             vector_related_ddl = retrieve_related_ddl_multi_intent(
                 tenant_vn,
                 actual_search_query,
                 max_distance=rag_vector_max_distance,
+            )
+            vector_log_payload = build_ddl_log_payload(vector_related_ddl or "")
+            logger.info(
+                "rag_ddl_vector_output",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                **vector_log_payload,
             )
             related_ddl = hybrid_retrieve_ddl(
                 query=actual_search_query,
@@ -1285,6 +1353,16 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 ddl_corpus=ddl_corpus,
                 max_items=rag_ddl_top_k,
                 supplemental_table_names=_supplemental_tables or None,
+                required_table_names=_required_supplemental_tables or None,
+            )
+            hybrid_log_payload = build_ddl_log_payload(related_ddl or "")
+            logger.info(
+                "rag_ddl_hybrid_output",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                **hybrid_log_payload,
             )
             retrieved_context.ddl = related_ddl or ""
             retrieved_context.retrieval_quality["ddl"] = estimate_ddl_retrieval_quality(
@@ -1298,7 +1376,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 retrieved_context.missing_slots.append("ddl")
             query_trace.add("ddl_retrieved", {
                 "ddl_chars": len(related_ddl or ""),
-                "vector_ddl_chars": len(vector_related_ddl or ""),
+                "vector_ddl_chars": vector_log_payload["ddl_chars"],
                 "ddl_corpus_count": len(ddl_corpus),
                 "configured_top_k": rag_ddl_top_k,
                 "quality": retrieved_context.retrieval_quality.get("ddl", 0.0),
@@ -1358,6 +1436,23 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 _heuristic_is_simple = lambda q: False
             _template_step_count = len((template_definition or {}).get("steps") or [])
             _run_simple_fast = _template_step_count <= 1 and _heuristic_is_simple(actual_search_query)
+            logger.info(
+                "rag_source_selection_input",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                candidates=[{
+                    "source_key": item.get("source_key"),
+                    "business_name": (item.get("semantic_card") or {}).get("business_name")
+                        or item.get("display_name"),
+                    "columns": item.get("selection_columns") or [],
+                    "semantic_card": item.get("semantic_card") or {},
+                } for item in all_source_candidates],
+                forced_tables=sorted(forced_table_candidates),
+                forbidden_tables=sorted(forbidden_table_candidates),
+                max_sources=rag_max_selected_sources,
+            )
             try:
                 sel_candidates, sel_response = await asyncio.to_thread(
                     select_relevant_sources,
@@ -1381,8 +1476,26 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 sel_candidates, sel_response = [], None
             source_selection_state["candidates"] = sel_candidates
             source_selection_state["response"] = sel_response
+            selection_mode = "llm" if sel_response is not None else (
+                "deterministic_fallback" if sel_candidates else "none"
+            )
+            logger.info(
+                "rag_source_selection_output",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                selection_mode=selection_mode,
+                selected_sources=[{
+                    "source_key": item.get("source_key"),
+                    "matched_fields": item.get("matched_fields") or [],
+                    "reason": item.get("reason"),
+                    "confidence": item.get("confidence"),
+                } for item in sel_candidates],
+            )
 
             # 用精选表收窄 SQL 生成的 DDL 表源；精选为空（LLM 失败/候选为空）时回退到 RAG 全量。
+            # 若已精选表却无法映射回 DDL，保留空结果交给后续质量闸门拦截，不再静默回退。
             _selected_source_keys = {
                 str(c.get("source_key") or "").lower().split(".")[-1].strip("`\"[]")
                 for c in (sel_candidates or [])
@@ -1390,16 +1503,24 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
             }
             sql_related_ddl = related_ddl or ""
             if _selected_source_keys:
-                _narrowed_ddl = _filter_ddl_to_tables(sql_related_ddl, _selected_source_keys)
-                if _narrowed_ddl:
-                    sql_related_ddl = _narrowed_ddl
+                sql_related_ddl = _filter_ddl_to_tables(sql_related_ddl, _selected_source_keys)
+            prompt_ddl_log_payload = build_ddl_log_payload(sql_related_ddl or "")
+            logger.info(
+                "rag_prompt_ddl_output",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                selected_tables=sorted(_selected_source_keys),
+                selection_mode=selection_mode,
+                **prompt_ddl_log_payload,
+            )
             query_trace.add("sql_ddl_narrowed", {
                 "selected_table_count": len(_selected_source_keys),
-                "selection_mode": "llm" if sel_response is not None else (
-                    "fast" if sel_candidates else "none"
-                ),
+                "selection_mode": selection_mode,
                 "full_ddl_chars": len(related_ddl or ""),
                 "narrowed_ddl_chars": len(sql_related_ddl or ""),
+                "narrowed_tables": prompt_ddl_log_payload["tables"],
             })
 
             # 来源展示与样本预览仍走后台，不阻塞 SQL 生成；emit_done 会先等待它，
@@ -1419,10 +1540,7 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                     "rag_candidate_count": len(all_source_candidates),
                     "selected_count": len(sel_candidates),
                     "selected_keys": [item.get("source_key") for item in sel_candidates],
-                    "selection_mode": (
-                        "llm" if sel_response is not None
-                        else ("fast" if _run_simple_fast else "deterministic_fallback")
-                    ),
+                    "selection_mode": selection_mode,
                     "elapsed_ms": _elapsed_ms(source_selection_start),
                 })
                 if not can_preview_sources:
@@ -1777,27 +1895,33 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 }))
                 return
 
-            if not related_ddl:
+            if not sql_related_ddl:
                 # 无 DDL 时后台来源精选没有意义（候选为空），取消以免残留事件。
                 if source_selection_task is not None:
                     source_selection_task.cancel()
+                missing_ddl_reason = "missing_ddl" if not related_ddl else "ddl_narrowing_empty"
+                missing_ddl_message = (
+                    "未召回到可用表结构，已停止生成 SQL，避免猜表或猜字段。"
+                    if missing_ddl_reason == "missing_ddl"
+                    else "候选表精选后未能组装出对应 DDL，已停止生成 SQL，请根据 RAG 日志检查表名映射。"
+                )
                 retrieved_context.confidence = estimate_retrieval_confidence(retrieved_context)
                 query_trace.add("rag_quality_gate_blocked", {
-                    "reason": "missing_ddl",
+                    "reason": missing_ddl_reason,
                     "retrieval": retrieved_context.to_trace(),
                 })
                 await emit_task(
                     "rag_quality_gate_blocked",
                     "error",
-                    "未召回到可用表结构，已停止生成 SQL，避免猜表或猜字段。",
-                    {"reason": "missing_ddl", "retrieval": retrieved_context.to_trace()},
+                    missing_ddl_message,
+                    {"reason": missing_ddl_reason, "retrieval": retrieved_context.to_trace()},
                 )
                 log_sql_failure_sample(
                     tenant_id=tenant_id,
                     username=username,
                     query=request.query,
                     dialect=active_db_type,
-                    error="RAG 质量闸门拦截：未召回到 DDL",
+                    error=f"RAG 质量闸门拦截：{missing_ddl_reason}",
                     sql=None,
                     query_trace=query_trace.events,
                     matched_rules=matched_rule_docs,
@@ -1805,10 +1929,10 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 )
                 await emit_done(add_total_elapsed({
                     "title": "缺少表结构",
-                    "message": "当前问题没有召回到可用表结构，系统已停止生成 SQL，避免猜表或猜字段。请先在知识库中训练相关表，或换一种包含明确业务对象/表含义的问法。",
+                    "message": missing_ddl_message,
                     "sql": None,
                     "data": [],
-                    "error": "RAG 质量闸门拦截：未召回到 DDL",
+                    "error": f"RAG 质量闸门拦截：{missing_ddl_reason}",
                     "chart_suggestion": "text_only",
                     "suggestions": [],
                     "thought_process": "",
@@ -1816,6 +1940,15 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 }))
                 return
             ddl_reminder = f"\n【当前任务涉及的表结构参考】\n{sql_related_ddl}\n" if sql_related_ddl else ""
+            logger.info(
+                "rag_prompt_ddl_ready",
+                analysis_run_id=request.analysis_run_id,
+                tenant_id=tenant_id,
+                data_source_id=active_source_id,
+                query=actual_search_query,
+                prompt_section="当前任务涉及的表结构参考",
+                **build_ddl_log_payload(sql_related_ddl),
+            )
 
             # 组装最终 prompt。历史对话已经由 context gate 重写成 standalone question；
             # 正常情况下不再把历史全文重复送给 SQL Generator。仅 resolver fallback 时保留，

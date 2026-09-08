@@ -9,6 +9,7 @@ import sqlglot
 from sqlglot import exp
 
 from services.ddl_utils import normalize_legacy_ddl_comments
+from services.table_semantic_cards import semantic_card_from_ddl, strip_semantic_card_from_ddl
 
 from services.query_context import RetrievedContext
 
@@ -16,6 +17,18 @@ from services.query_context import RetrievedContext
 DEFAULT_VECTOR_MAX_DISTANCE = 1.2
 DEFAULT_SQL_MIN_RELEVANCE = 0.35
 logger = logging.getLogger(__name__)
+
+
+def build_ddl_log_payload(ddl_docs: list[str] | str, *, max_chars: int = 50000) -> dict:
+    """Build a bounded, inspectable representation of a DDL retrieval result."""
+    ddl_text = _coerce_text(ddl_docs)
+    limit = max(1000, int(max_chars))
+    return {
+        "tables": extract_ranked_table_names_from_ddl(ddl_text),
+        "ddl_chars": len(ddl_text),
+        "ddl": ddl_text[:limit],
+        "ddl_truncated": len(ddl_text) > limit,
+    }
 
 
 def schema_fingerprint(ddl_docs: list[str] | str, table_names: set[str] | None = None) -> str:
@@ -438,6 +451,74 @@ def _keyword_score_doc(terms: set[str], doc: str) -> int:
     return score
 
 
+def _rule_rank_evidence(query: str, doc: str, vector_rank: int | None = None) -> dict:
+    """Extract bounded relevance evidence from a business-rule document."""
+    text = str(doc or "").strip()
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    first_line = re.sub(r"^\[(?:GLOBAL|USER:[^\]]+|TENANT:[^\]]+)\]\s*", "", first_line)
+    title = re.sub(r"^#+\s*", "", first_line).strip()
+    if "·" in title:
+        title = title.split("·", 1)[1].strip()
+
+    def field(label: str) -> str:
+        match = re.search(
+            rf"(?:\*\*)?{label}(?:\*\*)?\s*[:：]\s*([^\n]+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return (match.group(1) if match else "").strip()
+
+    aliases = [
+        item.strip()
+        for item in re.split(r"[、,，;/；]", field("别名"))
+        if item.strip()
+    ]
+    definition = field("定义")
+    dimensions = field("统计维度")
+    query_compact = "".join(re.findall(r"[a-z0-9_]+|[一-鿿]+", str(query or "").lower()))
+
+    names = [title, *aliases]
+    exact_name_lengths = [
+        len(name_compact)
+        for name in names
+        if (name_compact := "".join(re.findall(r"[a-z0-9_]+|[一-鿿]+", name.lower())))
+        and len(name_compact) >= 2
+        and name_compact in query_compact
+    ]
+    title_alias_match = max((_semantic_entry_match(name, query) for name in names), default=0.0)
+    return {
+        "title": title or first_line or "未命名规则",
+        "exact_title_alias": int(bool(exact_name_lengths)),
+        "exact_name_length": max(exact_name_lengths, default=0),
+        "title_alias_match": title_alias_match,
+        "scope_priority": int(text.startswith("[USER:") or text.startswith("[TENANT:")),
+        "definition_match": _normalized_query_coverage(query, definition),
+        "dimension_match": _normalized_query_coverage(query, dimensions),
+        "body_coverage": _normalized_query_coverage(query, text),
+        "vector_rank": vector_rank,
+    }
+
+
+def build_rule_log_payload(
+    rule_docs: list[str],
+    *,
+    query: str = "",
+    vector_docs: list[str] | None = None,
+    snippet_chars: int = 240,
+) -> dict:
+    """Build a compact rule retrieval payload with inspectable rank evidence."""
+    vector_ranks = {doc: index + 1 for index, doc in enumerate(vector_docs or [])}
+    rules = []
+    for index, doc in enumerate(rule_docs or []):
+        evidence = _rule_rank_evidence(query, doc, vector_ranks.get(doc))
+        rules.append({
+            "rank": index + 1,
+            **evidence,
+            "snippet": str(doc or "")[:max(80, int(snippet_chars))],
+        })
+    return {"rule_count": len(rules), "rules": rules}
+
+
 def _normalized_query_coverage(query: str, text: str) -> float:
     """Return bounded lexical coverage without rewarding repeated weak hits."""
     terms = _build_query_match_terms(query)
@@ -447,6 +528,27 @@ def _normalized_query_coverage(query: str, text: str) -> float:
     total_weight = sum(len(term) for term in terms)
     matched_weight = sum(len(term) for term in terms if term in normalized_text)
     return round(matched_weight / max(total_weight, 1), 3)
+
+
+def _semantic_entry_match(entry: str, query: str) -> float:
+    """Measure whether a short card entry is expressed by the user query.
+
+    Card entries are usually compact phrases while questions add time words and
+    conversational suffixes. Character n-gram recall keeps those additions from
+    diluting a clear match, which is especially important for exclusions.
+    """
+    entry_text = "".join(re.findall(r"[a-z0-9_]+|[一-鿿]+", str(entry or "").lower()))
+    query_text = "".join(re.findall(r"[a-z0-9_]+|[一-鿿]+", str(query or "").lower()))
+    if not entry_text or not query_text:
+        return 0.0
+    grams = {
+        entry_text[index:index + size]
+        for size in (2, 3)
+        for index in range(max(0, len(entry_text) - size + 1))
+    }
+    if not grams:
+        return 1.0 if entry_text in query_text else 0.0
+    return round(sum(gram in query_text for gram in grams) / len(grams), 3)
 
 
 def estimate_ddl_retrieval_quality(
@@ -996,6 +1098,7 @@ def rank_ddl_candidates(
     vector_ddl: str,
     ddl_corpus: list[str],
     supplemental_table_names: set[str] | None = None,
+    required_table_names: set[str] | None = None,
 ) -> list[dict]:
     """Fuse DDL candidates by table and rank them using independent evidence.
 
@@ -1004,10 +1107,14 @@ def rank_ddl_candidates(
     result from consuming the whole prompt before rule- or SQL-derived tables
     can be considered.
     """
-    terms = _build_query_match_terms(query)
     supplemental = {
         normalized
         for name in supplemental_table_names or set()
+        if (normalized := _normalize_source_name(name))
+    }
+    required = {
+        normalized
+        for name in required_table_names or set()
         if (normalized := _normalize_source_name(name))
     }
     by_key: dict[tuple[str, ...], dict] = {}
@@ -1037,37 +1144,71 @@ def rank_ddl_candidates(
     ranked = []
     for item in by_key.values():
         text = item["ddl"]
-        lexical_score = _keyword_score_doc(terms, text)
-        table_score = 0
-        for table_name in item["tables"]:
-            for token in table_name.split("_"):
-                if token and token in terms:
-                    table_score += len(token) * 2
-        supplemental_hit = bool(item["tables"] & supplemental)
-        # The vector rank is a tie-breaker rather than the dominant signal.
-        # Rule/SQL-derived supplemental tables remain first-class evidence.
-        vector_bonus = (
-            max(0, 3 - (item["vector_rank"] or 0))
-            if "vector" in item["sources"] else 0
+        table_name = sorted(item["tables"])[0]
+        card = semantic_card_from_ddl(text, table_name=table_name)
+        physical_text = strip_semantic_card_from_ddl(text)
+        # DDL columns describe what values exist, not what business fact a row
+        # represents. Rank by table-level semantics first; use schema coverage
+        # only as the final tie-breaker for legacy tables without a card.
+        positive_entries = [
+            str(card.get(field) or "")
+            for field in ("business_name", "description", "grain")
+            if card.get(field)
+        ]
+        for field in ("aliases", "use_cases", "metrics", "dimensions"):
+            positive_entries.extend(card.get(field) or [])
+        exclusions = list(card.get("exclusions") or [])
+        semantic_match = max(
+            (_semantic_entry_match(entry, query) for entry in positive_entries),
+            default=0.0,
         )
-        source_bonus = 8 if supplemental_hit else 0
-        score = lexical_score + table_score + vector_bonus + source_bonus
+        exclusion_match = max(
+            (
+                max(
+                    _semantic_entry_match(entry, query),
+                    _semantic_entry_match(query, entry),
+                )
+                for entry in exclusions
+            ),
+            default=0.0,
+        )
+        semantic_fit = round(semantic_match - exclusion_match, 3)
+        schema_coverage = _normalized_query_coverage(query, physical_text)
+        supplemental_hit = bool(item["tables"] & supplemental)
+        required_hit = bool(item["tables"] & required)
+        hard_excluded = (
+            exclusion_match >= 0.35
+            and exclusion_match > semantic_match
+            and not required_hit
+        )
         ranked.append({
             **item,
-            "score": score,
-            "lexical_score": lexical_score + table_score,
             "supplemental": supplemental_hit,
+            "required": required_hit,
+            "semantic_match": semantic_match,
+            "exclusion_match": exclusion_match,
+            "semantic_fit": semantic_fit,
+            "schema_coverage": schema_coverage,
+            "hard_excluded": hard_excluded,
         })
 
     ranked = [
         item for item in ranked
-        if item["lexical_score"] > 0 or item["supplemental"] or "vector" in item["sources"]
+        if not item["hard_excluded"]
+        and (
+            item["semantic_match"] > 0
+            or item["schema_coverage"] > 0
+            or item["supplemental"]
+            or "vector" in item["sources"]
+        )
     ]
     ranked.sort(
         key=lambda item: (
-            -item["score"],
-            -item["lexical_score"],
+            -int(item["required"]),
+            -item["semantic_fit"],
             -int(item["supplemental"]),
+            -item["schema_coverage"],
+            -int("vector" in item["sources"]),
             item["vector_rank"] if item["vector_rank"] is not None else 10**6,
             sorted(item["tables"]),
         )
@@ -1081,19 +1222,21 @@ def hybrid_retrieve_ddl(
     ddl_corpus: list[str],
     max_items: int = 8,
     supplemental_table_names: set[str] | None = None,
+    required_table_names: set[str] | None = None,
 ) -> str:
-    """Merge Vanna vector DDL retrieval with keyword DDL fallback retrieval.
+    """Merge vector candidates with table-level semantics and trusted hints.
 
-    supplemental_table_names: table names extracted from matched rule docs that
-    should be added even if vector similarity or keyword scoring missed them.
-    This closes the semantic gap where a table's DDL contains no business-domain
-    keywords (e.g. "活跃" never appears in afe_scanqrcode_record's DDL).
+    Semantic-card applicability is the primary relevance signal. Supplemental
+    names bridge rules to physical tables, while required names reserve Top-K
+    capacity for strong rules or applicable SQL experience. Raw schema-field
+    coverage is bounded and only resolves otherwise comparable legacy tables.
     """
     ranked = rank_ddl_candidates(
         query=query,
         vector_ddl=vector_ddl,
         ddl_corpus=ddl_corpus,
         supplemental_table_names=supplemental_table_names,
+        required_table_names=required_table_names,
     )
     return "\n\n".join(item["ddl"] for item in ranked[:max_items]).strip()
 
@@ -1104,45 +1247,46 @@ def hybrid_retrieve_rule_docs(
     keyword_corpus_docs: list[str],
     max_items: int = 8,
 ) -> list[str]:
-    """Merge vector-retrieved and keyword-retrieved business rule docs."""
-    terms = _build_query_match_terms(query)
-
-    keyword_candidates_scored = []
-    for doc in keyword_corpus_docs or []:
-        score = _keyword_score_doc(terms, doc)
-        if score > 0:
-            keyword_candidates_scored.append((score, doc))
-    keyword_candidates_scored.sort(key=lambda x: x[0], reverse=True)
-    keyword_candidates = [d for _, d in keyword_candidates_scored[: max_items * 3]]
-
-    vector_set = set(vector_docs or [])
-    keyword_set = set(keyword_candidates)
-
-    merged_docs = []
-    seen = set()
-    for doc in (vector_docs or []) + keyword_candidates:
-        if doc not in seen:
-            seen.add(doc)
-            merged_docs.append(doc)
-
+    """Rank rules by their semantic structure instead of repeated body terms."""
+    vector_ranks = {doc: index + 1 for index, doc in enumerate(vector_docs or [])}
+    merged_docs = list(dict.fromkeys((vector_docs or []) + (keyword_corpus_docs or [])))
     reranked = []
-    for doc in merged_docs:
-        lexical_score = _keyword_score_doc(terms, doc)
-        score = lexical_score
-        if doc in vector_set:
-            score += 8
-        if doc in keyword_set:
-            score += 4
-        if doc.startswith("[USER:") or doc.startswith("[TENANT:"):
-            score += 2
-        if "全局架构" in doc:
-            score -= 2
-        if "数据表规则" in doc:
-            score -= 1
-        reranked.append((score, doc))
+    for original_rank, doc in enumerate(merged_docs):
+        evidence = _rule_rank_evidence(query, doc, vector_ranks.get(doc))
+        has_lexical_evidence = any(
+            evidence[key] > 0
+            for key in (
+                "exact_title_alias",
+                "title_alias_match",
+                "definition_match",
+                "dimension_match",
+                "body_coverage",
+            )
+        )
+        if not has_lexical_evidence and doc not in vector_ranks:
+            continue
+        vector_rank = evidence["vector_rank"]
+        rank_key = (
+            evidence["exact_title_alias"],
+            evidence["exact_name_length"],
+            evidence["title_alias_match"],
+            evidence["scope_priority"],
+            evidence["definition_match"],
+            int(vector_rank is not None),
+            -(vector_rank or 10**9),
+            evidence["dimension_match"],
+            evidence["body_coverage"],
+            -original_rank,
+        )
+        reranked.append((rank_key, doc))
 
-    reranked.sort(key=lambda x: x[0], reverse=True)
-    return [doc for score, doc in reranked if score >= 3][:max_items]
+    reranked.sort(key=lambda item: item[0], reverse=True)
+    if reranked and reranked[0][0][0] == 1:
+        # An exact metric/alias hit is decisive. Keeping weak rules merely because
+        # they share a dimension (for example "经销商") pollutes both the prompt
+        # and the downstream table supplements.
+        reranked = [item for item in reranked if item[0][0] == 1]
+    return [doc for _, doc in reranked[:max_items]]
 
 
 def build_matched_rules_prompt(rule_docs: list[str], max_items: int = 3) -> str:

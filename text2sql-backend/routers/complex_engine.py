@@ -35,6 +35,7 @@ from services.rag_retriever import (
     _load_keyword_docs_from_training_data,
     _filter_rule_docs_by_scope,
     build_matched_rules_prompt,
+    extract_table_names_from_ddl,
     hybrid_retrieve_rule_docs,
     retrieve_related_ddl_multi_intent,
 )
@@ -911,18 +912,27 @@ class ComplexQueryEngine:
         # fusion with their explicit table references so complex subtasks do
         # not lose the same business-term -> physical-table bridge used by the
         # normal chat path.
-        rule_supplemental_tables = extract_rule_referenced_tables(top_rules, max_docs=3)
+        available_ddl_tables = extract_table_names_from_ddl("\n\n".join(self._ddl_corpus_cache))
+        rule_supplemental_tables = extract_rule_referenced_tables(
+            top_rules,
+            max_docs=3,
+            available_table_names=available_ddl_tables,
+        )
         rule_supplemental_tables.update(forced_table_candidates)
         # 上游 LLM 来源精选确认的优先表，作为子任务 DDL 召回的补充证据，
         # 使子任务的表选择与整条链路的"精选表"保持一致。
         rule_supplemental_tables.update(self.preferred_table_names or set())
         if rule_supplemental_tables:
+            required_table_names = (
+                set(forced_table_candidates) | set(self.preferred_table_names or set())
+            ) & available_ddl_tables
             related_ddl = hybrid_retrieve_ddl(
                 query=query,
                 vector_ddl=vector_ddl,
                 ddl_corpus=self._ddl_corpus_cache,
                 max_items=self.rag_ddl_top_k,
                 supplemental_table_names=rule_supplemental_tables,
+                required_table_names=required_table_names,
             )
 
         # The rule/preferred-table pass above can materially change the DDL.

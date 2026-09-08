@@ -110,6 +110,22 @@ def test_main_ask_pipeline_wires_llm_and_fast_source_selection():
     assert "select_relevant_sources" in referenced_names       # LLM 精选仍在非简单路径使用
     assert "_run_simple_fast" in referenced_names               # fast 路径由启发式预筛把关
 
+    source = chat_path.read_text(encoding="utf-8")
+    for event_name in (
+        "rag_rule_retrieval_input",
+        "rag_rule_vector_output",
+        "rag_rule_hybrid_output",
+        "rag_ddl_retrieval_input",
+        "rag_ddl_vector_output",
+        "rag_ddl_hybrid_output",
+        "rag_source_selection_input",
+        "rag_source_selection_output",
+        "rag_prompt_ddl_output",
+        "rag_prompt_ddl_ready",
+    ):
+        assert event_name in source
+    assert "if not sql_related_ddl:" in source
+
 
 def test_sql_cross_validation_replaces_semantic_guess_with_actual_tables():
     candidates = [
@@ -169,6 +185,28 @@ def test_candidate_enrichment_supplies_columns_to_selector_only():
 
     assert enriched[0]["selection_columns"] == ["id", "amount"]
     assert enriched[1]["selection_columns"] == ["id", "region"]
+
+
+def test_candidate_enrichment_and_llm_prompt_include_semantic_card():
+    ddl = """CREATE TABLE mka_memberses (Id INT, StoreId INT, CreatedTime DATETIME);
+/* 业务语义卡片
+业务名称：会员主数据
+适用问题：各门店新增会员数排行
+不适用问题：异店扫码行为
+可支持指标：新增会员数
+可用维度：门店、注册时间
+*/"""
+    enriched = enrich_source_candidates(ddl, [{"source_key": "mka_memberses"}], "sqlite")
+    assert enriched[0]["semantic_card"]["metrics"] == ["新增会员数"]
+
+    client = _client('{"sources":[{"source_key":"mka_memberses","confidence":0.9}]}')
+    select_relevant_sources(
+        client=client, model="test", question="各门店本月新增会员数排行是怎样的？",
+        candidates=enriched,
+    )
+    prompt = client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+    assert '"use_cases": ["各门店新增会员数排行"]' in prompt
+    assert '"exclusions": ["异店扫码行为"]' in prompt
 
 
 def test_fast_selection_uses_rag_order_and_promotes_required_tables():

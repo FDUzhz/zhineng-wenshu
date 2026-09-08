@@ -662,6 +662,20 @@ def test_extract_rule_referenced_tables_handles_backticks_and_plain_table_suffix
     assert extract_rule_referenced_tables(docs) == {"afe_scanqrcode_record", "orders"}
 
 
+def test_extract_rule_referenced_tables_filters_columns_against_current_schema():
+    from routers.chat import extract_rule_referenced_tables
+
+    docs = [
+        "新增会员使用 `mka_memberses`.`CreatedTime`，不使用 "
+        "`mka_member_different_store_record`.`ScanCodeTime`",
+    ]
+
+    assert extract_rule_referenced_tables(
+        docs,
+        available_table_names={"mka_memberses", "mka_member_different_store_record"},
+    ) == {"mka_memberses"}
+
+
 def test_rule_table_constraints_distinguish_required_and_forbidden_tables():
     from routers.chat import extract_rule_table_constraints
 

@@ -2,6 +2,8 @@
 
 from services.query_context import QueryContext, RetrievedContext
 from services.rag_retriever import (
+    build_ddl_log_payload,
+    build_rule_log_payload,
     build_sql_search_corpus,
     build_similar_sql_hint,
     estimate_ddl_retrieval_quality,
@@ -181,6 +183,48 @@ def test_hybrid_retrieve_ddl_includes_supplemental_views_with_qualified_names():
     assert "v_unrelated_product_analysis" not in ddl
 
 
+def test_required_supplemental_table_cannot_be_pushed_out_of_top_k():
+    noisy = """CREATE TABLE mka_member_different_store_record (MemberId INT, StoreId INT, CreatedTime DATETIME);
+/* 业务语义卡片
+适用问题：统计各门店本月会员数排行
+*/"""
+    members = "CREATE TABLE mka_memberses (Id INT, StoreId INT, CreatedTime DATETIME);"
+
+    ddl = hybrid_retrieve_ddl(
+        "统计各门店本月新增会员数排行情况",
+        vector_ddl=noisy,
+        ddl_corpus=[noisy, members],
+        max_items=1,
+        supplemental_table_names={"mka_member_different_store_record", "mka_memberses"},
+        required_table_names={"mka_memberses"},
+    )
+
+    assert extract_table_names_from_ddl(ddl) == {"mka_memberses"}
+
+
+def test_many_matching_columns_do_not_beat_applicable_table_semantics():
+    wrong = """CREATE TABLE mka_member_different_store_record (
+      MemberId INT, MemberStoreId INT, MemberStoreName STRING,
+      StoreId INT, StoreName STRING, CreatedTime DATETIME
+    );"""
+    members = """CREATE TABLE mka_memberses (Id INT, StoreId INT, CreatedTime DATETIME);
+/* 业务语义卡片
+业务名称：会员主数据
+适用问题：统计各门店本月新增会员数排行
+可支持指标：新增会员数
+可用维度：门店、注册时间
+*/"""
+
+    ddl = hybrid_retrieve_ddl(
+        "统计各门店本月新增会员数排行情况",
+        vector_ddl=wrong,
+        ddl_corpus=[wrong, members],
+        max_items=1,
+    )
+
+    assert extract_table_names_from_ddl(ddl) == {"mka_memberses"}
+
+
 def test_ddl_ranking_keeps_keyword_matched_table_ahead_of_noisy_vector_results():
     vector_ddl = "\n".join(
         f"CREATE TABLE noise_{index} (Id String);" for index in range(10)
@@ -287,6 +331,46 @@ def test_hybrid_retrieve_rule_docs_reranks_keyword_candidates():
     docs = hybrid_retrieve_rule_docs("流失会员有多少", vector_docs, keyword_docs)
 
     assert docs[0].startswith("[GLOBAL] 流失会员")
+
+
+def test_hybrid_retrieve_rule_docs_prioritizes_exact_metric_title_over_dimension_hits():
+    churn_rule = """[GLOBAL] ### M-004 · 流失会员数
+**别名**: 沉默会员、不活跃会员、流失用户
+**定义**: 注册会员中，最近一次扫码超过 90 天或从未扫码的会员数。
+**统计维度**: 归属渠道（ClientId/StoreId）"""
+    registered_rule = """[GLOBAL] ### M-001 · 注册会员数
+**定义**: 历史累计注册会员总量。
+**统计维度**: 归属经销商（ClientCode/ClientName）、门店、导购"""
+    new_member_rule = """[GLOBAL] ### M-002 · 新增会员数
+**定义**: 统计周期内首次完成注册的会员数量。
+**统计维度**: 归属经销商（ClientCode/ClientName）、门店、导购"""
+    dealer_transfer_rule = (
+        "[GLOBAL] 经销商调拨规则：经销商 ClientId ClientCode ClientName，"
+        "收货经销商 ClientId ClientCode ClientName，发货经销商 ClientId ClientCode ClientName。"
+    )
+
+    docs = hybrid_retrieve_rule_docs(
+        "各经销商的流失会员数分别是多少？",
+        [dealer_transfer_rule, registered_rule, new_member_rule, churn_rule],
+        [dealer_transfer_rule, registered_rule, new_member_rule, churn_rule],
+    )
+
+    assert docs[0] == churn_rule
+    assert docs == [churn_rule]
+    payload = build_rule_log_payload(docs, query="各经销商的流失会员数分别是多少？")
+    assert payload["rules"][0]["title"] == "流失会员数"
+    assert payload["rules"][0]["exact_title_alias"] == 1
+
+
+def test_hybrid_retrieve_rule_docs_preserves_vector_rank_as_tie_breaker():
+    vector_docs = [
+        "[GLOBAL] ### X-001 · alpha",
+        "[GLOBAL] ### X-002 · beta",
+    ]
+
+    docs = hybrid_retrieve_rule_docs("完全无词汇命中", vector_docs, [])
+
+    assert docs[:2] == vector_docs
 
 
 def test_filter_rule_docs_by_relevance_removes_irrelevant_vector_candidates():
@@ -642,3 +726,41 @@ def test_multi_intent_retrieval_fuses_ranked_results():
     )
 
     assert result == ["CREATE TABLE instore (id INT)", "CREATE TABLE outstore (id INT)"]
+
+
+def test_semantic_card_use_cases_promote_and_exclusions_remove_wrong_table():
+    members = """CREATE TABLE mka_memberses (Id INT, StoreId INT, CreatedTime DATETIME);
+/* 业务语义卡片
+业务名称：会员主数据
+适用问题：各门店新增会员数排行
+可支持指标：新增会员数
+可用维度：门店、注册时间
+*/"""
+    different_store = """CREATE TABLE mka_member_different_store_record (MemberId INT, StoreId INT, ScanTime DATETIME);
+/* 业务语义卡片
+业务名称：会员异店扫码记录
+适用问题：异店扫码次数
+不适用问题：各门店新增会员数排行
+可支持指标：异店扫码次数
+*/"""
+
+    result = hybrid_retrieve_ddl(
+        query="各门店本月新增会员数排行是怎样的？",
+        vector_ddl=[different_store, members],
+        ddl_corpus=[different_store, members],
+        max_items=8,
+    )
+
+    assert "CREATE TABLE mka_memberses" in result
+    assert "CREATE TABLE mka_member_different_store_record" not in result
+
+
+def test_ddl_log_payload_joins_document_lists_and_reports_real_character_count():
+    docs = ["CREATE TABLE members (id INT);", "CREATE TABLE stores (id INT);"]
+
+    payload = build_ddl_log_payload(docs)
+
+    assert payload["tables"] == ["members", "stores"]
+    assert payload["ddl_chars"] == len("\n\n".join(docs))
+    assert payload["ddl"] == "\n\n".join(docs)
+    assert payload["ddl_truncated"] is False
