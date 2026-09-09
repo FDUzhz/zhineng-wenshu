@@ -505,7 +505,15 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                 known_artifact_ids.add(artifact.get("id"))
         tenant_value = str(current_user.get("tenant_id") or "")
         username_value = str(current_user.get("username") or current_user.get("sub") or "")
-        if isinstance(data.get("data"), list):
+        is_clarification = bool(
+            data.get("clarification_required")
+            or (data.get("context_resolution") or {}).get("action") == "clarify"
+        )
+        if (
+            isinstance(data.get("data"), list)
+            and not is_clarification
+            and (data.get("data") or data.get("sql"))
+        ):
             artifact = record_artifact(
                 request.analysis_run_id,
                 tenant_value,
@@ -520,7 +528,14 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
         public_sub_results = []
         for sub_result in data.get("sub_results") or []:
             public_sub_result = dict(sub_result) if isinstance(sub_result, dict) else sub_result
-            if isinstance(sub_result, dict) and isinstance(sub_result.get("data"), list):
+            if (
+                isinstance(sub_result, dict)
+                and isinstance(sub_result.get("data"), list)
+                and not sub_result.get("error")
+                and not sub_result.get("clarification_required")
+                and not sub_result.get("skipped")
+                and (sub_result.get("data") or sub_result.get("sql"))
+            ):
                 artifact = record_artifact(
                     request.analysis_run_id,
                     tenant_value,
@@ -2045,6 +2060,41 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
                         sub_results = complex_result["sub_results"]
                         print(f"[Complex] 管线完成，返回 {len(sub_results)} 个子结果")
 
+                        if complex_result.get("clarification_required"):
+                            clarification = (
+                                complex_result.get("clarification_message")
+                                or "请补充查询所需的业务口径后再继续。"
+                            )
+                            total_complex_usage = merge_token_usage(
+                                request_token_usage,
+                                complex_result.get("token_usage") or {},
+                                *[(r.token_usage or {}) for r in sub_results],
+                            )
+                            total_complex_usage["user"] = user_bubble_tokens
+                            await emit_done(add_total_elapsed({
+                                "mode": "clarify",
+                                "title": "需要确认业务口径",
+                                "message": clarification,
+                                "sql": None,
+                                "data": None,
+                                "error": None,
+                                "chart_suggestion": None,
+                                "suggestions": [],
+                                "sub_results": [],
+                                "clarification_required": True,
+                                "context_resolution": {
+                                    "action": "clarify",
+                                    "clarification": clarification,
+                                    "inherited": [],
+                                    "overridden": [],
+                                    "fallback": False,
+                                },
+                                "thought_process": "",
+                                "real_usage": total_complex_usage.get("prompt", 0),
+                                "token_usage": total_complex_usage,
+                            }))
+                            return
+
                         confirmed_public_sources = await verify_and_publish_actual_sources(
                             [result.sql for result in sub_results if result.sql]
                         )
@@ -2360,16 +2410,30 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
 
             # ---- 处理 CLARIFY / CHAT 伪 SQL ----
             if pipeline_result["is_pseudo_sql"]:
+                pseudo_type = pipeline_result.get("pseudo_type") or "clarify"
+                is_clarification = pseudo_type == "clarify"
+                clarification = pipeline_result.get("pseudo_message") or "请补充查询所需的业务口径。"
                 final_usage = merge_token_usage(request_token_usage, pipeline_result.get("token_usage") or {})
                 final_usage["user"] = user_bubble_tokens
                 await emit_done(add_total_elapsed({
-                    "message": pipeline_result["pseudo_message"],
+                    "title": "需要确认业务口径" if is_clarification else "分析说明",
+                    "message": clarification,
                     "sql": None,
                     "data": [],
-                    "error": pipeline_result["error"],
+                    "error": None,
                     "chart_suggestion": None,
                     "suggestions": [],
                     "thought_process": pipeline_result["thought_process"],
+                    "clarification_required": is_clarification,
+                    **({
+                        "context_resolution": {
+                            "action": "clarify",
+                            "clarification": clarification,
+                            "inherited": [],
+                            "overridden": [],
+                            "fallback": False,
+                        },
+                    } if is_clarification else {}),
                     "real_usage": final_usage.get("prompt", 0),
                     "token_usage": final_usage,
                 }))

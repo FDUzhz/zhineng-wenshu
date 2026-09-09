@@ -47,6 +47,8 @@ def test_pipeline_clarify_intercept(mock_llm_client, mock_vanna):
     )
     result = _call_pipeline(mock_llm_client, mock_vanna, "查询流失会员")
     assert result["is_pseudo_sql"] is True
+    assert result["pseudo_type"] == "clarify"
+    assert result["error"] is None
     assert result["sql"] is None
     assert "流失会员" in result.get("pseudo_message", "")
 
@@ -58,6 +60,8 @@ def test_pipeline_chat_intercept(mock_llm_client, mock_vanna):
     )
     result = _call_pipeline(mock_llm_client, mock_vanna, "分析上面的数据")
     assert result["is_pseudo_sql"] is True
+    assert result["pseudo_type"] == "chat"
+    assert result["error"] is None
     assert result["sql"] is None
 
 

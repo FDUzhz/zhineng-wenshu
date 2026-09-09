@@ -188,6 +188,7 @@ export default function App() {
   const [isBatchTableImportVisible, setIsBatchTableImportVisible] = useState(false);
   const [batchTableImportText, setBatchTableImportText] = useState('');
   const assetRequestRef = useRef(null);
+  const assetImportInputRef = useRef(null);
   const kbImportInputRef = useRef(null);
   const [savedDataSources, setSavedDataSources] = useState([]);
   const [defaultDataSourceId, setDefaultDataSourceId] = useState('');
@@ -238,6 +239,7 @@ export default function App() {
   const [isTrainingAssets, setIsTrainingAssets] = useState(false);
   const [isAssetSchemaLoading, setIsAssetSchemaLoading] = useState(false);
   const [isExportingAssets, setIsExportingAssets] = useState(false);
+  const [isImportingAssets, setIsImportingAssets] = useState(false);
   const [isLoadingKB, setIsLoadingKB] = useState(false);
   const [isImportingKB, setIsImportingKB] = useState(false);
   const [isAddingKB, setIsAddingKB] = useState(false);
@@ -1127,7 +1129,7 @@ export default function App() {
 
   const generateSemanticCardsBatch = async () => {
     if (!selectedTables.length) return message.warning('请先勾选核心表');
-    if (selectedTables.length > 50) return message.warning('单次最多批量生成 50 张表');
+    if (selectedTables.length > 200) return message.warning('单次最多批量生成 200 张表');
     setIsBatchGeneratingSemanticCards(true);
     try {
       const res = await axios.post(`${API_BASE}/api/table_semantic_cards/generate_batch`, { tables: selectedTables });
@@ -1208,21 +1210,69 @@ export default function App() {
     setIsExportingAssets(true);
     try {
       const schemas = await fetchAssetSchemas(selectedTables);
-      const content = schemas
-        .map(item => `-- ${item.name}\n${item.ddl || '-- 未读取到结构定义'}`)
-        .join('\n\n');
-      const blob = new Blob([content], { type: 'text/sql;charset=utf-8' });
+      const tableMetadata = new Map(availableTables.map(item => [item.name, item]));
+      const bundle = {
+        format: 'chatdb-data-assets',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        assets: schemas.map(item => ({
+          name: item.name,
+          type: tableMetadata.get(item.name)?.type || 'table',
+          ddl: item.ddl || '',
+          semantic_card: item.semantic_card || tableMetadata.get(item.name)?.semantic_card || null,
+        })),
+      };
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `data_asset_schemas_${Date.now()}.sql`;
+      link.download = `data_assets_${Date.now()}.json`;
       link.click();
       URL.revokeObjectURL(url);
-      message.success(`已导出 ${schemas.length} 个数据资产结构`);
+      message.success(`已导出 ${schemas.length} 个数据资产（含 DDL 与业务语义）`);
     } catch (error) {
       message.error(error.response?.data?.detail || '导出失败');
     } finally {
       setIsExportingAssets(false);
+    }
+  };
+
+  const handleImportAssets = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setIsImportingAssets(true);
+    try {
+      const bundle = JSON.parse(await file.text());
+      if (bundle?.format !== 'chatdb-data-assets' || bundle?.version !== 1 || !Array.isArray(bundle?.assets)) {
+        throw new Error('文件不是受支持的数据资产包');
+      }
+      const res = await axios.post(`${API_BASE}/api/data_assets/import`, { assets: bundle.assets });
+      const tableRes = await axios.get(`${API_BASE}/api/tables`);
+      setAvailableTables(tableRes.data.tables || []);
+      setSelectedTables(tableRes.data.trained_tables || []);
+      setTrainedTables(tableRes.data.trained_tables || []);
+
+      const skipped = res.data.skipped || [];
+      const failed = res.data.failed || [];
+      if (skipped.length || failed.length) {
+        Modal.info({
+          title: `资产导入完成：成功 ${res.data.imported_count || 0}，跳过 ${skipped.length}，失败 ${failed.length}`,
+          content: (
+            <div style={{ maxHeight: 280, overflowY: 'auto' }}>
+              {skipped.map(item => <div key={`skip_${item.name}`}><strong>{item.name}</strong>：{item.reason}</div>)}
+              {failed.map(item => <div key={`fail_${item.name}`} style={{ color: '#cf1322' }}><strong>{item.name}</strong>：{item.reason}</div>)}
+            </div>
+          ),
+        });
+      } else {
+        message.success(`已导入 ${res.data.imported_count || 0} 个数据资产及业务语义`);
+      }
+    } catch (error) {
+      message.error(error.response?.data?.detail || error.message || '资产导入失败');
+    } finally {
+      setIsImportingAssets(false);
     }
   };
 
@@ -2095,25 +2145,6 @@ export default function App() {
             </Tag>
           )}
 
-          {savedLlms.length > 0 && (
-            <Tag color="purple" style={{ border: 'none', background: '#f9f0ff', color: '#722ed1', padding: '4px 10px', borderRadius: '6px', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <BulbOutlined />
-              {canSwitchLlm ? (
-                <Select
-                  value={effectiveLlmId}
-                  onChange={handleUserSwitchLlm}
-                  size="small"
-                  bordered={false}
-                  dropdownMatchSelectWidth={false}
-                  style={{ width: 'auto', minWidth: 100, marginLeft: -8, marginRight: -8 }}
-                  options={savedLlms.map(llm => ({ label: llm.name, value: llm.id }))}
-                />
-              ) : (
-                <span>{savedLlms.find(l => l.id === effectiveLlmId)?.name || "系统默认模型"}</span>
-              )}
-            </Tag>
-          )}
-
           <Dropdown menu={{ items: userMenuItems }} placement="bottomRight" trigger={['click']} arrow>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', padding: '4px 8px', borderRadius: 6, transition: 'background 0.3s' }} className="user-dropdown">
               <div style={{ width: 34, height: 34, borderRadius: '50%', background: 'linear-gradient(135deg, #1677ff 0%, #0958d9 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', boxShadow: '0 2px 8px rgba(22,119,255,0.2)' }}>
@@ -2165,6 +2196,9 @@ export default function App() {
               canViewSql={checkPermission('view_sql')}
               canEditSql={checkPermission('edit_sql')}
               myLlmId={effectiveLlmId}
+              savedLlms={savedLlms}
+              canSwitchLlm={canSwitchLlm}
+              onLlmChange={handleUserSwitchLlm}
               currentUser={currentUser}
               onUpdateSessionTitle={updateSessionTitle}
             /></WorkspaceErrorBoundary>
@@ -2668,7 +2702,9 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ color: '#888' }}>已选中 {selectedTables?.length || 0} 张核心表</span>
             <Space>
-              <Button icon={<DownloadOutlined />} loading={isExportingAssets} disabled={!selectedTables?.length} onClick={handleExportSelectedAssets}>导出勾选资产结构</Button>
+              <input ref={assetImportInputRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={handleImportAssets} />
+              <Button icon={<UploadOutlined />} loading={isImportingAssets} disabled={isTrainingAssets} onClick={() => assetImportInputRef.current?.click()}>导入资产</Button>
+              <Button icon={<DownloadOutlined />} loading={isExportingAssets} disabled={!selectedTables?.length} onClick={handleExportSelectedAssets}>导出勾选资产</Button>
               <Button
                 icon={<BulbOutlined />}
                 loading={isBatchGeneratingSemanticCards}

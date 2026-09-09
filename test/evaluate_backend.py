@@ -48,13 +48,13 @@ PARAMETRIC_CASES_PATH = ROOT / "evaluation_parametric_cases.json"
 TEST_PARAMS_PATH = ROOT / "test_params.json"
 OUTPUT_EXCEL = ROOT / "evaluation_report.xlsx"
 
-DB_ID = os.getenv("EVAL_DB_ID", "clickhouse: fengling20191112")
+DB_ID = os.getenv("EVAL_DB_ID", "clickhouse: BI_2285")
 LLM_ID = os.getenv("EVAL_LLM_ID", "")
-TENANT_ID = os.getenv("EVAL_TENANT_ID", "42")
+TENANT_ID = os.getenv("EVAL_TENANT_ID", "868")
 CUSTOMER_ID = normalize_customer_id(os.getenv("EVAL_CUSTOMER_ID", TENANT_ID))
 
-EVAL_USERNAME = os.getenv("EVAL_USERNAME", "admin42")
-EVAL_PASSWORD = os.getenv("EVAL_PASSWORD", "admin42")
+EVAL_USERNAME = os.getenv("EVAL_USERNAME", "admin868")
+EVAL_PASSWORD = os.getenv("EVAL_PASSWORD", "admin868")
 
 
 def build_auth_headers(session: requests.Session) -> dict[str, str]:
@@ -504,12 +504,21 @@ def evaluate_case(
         if gt_error_status != "ok":
             e2e_verdict = gt_error_status
         elif status != "ok":
-            if "CLARIFY:" in final_ai_str or "触发 AI 拦截与反问" in final_ai_str:
+            is_clarification = bool(
+                raw_data.get("clarification_required")
+                or (raw_data.get("context_resolution") or {}).get("action") == "clarify"
+                or "CLARIFY:" in final_ai_str
+                or "触发 AI 拦截与反问" in final_ai_str
+            )
+            if is_clarification:
                 e2e_verdict = "AI反问"
-            elif generated_sql == "无 SQL 输出":
-                e2e_verdict = "AI无SQL输出"
             else:
                 e2e_verdict = status
+        elif generated_sql == "无 SQL 输出":
+            # A successful result without SQL usually means the evaluation
+            # account lacks view_sql permission. Do not send an empty query to
+            # the SQL judge as though that were the model's actual output.
+            e2e_verdict = "AI无SQL输出"
         elif _has_rag_coverage_gap(prompt_diagnostics_payload):
             e2e_verdict = "RAG召回缺表"
         else:
@@ -735,6 +744,10 @@ def summarize_results(results: list[dict]) -> dict[str, int]:
         "rag_missing": sum(1 for item in results if item.get("端到端结论") == "RAG召回缺表"),
         "ai_clarify": sum(1 for item in results if item.get("端到端结论") == "AI反问"),
         "ai_no_sql": sum(1 for item in results if item.get("端到端结论") == "AI无SQL输出"),
+        "ai_failed": sum(
+            1 for item in results
+            if str(item.get("端到端结论") or "").startswith("AI失败")
+        ),
     }
 
 
@@ -837,7 +850,8 @@ def run_quick_evaluation(
         "🔎 根因诊断: "
         f"RAG召回缺表 {summary['rag_missing']} | "
         f"AI反问 {summary['ai_clarify']} | "
-        f"AI无SQL输出 {summary['ai_no_sql']}"
+        f"AI无SQL输出 {summary['ai_no_sql']} | "
+        f"AI执行失败 {summary['ai_failed']}"
     )
 
 

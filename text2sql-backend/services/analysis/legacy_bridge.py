@@ -343,10 +343,19 @@ def persist_pipeline_event(
                     step.status = "RUNNING"
                     step.started_at = step.started_at or now
                 else:
-                    step.status = "FAILED" if payload.get("status") == "error" else "COMPLETED"
+                    event_status = payload.get("status")
+                    step.status = (
+                        "FAILED" if event_status == "error"
+                        else "SKIPPED" if event_status in {"clarification", "skipped"}
+                        else "COMPLETED"
+                    )
                     step.started_at = step.started_at or now
                     step.finished_at = now
-                    step.safe_error_message = payload.get("error")
+                    step.safe_error_message = (
+                        payload.get("error")
+                        or payload.get("clarification_message")
+                        or payload.get("skip_reason")
+                    )
                     step.execution_spec = {
                         **(step.execution_spec or {}),
                         "row_count": payload.get("row_count", len(payload.get("data") or [])),

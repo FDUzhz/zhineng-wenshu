@@ -17,7 +17,7 @@
  */
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Input, Button, Spin, Modal, Checkbox,
-  Divider, message, Tag, Space, Tooltip, Progress, Tabs } from 'antd';
+  Divider, message, Tag, Space, Tooltip, Progress, Tabs, Select } from 'antd';
 import {
   UserOutlined, RobotOutlined, SendOutlined, EditOutlined, SyncOutlined, BookOutlined,
   ReloadOutlined, SaveOutlined, BulbOutlined, StopOutlined, VerifiedOutlined,
@@ -885,6 +885,9 @@ const InFlightAnalysis = ({ stream, onOpenValidation, onOpenSource }) => {
  * @param {boolean}         canViewSql      - 是否有权查看 SQL
  * @param {boolean}         canEditSql      - 是否有权编辑并重新执行 SQL
  * @param {string}          myLlmId         - 当前使用的 LLM 配置 ID
+ * @param {Array}           savedLlms       - 可用于本轮问答的 LLM 配置
+ * @param {boolean}         canSwitchLlm    - 是否允许用户逐次切换模型
+ * @param {Function}        onLlmChange     - 更新本轮所选模型
  * @param {Object}          currentUser     - 当前登录用户信息
  */
 export default function MainWorkspace({
@@ -900,6 +903,9 @@ export default function MainWorkspace({
   canViewSql,
   canEditSql,
   myLlmId,
+  savedLlms = [],
+  canSwitchLlm = false,
+  onLlmChange,
   currentUser,
   onUpdateSessionTitle
 }) {
@@ -1667,8 +1673,12 @@ export default function MainWorkspace({
                 context_resolution,
                 result_analysis,
                 performance,
-                error
+                error,
+                clarification_required: clarificationRequired
               } = data;
+              const requiresClarification = Boolean(
+                clarificationRequired || context_resolution?.action === 'clarify'
+              );
 
               const finalSystemMessage = {
                 id: streamMessageId,
@@ -1692,7 +1702,7 @@ export default function MainWorkspace({
                 context_resolution: context_resolution || null,
                 token_usage: token_usage || null,
                 result_analysis: result_analysis || null,
-                clarification_required: context_resolution?.action === 'clarify',
+                clarification_required: requiresClarification,
                 evidence_summary: data.evidence_summary || currentAnalysis.dataReady?.evidence_summary,
                 tokens: token_usage?.ai,
                 sub_results: (sub_results || []).map((sub) => ({
@@ -1710,7 +1720,7 @@ export default function MainWorkspace({
                 adaptive_results: adaptive_results || currentAnalysis.adaptiveResults || [],
                 analysis_plan: currentAnalysis.analysisPlan,
                 analysis_run_id: currentAnalysis.runId,
-                analysis_sources: currentAnalysis.sources,
+                analysis_sources: requiresClarification ? [] : currentAnalysis.sources,
                 sql_draft: currentAnalysis.sqlDraft,
                 artifact_refs: artifact_refs || [],
                 query_tasks: currentQueryTasks,
@@ -2544,6 +2554,14 @@ export default function MainWorkspace({
               .filter(sub => String(sub.sql_generation_prompt || '').trim())
               .map(sub => `【${sub.title || `子任务 ${sub.id}`}】\n${sub.sql_generation_prompt}`)
               .join('\n\n');
+            const hasQueryResult = Boolean(
+              String(item.sql || '').trim()
+              || item.artifact_refs?.length
+              || (Array.isArray(item.data) && item.data.length > 0)
+            );
+            const hasConclusion = Boolean(String(item.message || '').trim())
+              && !item.clarification_required
+              && item.context_resolution?.action !== 'clarify';
             const hasElapsedTime = item.total_elapsed_time !== undefined && item.total_elapsed_time !== null;
             return (
               <div key={item.id || index} id={`msg-${item.id}`} className={`message-wrapper ${item.role}`} style={{ display: 'flex', marginBottom: '24px', flexDirection: item.role === 'user' ? 'row-reverse' : 'row' }}>
@@ -2610,7 +2628,11 @@ export default function MainWorkspace({
                       )
                     ) : (
                       <div className="markdown-body" style={{ fontSize: '15px', lineHeight: '1.6', color: '#333' }}>
-                        {!isAnalysisMessage || !analysisIsTerminal ? <Markdown>{item.message || item.content}</Markdown> : <div style={{ fontWeight: 600, color: '#1d2939' }}>{item.title || '分析已完成'}</div>}
+                        {item.clarification_required
+                          ? <div style={{ fontWeight: 600, color: '#1d2939' }}>{item.title || '需要确认业务口径'}</div>
+                          : !isAnalysisMessage || !analysisIsTerminal
+                            ? <Markdown>{item.message || item.content}</Markdown>
+                            : <div style={{ fontWeight: 600, color: '#1d2939' }}>{item.title || '分析已完成'}</div>}
                         {item.analysis_status === 'RECOVERY_REQUIRED' && (
                           <RecoveryRequiredCard
                             loading={item.resume_loading}
@@ -2695,7 +2717,7 @@ export default function MainWorkspace({
                     </div>
                   )}
 
-                  {(item.sql || Array.isArray(item.data)) && (
+                  {hasQueryResult && (
                     <section id={item.artifact_refs?.[0]?.id ? `artifact-${item.artifact_refs[0].id}` : undefined} style={{ marginTop: '12px', width: '100%', scrollMarginTop: 20, border: '1px solid #d9e2f2', borderRadius: 12, padding: 12, background: '#fff' }}>
                       <StepHeading number="②" label="查询结果" />
                       <ResultPanel
@@ -2730,7 +2752,7 @@ export default function MainWorkspace({
                     </section>
                   )}
 
-                  {isAnalysisMessage && analysisIsTerminal && item.message && (
+                  {isAnalysisMessage && analysisIsTerminal && hasConclusion && (
                     <section style={{ marginTop: 12, width: '100%', padding: '14px 16px', border: '1px solid #b7eb8f', background: '#f6ffed', borderRadius: 12 }}>
                       <StepHeading number="③" label="结论与解读" color="#237804" gradient="linear-gradient(135deg, #52c41a 0%, #389e0d 100%)" style={{ marginBottom: 6 }} />
                       <div className="markdown-body" style={{ color: '#1d2939', fontSize: 14, lineHeight: 1.7 }}><Markdown>{item.message}</Markdown></div>
@@ -2830,7 +2852,7 @@ export default function MainWorkspace({
                   )}
 
                   {/* 复杂问题多子结果渲染 */}
-                  {(item.mode === 'complex' || item.sub_results?.length > 0) && (
+                  {item.sub_results?.length > 0 && (
                     <div style={{ marginTop: '16px', width: '100%', overflow: 'hidden' }}>
                       <div style={{ marginBottom: 8, fontSize: 13, color: '#888' }}>
                         📊 多维度分析结果（共 {item.sub_results.length} 个维度）
@@ -2957,37 +2979,33 @@ export default function MainWorkspace({
                     <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
                       {item.mode === 'complex' ? (
                         <>
-                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                          {messageMatchedRules.length > 0 && <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                             <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
                             <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '140px', overflowY: 'auto' }}>
-                              {messageMatchedRules.length > 0
-                                ? messageMatchedRules.join('\n')
-                                : '本次各子任务均未命中业务规则'}
+                              {messageMatchedRules.join('\n')}
                             </div>
-                          </div>
-                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                          </div>}
+                          {String(messageSqlPrompt || '').trim() && <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                             <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
                             <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '220px', overflowY: 'auto' }}>
-                              {messageSqlPrompt || '本次各子任务均无 SQL 生成 Prompt'}
+                              {messageSqlPrompt}
                             </div>
-                          </div>
+                          </div>}
                         </>
                       ) : (
                         <>
-                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                          {messageMatchedRules.length > 0 && <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                             <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>命中规则</div>
                             <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '140px', overflowY: 'auto' }}>
-                              {Array.isArray(item.matched_rules) && item.matched_rules.length > 0
-                                ? item.matched_rules.join('\n')
-                                : '本次未命中业务规则'}
+                              {messageMatchedRules.join('\n')}
                             </div>
-                          </div>
-                          <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
+                          </div>}
+                          {String(item.sql_generation_prompt || '').trim() && <div style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '10px 12px', background: '#fafafa' }}>
                             <div style={{ fontSize: '12px', color: '#666', marginBottom: '6px' }}>发送给 SQL 生成模型的 Prompt</div>
                             <div style={{ fontSize: '12px', color: '#333', lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '220px', overflowY: 'auto' }}>
-                              {item.sql_generation_prompt || '本次无 SQL 生成 Prompt'}
+                              {item.sql_generation_prompt}
                             </div>
-                          </div>
+                          </div>}
                         </>
                       )}
 
@@ -3213,7 +3231,23 @@ export default function MainWorkspace({
             </div>
 
             {/* 右侧：发送/停止按钮 */}
-            <div style={{ display: 'flex', gap: '12px' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              {savedLlms.length > 0 && (
+                <Tooltip title={canSwitchLlm ? '选择本次问答使用的模型' : '当前账号使用系统默认模型'}>
+                  <Select
+                    value={myLlmId || undefined}
+                    onChange={onLlmChange}
+                    disabled={!canSwitchLlm || currentLoading}
+                    size="small"
+                    popupMatchSelectWidth={false}
+                    style={{ minWidth: 132 }}
+                    options={savedLlms.map(llm => ({
+                      label: llm.name || llm.model,
+                      value: llm.id,
+                    }))}
+                  />
+                </Tooltip>
+              )}
               {currentLoading ? (
                 <Button
                   danger

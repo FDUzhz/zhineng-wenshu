@@ -69,6 +69,19 @@ class SemanticCardUpdateRequest(BaseModel):
     joins: list[str] = Field(default_factory=list)
 
 
+class DataAssetImportItem(BaseModel):
+    """One exported data asset to restore into the active datasource."""
+    name: str
+    type: Optional[str] = None
+    ddl: Optional[str] = None
+    semantic_card: Optional[dict] = None
+
+
+class DataAssetImportRequest(BaseModel):
+    """Portable asset bundle; physical objects are validated before import."""
+    assets: list[DataAssetImportItem]
+
+
 class DocRequest(BaseModel):
     """业务规则文档录入请求。
 
@@ -454,6 +467,10 @@ class SubTaskResult(BaseModel):
     data: Optional[list] = None
     chart_suggestion: Optional[str] = None
     error: Optional[str] = None
+    clarification_required: bool = False
+    clarification_message: Optional[str] = None
+    skipped: bool = False
+    skip_reason: Optional[str] = None
     elapsed_time: Optional[float] = None
     token_usage: Optional[dict] = None
     timings: Optional[list] = None

@@ -1011,6 +1011,37 @@ class ComplexQueryEngine:
         thought_process = pipeline_result.get("thought_process", "")
 
         # 构建标准化的子结果
+        if pipeline_result.get("is_pseudo_sql"):
+            pseudo_type = pipeline_result.get("pseudo_type") or "clarify"
+            pseudo_message = pipeline_result.get("pseudo_message") or "请补充查询所需的业务口径。"
+            if pseudo_type == "clarify":
+                return {
+                    "id": sub_task["id"],
+                    "query": query,
+                    "title": title,
+                    "dependencies": sub_task.get("dependencies"),
+                    "execution": sub_task.get("execution"),
+                    "post_process": sub_task.get("post_process"),
+                    "sql": None,
+                    "data": [],
+                    "chart_suggestion": "text_only",
+                    "error": None,
+                    "clarification_required": True,
+                    "clarification_message": pseudo_message,
+                    "elapsed_time": elapsed,
+                    "thought_process": thought_process,
+                    "token_usage": pipeline_result.get("token_usage") or {},
+                    "timings": pipeline_result.get("timings") or [],
+                    "sql_generation_prompt": task_prompt,
+                    "matched_rules": top_rules,
+                }
+            # CHAT is meaningful only as a top-level response. A SQL subtask
+            # cannot satisfy its contract with conversational text.
+            pipeline_result = {
+                **pipeline_result,
+                "error": pseudo_message or "子任务未生成可执行 SQL",
+            }
+
         if pipeline_result["error"]:
             return {
                 "id": sub_task["id"],
@@ -1065,6 +1096,30 @@ class ComplexQueryEngine:
             "chart_suggestion": "text_only",
             "error": error,
             "elapsed_time": round(max(0.0, elapsed_time), 4),
+            "thought_process": "",
+            "token_usage": {},
+            "timings": [],
+            "sql_generation_prompt": "",
+            "matched_rules": [],
+        }
+
+    @staticmethod
+    def _skipped_sub_task_result(sub_task: dict, reason: str) -> dict:
+        """Close a dependent step without presenting it as an execution failure."""
+        return {
+            "id": sub_task["id"],
+            "query": sub_task.get("query", ""),
+            "title": sub_task.get("title", ""),
+            "dependencies": sub_task.get("dependencies") or [],
+            "execution": sub_task.get("execution") or "sql",
+            "post_process": sub_task.get("post_process"),
+            "sql": None,
+            "data": [],
+            "chart_suggestion": "text_only",
+            "error": None,
+            "skipped": True,
+            "skip_reason": reason,
+            "elapsed_time": 0.0,
             "thought_process": "",
             "token_usage": {},
             "timings": [],
@@ -1360,7 +1415,15 @@ class ComplexQueryEngine:
             completed[result["id"]] = result
             sub_title = result.get("title", "")
             artifact_ref = None
-            if result.get("error"):
+            if result.get("clarification_required"):
+                _p("subtask_done", f"子任务「{sub_title}」需要补充业务口径", {
+                    "subtask_id": result["id"], "status": "clarification",
+                })
+            elif result.get("skipped"):
+                _p("subtask_done", f"子任务「{sub_title}」已等待用户补充信息", {
+                    "subtask_id": result["id"], "status": "skipped",
+                })
+            elif result.get("error"):
                 _p("subtask_done", f"子任务「{sub_title}」未完成：{result['error']}", {
                     "subtask_id": result["id"], "status": "error",
                 })
@@ -1639,6 +1702,17 @@ class ComplexQueryEngine:
                 if global_timeout_reason:
                     break
 
+            clarification_result = next(
+                (item for item in completed.values() if item.get("clarification_required")),
+                None,
+            )
+            if clarification_result:
+                reason = "等待用户补充业务口径后再执行"
+                for task in sub_tasks:
+                    if task["id"] not in completed:
+                        emit_subtask_result(self._skipped_sub_task_result(task, reason))
+                break
+
             for t in derived_tasks:
                 if _should_stop():
                     raise ExecutionCancelledError("分析已由用户中断")
@@ -1693,6 +1767,14 @@ class ComplexQueryEngine:
             "sub_results": [SubTaskResult(**r) for r in all_results],
             "total_elapsed_time": round(total_elapsed, 4),
             "partial": any(bool(result.get("error")) for result in all_results),
+            "clarification_required": any(
+                bool(result.get("clarification_required")) for result in all_results
+            ),
+            "clarification_message": next((
+                result.get("clarification_message")
+                for result in all_results
+                if result.get("clarification_required") and result.get("clarification_message")
+            ), None),
             "timeout_reason": global_timeout_reason,
             "plan_reason": plan_reason,
             "token_usage": self.token_usage,
@@ -1708,10 +1790,18 @@ class ComplexQueryEngine:
             "query": result.get("query") or "",
             "dependencies": result.get("dependencies") or [],
             "execution": result.get("execution") or "sql",
-            "status": "error" if result.get("error") else "done",
+            "status": (
+                "clarification" if result.get("clarification_required")
+                else "skipped" if result.get("skipped")
+                else "error" if result.get("error")
+                else "done"
+            ),
             # Database exceptions can contain physical identifiers.  Keep the
             # stream useful without exposing those implementation details.
             "error": "该分析步骤未完成。" if result.get("error") else None,
+            "clarification_required": bool(result.get("clarification_required")),
+            "clarification_message": result.get("clarification_message"),
+            "skip_reason": result.get("skip_reason"),
             "data_preview": data[:20],
             "row_count": len(data),
             "elapsed_time": result.get("elapsed_time"),

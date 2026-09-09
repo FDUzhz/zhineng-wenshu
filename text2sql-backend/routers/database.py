@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from schemas.payloads import (
     DBConnectRequest, TrainTablesRequest, DataSourceSwitchRequest, SystemSettingsRequest,
     SemanticCardGenerateRequest, SemanticCardBatchGenerateRequest, SemanticCardUpdateRequest,
+    DataAssetImportRequest,
 )
 from core.state import app_state
 from core.vanna_custom import CustomizedVanna
@@ -1026,8 +1027,8 @@ async def generate_table_semantic_cards_batch(
             tables.append(table_name)
     if not tables:
         raise HTTPException(status_code=400, detail="请选择要生成语义卡片的表")
-    if len(tables) > 50:
-        raise HTTPException(status_code=400, detail="单次最多批量生成 50 张表")
+    if len(tables) > 200:
+        raise HTTPException(status_code=400, detail="单次最多批量生成 200 张表")
 
     settings = _tenant_effective_settings(db, tenant)
     regenerate_existing = bool(settings.get("semantic_card_batch_regenerate_existing", False))
@@ -1239,7 +1240,11 @@ async def get_database_tables(
 
 
 @router.post("/api/table_schemas")
-async def get_table_schemas(req: TrainTablesRequest, current_user: dict = Depends(get_current_user)):
+async def get_table_schemas(
+    req: TrainTablesRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     获取指定表或视图的结构定义。
 
@@ -1247,11 +1252,24 @@ async def get_table_schemas(req: TrainTablesRequest, current_user: dict = Depend
     """
     tenant_id = current_user["tenant_id"]
     try:
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        _require_asset_permission(current_user, db, tenant)
         tenant_vn = app_state.get_vn(tenant_id)
         ddl_map = await asyncio.to_thread(_build_table_ddl_map, tenant_vn, req.tables, tenant_id)
+        source_id = _active_source_id(tenant)
+        cards = db.query(TableSemanticCard).filter(
+            TableSemanticCard.tenant_id == tenant_id,
+            TableSemanticCard.data_source_id == source_id,
+            TableSemanticCard.table_name.in_(req.tables),
+        ).all()
+        cards_by_name = {item.table_name.lower(): _serialize_semantic_card(item) for item in cards}
         return {
             "schemas": [
-                {"name": table_name, "ddl": ddl_map.get(table_name, "")}
+                {
+                    "name": table_name,
+                    "ddl": ddl_map.get(table_name, ""),
+                    "semantic_card": cards_by_name.get(table_name.lower()),
+                }
                 for table_name in req.tables
             ]
         }
@@ -1259,6 +1277,95 @@ async def get_table_schemas(req: TrainTablesRequest, current_user: dict = Depend
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取表结构失败: {str(e)}")
+
+
+@router.post("/api/data_assets/import")
+async def import_data_assets(
+    req: DataAssetImportRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Restore exported DDL selections and semantic cards for existing objects only."""
+    tenant_id = current_user["tenant_id"]
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在，请重新登录")
+    _require_asset_permission(current_user, db, tenant)
+
+    if not req.assets:
+        raise HTTPException(status_code=400, detail="导入文件中没有数据资产")
+    if len(req.assets) > 500:
+        raise HTTPException(status_code=400, detail="单次最多导入 500 个数据资产")
+
+    unique_assets = []
+    seen = set()
+    for asset in req.assets:
+        name = str(asset.name or "").strip()
+        if not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise HTTPException(status_code=400, detail=f"资产名称不合法：{name or '(空)'}")
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            unique_assets.append(asset)
+
+    tenant_vn = app_state.get_vn(tenant_id)
+    requested_names = [str(asset.name).strip() for asset in unique_assets]
+    ddl_map = await asyncio.to_thread(_build_table_ddl_map, tenant_vn, requested_names, tenant_id)
+    source_id = _active_source_id(tenant)
+    existing_cards = {
+        item.table_name.lower(): item.card_json
+        for item in db.query(TableSemanticCard).filter(
+            TableSemanticCard.tenant_id == tenant_id,
+            TableSemanticCard.data_source_id == source_id,
+        ).all()
+    }
+    imported = []
+    skipped = []
+    failed = []
+    index_updated = False
+
+    for asset in unique_assets:
+        table_name = str(asset.name).strip()
+        ddl = ddl_map.get(table_name, "")
+        # The destination database is authoritative. Exported DDL is metadata
+        # only; a missing physical table/view must never be introduced into RAG.
+        if not ddl_has_columns(ddl, tenant_vn.config.get("dialect", "")):
+            skipped.append({"name": table_name, "reason": "当前数据库中不存在同名表或视图"})
+            continue
+
+        card = normalize_semantic_card(asset.semantic_card, table_name=table_name)
+        has_card = any(card.get(field) for field in (
+            "business_name", "description", "grain", "aliases", "use_cases",
+            "exclusions", "metrics", "dimensions", "joins",
+        ))
+        try:
+            if has_card:
+                _upsert_semantic_card_record(
+                    db, tenant_id, source_id, table_name, card,
+                    generated_by="import",
+                )
+            effective_card = card if has_card else existing_cards.get(table_name.lower())
+            await asyncio.to_thread(
+                _replace_table_ddl,
+                tenant_vn,
+                table_name,
+                enrich_ddl_with_semantic_card(ddl, effective_card),
+            )
+            imported.append({"name": table_name, "semantic_card": card if has_card else None})
+            index_updated = True
+        except Exception as exc:
+            failed.append({"name": table_name, "reason": str(exc)[:300]})
+
+    if index_updated:
+        bump_rag_knowledge_revision()
+    return {
+        "status": "success" if not failed else ("partial_success" if imported else "failed"),
+        "imported_count": len(imported),
+        "skipped_count": len(skipped),
+        "failed_count": len(failed),
+        "imported": imported,
+        "skipped": skipped,
+        "failed": failed,
+    }
 
 
 # ---- 表结构训练 ----

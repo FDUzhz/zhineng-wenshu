@@ -47,9 +47,10 @@ SQL_GENERATION_SYSTEM_PROMPT = """你是企业数据库的 SQL 生成引擎。�
 1. 包含查询、统计、计算、分布、排名或对比的问题应优先生成 SQL。
 2. 只有用户明确要求根据已有结果写报告或深度分析时，才可输出 `SELECT 'CHAT: ...'`。
 3. 能从 Schema 推导的词义直接生成 SQL，不要反问。
-4. 只有问题包含流失、活跃、沉睡、高价值等抽象业务指标，且业务规则没有定义公式时，输出 `SELECT 'CLARIFY: ...'`。
-5. TENANT 企业规则的优先级高于 GLOBAL 全局规则。
+4. 核心指标没有公式、存在多个互不兼容的常见口径（如“转化率”的分子/分母不明确），且业务规则无法唯一确定时，输出 `SELECT 'CLARIFY: ...'`。
+5. 用户要求的核心维度在已提供 Schema 和已确认关联中均找不到时，输出 `SELECT 'CLARIFY: ...'`；不得把 `UserType`、`Status`、`Category`、`Level` 等泛化字段擅自解释成业务维度。
 6. 高复杂指标的参考规则明确要求时间范围，而用户完全未给出时间时，可输出 `SELECT 'CLARIFY: ...'`。
+7. TENANT 企业规则的优先级高于 GLOBAL 全局规则。
 
 【输出与安全约束】
 1. 先在内部判断业务口径、字段、关联和时间范围；不输出思考过程、解释或 Markdown。
@@ -1285,6 +1286,7 @@ def run_sql_generation_pipeline(
                 "estimated": bool,  # provider 未返回 usage 时是否使用 tiktoken 估算
             },
             "is_pseudo_sql": bool,
+            "pseudo_type": "clarify" | "chat" | "error" | None,
             "pseudo_message": str | None,
         }
     """
@@ -1527,6 +1529,7 @@ def run_sql_generation_pipeline(
                     "error": error_msg,
                     "token_usage": token_usage.copy(),
                     "is_pseudo_sql": False,
+                    "pseudo_type": "error",
                     "pseudo_message": None,
                     "timings": timings,
                 }
@@ -1540,9 +1543,10 @@ def run_sql_generation_pipeline(
                 "data": [],
                 "chart_suggestion": "text_only",
                 "thought_process": thought_process,
-                "error": f"触发 AI 拦截与反问: {pseudo_msg}",
+                "error": None,
                 "token_usage": token_usage.copy(),
                 "is_pseudo_sql": True,
+                "pseudo_type": "chat" if is_chat else "clarify",
                 "pseudo_message": pseudo_msg,
                 "timings": timings,
             }
@@ -1876,6 +1880,7 @@ def run_sql_generation_pipeline(
             "error": last_failure_reason or f"所有 {max_rounds} 轮均失败",
             "token_usage": token_usage.copy(),
             "is_pseudo_sql": False,
+            "pseudo_type": None,
             "pseudo_message": None,
             "timings": timings,
         }
@@ -1904,6 +1909,7 @@ def run_sql_generation_pipeline(
         "error": None,
         "token_usage": token_usage.copy(),
         "is_pseudo_sql": False,
+        "pseudo_type": None,
         "pseudo_message": None,
         "timings": timings,
     }

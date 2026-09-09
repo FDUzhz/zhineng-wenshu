@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 from collections import Counter
@@ -42,29 +43,53 @@ def bind_sql_params(
 
 
 def parse_sse_ask_response(response_text: str) -> dict[str, Any]:
-    """Parse SSE body from POST /api/ask and return the final done payload."""
+    """Parse legacy and v2 SSE bodies and return the terminal result payload."""
     last_done: dict[str, Any] | None = None
     last_error: str | None = None
 
-    for line in response_text.splitlines():
-        if not line.startswith("data: "):
+    # An SSE event may contain multiple ``data:`` lines. Parsing complete
+    # event blocks also avoids treating an activity event as terminal output.
+    for block in re.split(r"\r?\n\r?\n", response_text):
+        data_lines = [
+            line[5:].lstrip(" ")
+            for line in block.splitlines()
+            if line.startswith("data:")
+        ]
+        if not data_lines:
             continue
         try:
-            event = json.loads(line[6:])
+            event = json.loads("\n".join(data_lines))
         except json.JSONDecodeError:
             continue
+        if not isinstance(event, dict):
+            continue
 
+        # Legacy protocol: {"type": "done", "data": {...}}
         event_type = event.get("type")
         if event_type == "done":
             last_done = event.get("data") or {}
         elif event_type == "error":
             last_error = event.get("msg") or "后端执行错误"
 
+        # SSE v2 protocol:
+        # {"kind": "terminal", "data": {"status": ..., "result": ...}}
+        if event.get("kind") == "terminal":
+            terminal = event.get("data") or {}
+            if not isinstance(terminal, dict):
+                last_error = "SSE terminal 事件格式错误"
+                continue
+            if terminal.get("status") == "completed":
+                result = terminal.get("result")
+                last_done = result if isinstance(result, dict) else {}
+                last_error = None
+            else:
+                last_error = terminal.get("message") or "后端执行错误"
+
     if last_done is not None:
         return last_done
     if last_error:
         return {"error": last_error}
-    return {"error": "未收到 SSE done 事件"}
+    return {"error": "未收到 SSE terminal/done 事件"}
 
 
 def ask_database(
@@ -107,10 +132,14 @@ def ask_database(
             pass
         return {"error": f"HTTP {response.status_code}: {detail}"}, time.time() - start
 
+    # Network chunks do not necessarily align with UTF-8 character or SSE
+    # event boundaries. Use one incremental decoder for the whole response.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     chunks: list[str] = []
     for chunk in response.iter_content(chunk_size=None):
         if chunk:
-            chunks.append(chunk.decode("utf-8", errors="ignore"))
+            chunks.append(decoder.decode(chunk))
+    chunks.append(decoder.decode(b"", final=True))
     elapsed = time.time() - start
     return parse_sse_ask_response("".join(chunks)), elapsed
 
@@ -289,7 +318,7 @@ def ask_result_status(
             return "AI失败(复杂模式无数据)"
 
     if not has_data and not (flattened.get("sql") or "").strip():
-        return "AI失败"
+        return "AI无SQL输出"
 
     return "ok"
 

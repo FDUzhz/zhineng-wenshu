@@ -327,6 +327,38 @@ CREATE TABLE three (id INT);"""
     assert captured["ddl"].count("CREATE TABLE") == 2
 
 
+def test_subtask_converts_pipeline_clarify_to_structured_state(monkeypatch):
+    tenant_vn = MagicMock()
+    tenant_vn.ddl_collection = None
+    tenant_vn.get_related_ddl.return_value = "CREATE TABLE activity (id INT);"
+    tenant_vn.get_related_documentation.return_value = []
+    engine = _make_engine(settings={"rag_ddl_top_k": 1, "timeout": 30})
+    engine.tenant_vn = tenant_vn
+    engine._ddl_corpus_cache = []
+    engine._keyword_docs_cache = []
+
+    monkeypatch.setattr("routers.complex_engine.run_sql_generation_pipeline", lambda **_: {
+        "sql": None,
+        "data": [],
+        "chart_suggestion": "text_only",
+        "thought_process": "",
+        "error": None,
+        "is_pseudo_sql": True,
+        "pseudo_type": "clarify",
+        "pseudo_message": "请明确转化口径。",
+        "token_usage": {},
+        "timings": [],
+    })
+
+    result = engine.execute_single_sub_task({
+        "id": 1, "title": "转化率", "query": "查询转化率", "dependencies": [], "execution": "sql",
+    })
+
+    assert result["clarification_required"] is True
+    assert result["clarification_message"] == "请明确转化口径。"
+    assert result["error"] is None
+
+
 def _make_engine(settings=None):
     """构造一个最小化的 ComplexQueryEngine 实例用于调度测试。"""
     return ComplexQueryEngine(
@@ -541,3 +573,36 @@ def test_run_splits_multi_flow_fallback_before_simple_check(monkeypatch):
         "以渠道商为维度统计入库数量",
         "以渠道商为维度统计出库数量",
     }
+
+
+def test_complex_run_propagates_clarification_and_skips_dependents(monkeypatch):
+    """A SQL CLARIFY response is a user-input state, not a failed query."""
+    engine = _make_engine(settings={"analysis_max_runtime_sec": 10})
+    tasks = [
+        {"id": 1, "title": "查询转化明细", "query": "查询转化明细", "dependencies": [], "execution": "sql"},
+        {"id": 2, "title": "计算转化率", "query": "计算转化率", "dependencies": [1], "execution": "derived"},
+    ]
+    monkeypatch.setattr(engine, "decompose", lambda *_: tasks)
+
+    def request_clarification(task, *_, **__):
+        return {
+            "id": task["id"], "query": task["query"], "title": task["title"],
+            "dependencies": [], "execution": "sql", "sql": None, "data": [],
+            "chart_suggestion": "text_only", "error": None,
+            "clarification_required": True,
+            "clarification_message": "请明确实际转化比例的分子和分母。",
+            "elapsed_time": 0.01, "token_usage": {}, "timings": [],
+            "thought_process": "", "sql_generation_prompt": "prompt", "matched_rules": [],
+        }
+
+    monkeypatch.setattr(engine, "execute_single_sub_task", request_clarification)
+
+    result = engine.run("按会员等级计算活动实际转化比例")
+
+    assert result["clarification_required"] is True
+    assert result["clarification_message"] == "请明确实际转化比例的分子和分母。"
+    by_id = {item.id: item for item in result["sub_results"]}
+    assert by_id[1].clarification_required is True
+    assert by_id[1].error is None
+    assert by_id[2].skipped is True
+    assert by_id[2].error is None
