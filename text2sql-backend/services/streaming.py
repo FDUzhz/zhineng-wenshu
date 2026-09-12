@@ -7,6 +7,7 @@ migration so callers do not need to change all at once.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 from dataclasses import dataclass
@@ -115,3 +116,36 @@ def normalize_legacy_event(event: dict, *, seq: int, run_id: str | None = None) 
         "payload": event.get("data") or {},
         "legacy_type": event_type,
     }, seq, run_id)
+
+
+async def stream_queue_events(
+    queue: asyncio.Queue,
+    *,
+    run_id: str | None = None,
+    heartbeat_interval: float = 10.0,
+):
+    """Encode queued legacy events while keeping an idle SSE connection alive.
+
+    Source selection and LLM calls can legitimately be silent for longer than a
+    reverse proxy's idle timeout.  A protocol heartbeat prevents that proxy from
+    closing an otherwise healthy answer stream.
+    """
+    event_seq = 0
+    while True:
+        try:
+            legacy_event = await asyncio.wait_for(
+                queue.get(), timeout=heartbeat_interval
+            )
+        except asyncio.TimeoutError:
+            legacy_event = {
+                "type": "heartbeat",
+                "data": {"message": "AI 仍在处理请求…"},
+            }
+
+        event_seq += 1
+        event = normalize_legacy_event(
+            legacy_event, seq=event_seq, run_id=run_id
+        )
+        yield event.encode_sse()
+        if event.kind == "terminal":
+            break

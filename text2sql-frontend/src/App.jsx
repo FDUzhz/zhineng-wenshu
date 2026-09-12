@@ -98,13 +98,16 @@ const ExpandableContent = ({ text }) => {
   }, [expanded]);
 
   return (
-    <div style={{ background: '#f5f7fa', padding: '12px', borderRadius: '6px', border: '1px solid #e5e7eb' }}>
+    <div style={{ width: '100%', minWidth: 0, overflow: 'hidden', background: '#f5f7fa', padding: '12px', borderRadius: '6px', border: '1px solid #e5e7eb' }}>
       <div 
         ref={contentRef}
         style={{
           maxHeight: expanded ? '250px' : '60px',
           overflowY: expanded ? 'auto' : 'hidden',
+          overflowX: 'hidden',
           whiteSpace: 'pre-wrap',
+          overflowWrap: 'anywhere',
+          wordBreak: 'break-word',
           fontSize: '13px',
           color: '#333',
           fontFamily: 'monospace',
@@ -2383,8 +2386,8 @@ export default function App() {
 
       <Modal 
         title={
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', paddingRight: 36 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px 16px', paddingRight: 36 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', whiteSpace: 'nowrap' }}>
               <BookOutlined style={{ color: '#1677ff' }} /> 业务知识库与术语字典
             </div>
             <Space size={8}>
@@ -2409,7 +2412,12 @@ export default function App() {
             </Space>
           </div>
         }
-        open={isKBModalVisible} onCancel={() => setIsKBModalVisible(false)} footer={null} width={900} bodyStyle={{ padding: 0 }}
+        open={isKBModalVisible}
+        onCancel={() => setIsKBModalVisible(false)}
+        footer={null}
+        width={1200}
+        style={{ maxWidth: 'calc(100vw - 32px)' }}
+        bodyStyle={{ padding: 0, overflowX: 'hidden' }}
       >
         <Tabs activeKey={kbActiveTab} onChange={setKbActiveTab} tabBarStyle={{ padding: '0 24px', marginBottom: 0, background: '#fafafa', borderBottom: '1px solid #f0f0f0' }}>
           
@@ -2439,7 +2447,7 @@ export default function App() {
                   </div>
                 )}
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', marginBottom: '16px', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考以下规则来理解专有术语和指标公式。</span>
                   <Space>
                     {canValidateKnowledge && (
@@ -2459,6 +2467,7 @@ export default function App() {
                 <Table 
                   dataSource={searchDocResults !== null ? searchDocResults : docKnowledge} 
                   rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
+                  tableLayout="fixed"
                   columns={[
                     { title: '生效范围', 
                       width: '12%', 
@@ -2508,7 +2517,7 @@ export default function App() {
           {canTrainSqlKB && (
             <Tabs.TabPane tab={<span>标准 SQL 经验库</span>} key="sqls">
               <div style={{ padding: '24px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', marginBottom: '16px', alignItems: 'center' }}>
                   <span style={{ color: '#888', fontSize: '13px' }}>AI 将参考这些高质量的【提问-SQL】对提高准确率。</span>
                   <Space>
                     {canValidateKnowledge && (
@@ -2530,6 +2539,7 @@ export default function App() {
                 </div>
                 <Table 
                   dataSource={searchSqlResults !== null ? searchSqlResults : sqlKnowledge} rowKey="id" loading={isLoadingKB} pagination={{ pageSize: 4, showSizeChanger: false }} size="small"
+                  tableLayout="fixed"
                   columns={[
                     { title: '典型提问', dataIndex: 'question', width: '25%', render: text => <strong style={{fontSize: 13}}>{text}</strong> }, 
                     { title: '标准 SQL', dataIndex: 'content', width: '55%', render: text => <ExpandableContent text={text} /> },
@@ -2567,6 +2577,7 @@ export default function App() {
                   loading={isLoadingKB}
                   pagination={{ pageSize: 4, showSizeChanger: false }}
                   size="small"
+                  tableLayout="fixed"
                   columns={[
                     { title: '类型', dataIndex: 'object_type', width: '10%', render: value => value === 'view' ? <Tag color="purple">视图</Tag> : <Tag color="geekblue">表</Tag> },
                     { title: '名称', dataIndex: 'object_name', width: '18%', render: text => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{text || '-'}</span> },

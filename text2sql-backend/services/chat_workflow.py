@@ -88,7 +88,7 @@ from services.rag_retriever import (
     schema_fingerprint,
 )
 from services.sql_execution import ExecutionCancelledError, execute_sql_with_timeout
-from services.streaming import normalize_legacy_event
+from services.streaming import stream_queue_events
 from services.sql_generation import (
     ENABLE_RULE_STRICT_TABLE_CHECK,
     SQL_GENERATION_SYSTEM_PROMPT,
@@ -2871,20 +2871,14 @@ async def run_ask_workflow(request, current_user: dict, db: Session):
     # 在事件循环中创建后台任务执行主逻辑
     asyncio.create_task(_run())
 
-    # ---- SSE 流式响应生成器 ----
-    async def _stream():
-        event_seq = 0
-        while True:
-            legacy_event = await queue.get()
-            event_seq += 1
-            event = normalize_legacy_event(
-                legacy_event, seq=event_seq, run_id=request.analysis_run_id
-            )
-            yield event.encode_sse()
-            if event.kind == "terminal":
-                break
-
-    return StreamingResponse(_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        stream_queue_events(queue, run_id=request.analysis_run_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
     # =====================================================================
