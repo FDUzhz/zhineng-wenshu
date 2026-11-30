@@ -1,11 +1,12 @@
 import json
+import os
 import time
 import requests
 import pandas as pd
 
 # ==================== 评测配置区 ====================
 API_BASE = "http://127.0.0.1:8080" # 后端实际地址
-ACCESS_TOKEN = "REDACTED_CREDENTIAL"
+ACCESS_TOKEN = os.getenv("EVAL_AUTH_TOKEN", "").strip()
 
 # 配置需要参与评测的大模型字典 { "报告中展示的名称": "数据库中真实的 llm_id" }
 # 可以通过在前端查看请求，或者查 saas_production.db 里的 settings 字段获取 ID
@@ -24,9 +25,9 @@ AUTO_REGISTER_LLMS = [
         "name": "Qwen3.6-Plus",
         "model": "qwen3.6-plus",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "api_key": "REDACTED_CREDENTIAL"
+        "api_key": os.getenv("DASHSCOPE_API_KEY", "")
     }
-]
+] if os.getenv("DASHSCOPE_API_KEY") else []
 # ====================================================
 
 def ensure_test_llms(headers):
@@ -82,7 +83,11 @@ def run_evaluation():
         print("找不到 test_cases.json，请先运行 extract_md.py")
         return
 
-    headers = {"Authorization": f"Bearer {ACCESS_TOKEN}"}
+    if not ACCESS_TOKEN:
+        raise SystemExit("请设置 EVAL_AUTH_TOKEN 后再运行评测。")
+
+    token = ACCESS_TOKEN if ACCESS_TOKEN.lower().startswith("bearer ") else f"Bearer {ACCESS_TOKEN}"
+    headers = {"Authorization": token}
     ensure_test_llms(headers)
     results = []
 

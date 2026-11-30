@@ -20,9 +20,12 @@ DEFAULT_PAYLOAD = {
     "tenant_id": "42"
 }
 
-HEADERS = {
-    "Authorization": "Bearer REDACTED_CREDENTIAL" 
-}
+token = os.getenv("EVAL_AUTH_TOKEN", "").strip()
+if not token:
+    raise SystemExit("请设置 EVAL_AUTH_TOKEN 后再运行导入。")
+if not token.lower().startswith("bearer "):
+    token = f"Bearer {token}"
+HEADERS = {"Authorization": token}
 
 # ============================================
 

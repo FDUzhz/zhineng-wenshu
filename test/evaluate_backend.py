@@ -58,7 +58,7 @@ EVAL_PASSWORD = os.getenv("EVAL_PASSWORD", "admin868")
 
 
 def build_auth_headers(session: requests.Session) -> dict[str, str]:
-    token = os.getenv("EVAL_AUTH_TOKEN", "Bearer REDACTED_CREDENTIAL").strip()
+    token = os.getenv("EVAL_AUTH_TOKEN", "").strip()
     if token and not token.lower().startswith("bearer "):
         token = f"Bearer {token}"
 

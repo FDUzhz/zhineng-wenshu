@@ -44,7 +44,10 @@ class AppState:
         self.active_db_types = {}
 
         # 初始化全局 OpenAI 客户端，使用占位 API Key（实际调用时由租户配置覆盖）
-        self.client = OpenAI(api_key="REDACTED_CREDENTIAL", base_url="https://api.openai.com/v1")
+        self.client = OpenAI(
+            api_key=os.getenv("OPENAI_API_KEY") or "unused",
+            base_url="https://api.openai.com/v1",
+        )
         self.CURRENT_LLM_MODEL = "gpt-4o-mini"
 
         # 为默认租户初始化 Chinook 示例数据库

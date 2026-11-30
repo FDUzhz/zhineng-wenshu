@@ -17,9 +17,12 @@ INJECTED_JSON = "injected_sqls.json"
 REMAINING_JSON = "remaining_sqls.json"
 
 # API 认证与默认参数
-HEADERS = {
-    "Authorization": "Bearer REDACTED_CREDENTIAL" 
-}
+token = os.getenv("EVAL_AUTH_TOKEN", "").strip()
+if not token:
+    raise SystemExit("请设置 EVAL_AUTH_TOKEN 后再运行导入。")
+if not token.lower().startswith("bearer "):
+    token = f"Bearer {token}"
+HEADERS = {"Authorization": token}
 TENANT_ID = "42"
 
 # ============================================
